@@ -1,0 +1,250 @@
+import { useRef, useState, type DragEvent } from 'react'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useNavigate } from 'react-router'
+import { AlertCircle, BookUp, FileText, Loader2, Upload } from 'lucide-react'
+import { ApiError, api } from '../lib/api'
+import { formatBytes } from '../lib/format'
+import type { Shelf } from '../lib/types'
+import { HardcoverPicker, type HardcoverSelection } from './HardcoverPicker'
+import { Modal } from './Modal'
+
+interface UploadModalProps {
+  open: boolean
+  onClose: () => void
+  shelves: Shelf[]
+  defaultShelfId?: string
+}
+
+function guessQueryFromFilename(name: string): string {
+  return name
+    .replace(/\.epub$/i, '')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\([^)]*\)|\[[^\]]*\]/g, '')
+    .trim()
+}
+
+export function UploadModal({ open, onClose, shelves, defaultShelfId = '' }: UploadModalProps) {
+  const navigate = useNavigate()
+  const qc = useQueryClient()
+  const fileInputRef = useRef<HTMLInputElement>(null)
+
+  const [file, setFile] = useState<File | null>(null)
+  const [dragging, setDragging] = useState(false)
+  const [shelfId, setShelfId] = useState(defaultShelfId)
+  const [hcMatch, setHcMatch] = useState<HardcoverSelection | null>(null)
+  const [showHardcover, setShowHardcover] = useState(false)
+  const [localError, setLocalError] = useState<string | null>(null)
+
+  const reset = () => {
+    setFile(null)
+    setDragging(false)
+    setShelfId(defaultShelfId)
+    setHcMatch(null)
+    setShowHardcover(false)
+    setLocalError(null)
+    uploadMutation.reset()
+  }
+
+  const handleClose = () => {
+    if (uploadMutation.isPending) return
+    reset()
+    onClose()
+  }
+
+  const acceptFile = (incoming: File | undefined) => {
+    if (!incoming) return
+    if (!incoming.name.toLowerCase().endsWith('.epub')) {
+      setLocalError('Choose an .epub file to upload.')
+      return
+    }
+    setLocalError(null)
+    uploadMutation.reset()
+    setFile(incoming)
+  }
+
+  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault()
+    setDragging(false)
+    acceptFile(e.dataTransfer.files?.[0])
+  }
+
+  const uploadMutation = useMutation({
+    mutationFn: () => {
+      if (!file) throw new Error('Select an EPUB file first')
+      return api.uploadBook({
+        file,
+        hardcover_id: hcMatch?.book.id,
+        hardcover_edition_id: hcMatch?.edition?.id,
+        shelf_id: shelfId || undefined,
+      })
+    },
+    onSuccess: (created) => {
+      void qc.invalidateQueries({ queryKey: ['books'] })
+      void qc.invalidateQueries({ queryKey: ['shelves'] })
+      void qc.invalidateQueries({ queryKey: ['series'] })
+      reset()
+      onClose()
+      if (created?.book?.id) {
+        navigate(`/books/${created.book.id}`)
+      }
+    },
+  })
+
+  const isDuplicateError =
+    uploadMutation.isError &&
+    uploadMutation.error instanceof ApiError &&
+    uploadMutation.error.status === 409
+
+  return (
+    <Modal
+      open={open}
+      onClose={handleClose}
+      title="Upload EPUB"
+      subtitle="Add a book directly to the library. Spine generates standard and Picco variants automatically."
+      maxWidth="lg"
+      footer={
+        <>
+          <button
+            type="button"
+            onClick={handleClose}
+            disabled={uploadMutation.isPending}
+            className="rounded-md border border-rule bg-paper px-4 py-2 text-sm font-medium text-ink hover:bg-surface transition-colors cursor-pointer"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            onClick={() => uploadMutation.mutate()}
+            disabled={!file || uploadMutation.isPending}
+            className="inline-flex items-center gap-2 rounded-md bg-cloth px-4 py-2 text-sm font-medium text-white hover:bg-cloth-hover disabled:opacity-50 transition-colors cursor-pointer"
+          >
+            {uploadMutation.isPending ? (
+              <>
+                <Loader2 className="h-4 w-4 animate-spin" />
+                Uploading...
+              </>
+            ) : (
+              <>
+                <BookUp className="h-4 w-4" />
+                Add to library
+              </>
+            )}
+          </button>
+        </>
+      }
+    >
+      <div className="space-y-5">
+        <div
+          onDragOver={(e) => {
+            e.preventDefault()
+            setDragging(true)
+          }}
+          onDragLeave={() => setDragging(false)}
+          onDrop={handleDrop}
+          onClick={() => fileInputRef.current?.click()}
+          className={`flex flex-col items-center justify-center rounded-lg border-2 border-dashed px-6 py-8 text-center transition-colors cursor-pointer ${
+            dragging
+              ? 'border-cloth bg-cloth-soft/50'
+              : file
+                ? 'border-cloth/50 bg-card'
+                : 'border-rule-strong bg-surface/50 hover:border-cloth/60 hover:bg-surface'
+          }`}
+        >
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".epub,application/epub+zip"
+            className="hidden"
+            onChange={(e) => acceptFile(e.target.files?.[0])}
+          />
+          {file ? (
+            <div className="flex flex-col items-center gap-2">
+              <div className="flex h-11 w-11 items-center justify-center rounded-full bg-cloth-soft text-cloth">
+                <FileText className="h-5 w-5" />
+              </div>
+              <p className="text-sm font-medium text-ink break-all">{file.name}</p>
+              <p className="font-mono text-xs text-ink-muted tabular-nums">
+                {formatBytes(file.size)} · Click to replace
+              </p>
+            </div>
+          ) : (
+            <div className="flex flex-col items-center gap-2">
+              <div className="flex h-11 w-11 items-center justify-center rounded-full bg-card border border-rule text-ink-muted">
+                <Upload className="h-5 w-5" />
+              </div>
+              <p className="text-sm font-medium text-ink">
+                Drop an EPUB here, or browse your computer
+              </p>
+              <p className="text-xs text-ink-muted">Accepts DRM-free .epub files</p>
+            </div>
+          )}
+        </div>
+
+        {isDuplicateError ? (
+          <div className="flex items-start gap-2.5 rounded-md border border-gilt/40 bg-gilt-soft px-3.5 py-2.5 text-sm text-gilt">
+            <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-medium">This book is already in your library.</p>
+              <p className="text-xs opacity-90 mt-0.5">
+                An identical EPUB file has already been imported, so no duplicate volume was added.
+              </p>
+            </div>
+          </div>
+        ) : (
+          (localError || uploadMutation.isError) && (
+            <p className="rounded-md border border-wax/30 bg-wax-soft px-3.5 py-2.5 text-sm text-wax">
+              {localError || uploadMutation.error?.message}
+            </p>
+          )
+        )}
+
+        <div>
+          <label className="block text-sm font-medium text-ink mb-1.5" htmlFor="upload-shelf">
+            Add to shelf (optional)
+          </label>
+          <select
+            id="upload-shelf"
+            value={shelfId}
+            onChange={(e) => setShelfId(e.target.value)}
+            className="w-full rounded-md border border-rule bg-card px-3 py-2 text-sm text-ink focus:border-cloth focus:outline-none"
+          >
+            <option value="">No shelf</option>
+            {shelves.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.name}
+                {s.is_shared ? ' (Shared)' : ''}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="border-t border-rule pt-4">
+          <div className="flex items-center justify-between mb-3">
+            <div>
+              <p className="text-sm font-medium text-ink">Attach Hardcover metadata</p>
+              <p className="text-xs text-ink-muted">
+                Optional. Pulls canonical title, series, cover, and description during import.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowHardcover((v) => !v)}
+              className="text-xs font-medium text-cloth hover:underline cursor-pointer"
+            >
+              {showHardcover ? 'Hide search' : 'Search Hardcover'}
+            </button>
+          </div>
+          {showHardcover && (
+            <HardcoverPicker
+              key={file?.name ?? 'empty'}
+              initialQuery={file ? guessQueryFromFilename(file.name) : ''}
+              selected={hcMatch}
+              onSelect={setHcMatch}
+              compact
+            />
+          )}
+        </div>
+      </div>
+    </Modal>
+  )
+}

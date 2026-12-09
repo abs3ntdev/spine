@@ -1,0 +1,44 @@
+# Spine configuration example
+# Copy to config.yaml and set SPINE_CONFIG=./config.yaml, or configure via SPINE_* env vars.
+
+listen_addr: ":8080"
+public_base_url: "https://books.example.com"
+
+# PostgreSQL 18 connection string (required)
+database_url: "postgres://spine:spine@localhost:5432/spine?sslmode=disable"
+database_schema: "public"
+
+# Local data directories
+library_dir: "./data/library"
+covers_dir: "./data/covers"
+cache_dir: "./data/cache"
+
+# 32+ character secret used to encrypt user Hardcover tokens (AES-256-GCM).
+# Leave empty only for ephemeral local dev (tokens will not survive restarts).
+secret_key: "change-me-to-a-long-random-secret"
+
+auth:
+  cookie_secure: true
+  session_ttl_hours: 720
+  # Optional initial admin user created on first boot when the users table is empty.
+  bootstrap_username: "admin"
+  bootstrap_password: "change-me"
+
+hardcover:
+  # Optional fallback API token used for unauthenticated/shared metadata lookups.
+  default_token: ""
+  endpoint: "https://api.hardcover.app/v1/graphql"
+
+prowlarr:
+  url: "http://prowlarr:9696"
+  api_key: ""
+  indexer_ids: []
+
+qbittorrent:
+  url: "http://qbittorrent:8080"
+  username: ""
+  password: ""
+  category: "books"
+  path_maps:
+    - remote: "/downloads/books"
+      local: "/data/downloads/books"

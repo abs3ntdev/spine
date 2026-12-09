@@ -1,0 +1,157 @@
+# Spine
+
+Streamlined self-hosted EPUB library, Hardcover metadata manager, manual MAM acquisition pipeline, and KOSync/OPDS sync hub built with Go 1.27, PostgreSQL 18, River, and React.
+
+## Features
+
+- **Ebook Library & Device Variants**: Stores EPUB books with standard and e-ink optimized (`picco`) variants, covers, shelves, and full-text search powered by PostgreSQL 18.
+- **Cross-Device KOReader Progress Sync (KOSync)**: Compatible sync server with hash tracking across both standard and Picco variants (plus metadata revisions), regression protection, progress event auditing, and unlinked sideload linking.
+- **OPDS 1.2 Catalog**: Token-authenticated standard (`/opds/t/<token>`) and Picco (`/opds/t/<token>/picco`) OPDS feeds per user, plus HTTP Basic Auth support.
+- **Hardcover Integration**: Metadata search/enrichment, cover downloads, Want-to-Read (WTR) syncing, and reading-progress push with AES-256-GCM encrypted per-user tokens.
+- **Acquisition Pipeline**: Prowlarr release search and qBittorrent download monitoring with archive extraction and configurable remote-to-local path mapping.
+
+## Requirements
+
+- **PostgreSQL 18+** (uses native `uuidv7()` and built-in `tsvector` — no superuser extensions required)
+- **Go 1.27+** and **Node 24+ / pnpm 10+** (only when building from source)
+
+Toolchain versions for local development are pinned in `mise.toml`:
+
+```bash
+mise install
+```
+
+## Unraid / UnPlex Deployment
+
+Pre-built multi-arch (`linux/amd64`, `linux/arm64`) images are published to GitHub Container Registry on every push to `main` and every `v*` release tag:
+
+```text
+ghcr.io/abs3ntdev/spine:latest
+```
+
+### 1. Prepare External PostgreSQL 18 (UnPlex Postgres 18)
+
+Create a dedicated role and database on your existing PostgreSQL 18 server (no superuser privileges or extensions are required — Spine runs River and Goose migrations automatically at startup):
+
+```sql
+CREATE ROLE spine WITH LOGIN PASSWORD 'replace-with-strong-password';
+CREATE DATABASE spine OWNER spine;
+```
+
+> If you prefer sharing an existing database, set `SPINE_DATABASE_SCHEMA=spine` and grant `CREATE` on the database to the `spine` role; Spine will create and isolate its tables inside that schema.
+
+### 2. Container Configuration (Unraid Docker / Compose)
+
+| Setting | Value | Notes |
+| --- | --- | --- |
+| **Repository** | `ghcr.io/abs3ntdev/spine:latest` | Multi-arch image with embedded web UI and `/healthz` healthcheck |
+| **Port** | `8080` → `8080` | Web UI, OPDS, and KOSync all run on this port |
+| **Volume `/data`** | `/mnt/user/appdata/spine` | Stores `library/`, `covers/`, and `cache/` (or mount `/mnt/user/books` directly to `/data/library`) |
+| **Volume `/downloads`** *(optional)* | `/mnt/user/downloads` | Read-only mount for qBittorrent / MAM download imports |
+
+### 3. Required & Recommended Environment Variables
+
+| Variable | Example / Default | Required | Description |
+| --- | --- | --- | --- |
+| `PUID` | `99` | Recommended | Unraid `nobody` UID (`99`). The entrypoint drops root via `gosu` and fixes top-level `/data` ownership without slow recursive `chown`. |
+| `PGID` | `100` | Recommended | Unraid `users` GID (`100`). |
+| `TZ` | `America/Los_Angeles` | Recommended | Container timezone for logs and timestamps. |
+| `SPINE_DATABASE_URL` | `postgres://spine:pass@postgres:5432/spine?sslmode=disable` | **Yes** | PostgreSQL 18 connection URI. |
+| `SPINE_SECRET_KEY` | `$(openssl rand -hex 32)` | **Yes** | 32+ char key used to encrypt stored per-user Hardcover tokens (AES-256-GCM). Must stay stable across restarts. |
+| `SPINE_PUBLIC_BASE_URL` | `https://books.example.com` | Recommended | External URL advertised in Settings for OPDS and KOSync links (especially behind a reverse proxy). |
+| `SPINE_AUTH_COOKIE_SECURE` | `true` | Recommended | Set `true` behind HTTPS reverse proxies; set `false` only for plain-HTTP LAN access. |
+| `SPINE_DATABASE_SCHEMA` | `public` | No | Target PostgreSQL schema (`public` by default). |
+| `SPINE_LIBRARY_DIR` | `/data/library` | No | Managed EPUB storage directory. |
+| `SPINE_COVERS_DIR` | `/data/covers` | No | Extracted/downloaded cover storage directory. |
+| `SPINE_CACHE_DIR` | `/data/cache` | No | Picco variant cache and upload/archive staging directory. |
+
+Optional integrations:
+
+| Variable | Example | Description |
+| --- | --- | --- |
+| `SPINE_HARDCOVER_DEFAULT_TOKEN` | `eyJ...` | Fallback Hardcover API token for shared metadata lookups (each user can also save their own token in Settings). |
+| `SPINE_PROWLARR_URL` | `http://prowlarr:9696` | Prowlarr base URL for release search. |
+| `SPINE_PROWLARR_API_KEY` | `...` | Prowlarr API key. |
+| `SPINE_PROWLARR_INDEXER_IDS` | `1,4` | Optional comma-separated Prowlarr indexer IDs (e.g. MAM). |
+| `SPINE_QBITTORRENT_URL` | `http://qbittorrent:8080` | qBittorrent WebUI URL. |
+| `SPINE_QBITTORRENT_USERNAME` | `admin` | qBittorrent WebUI username. |
+| `SPINE_QBITTORRENT_PASSWORD` | `...` | qBittorrent WebUI password. |
+| `SPINE_QBITTORRENT_CATEGORY` | `books` | Category applied to torrents queued by Spine. |
+| `SPINE_QBITTORRENT_PATH_MAPS` | `/data/torrents=/downloads` | Comma-separated `remote=local` prefix mappings for completed torrents (see below). |
+
+### 4. Configuring `SPINE_QBITTORRENT_PATH_MAPS`
+
+When qBittorrent reports a completed torrent path inside *its* container (for example `/data/torrents/books/Author - Book`), Spine rewrites the longest matching prefix to the path mounted inside the Spine container before scanning/extracting EPUBs:
+
+```env
+SPINE_QBITTORRENT_PATH_MAPS=/data/torrents=/downloads
+```
+
+Multiple mappings can be separated by commas:
+
+```env
+SPINE_QBITTORRENT_PATH_MAPS=/data/torrents/books=/downloads/books,/data/torrents=/downloads
+```
+
+If Spine and qBittorrent mount the exact same path (e.g., `/mnt/user/downloads:/downloads` in both containers), you can leave `SPINE_QBITTORRENT_PATH_MAPS` empty.
+
+### 5. Connecting KOReader & CrossPoint (Kobo / BOOX Picco)
+
+After completing first-run setup in the Spine web UI, open **Settings** to copy your personal device URLs and set your KOSync credentials:
+
+- **KOReader (Kobo / standard e-readers):**
+  - **OPDS Catalog**: Add your **Standard OPDS URL** (`https://books.example.com/opds/t/<your-token>`). No password prompt is needed because the token is embedded in the URL.
+  - **Progress Sync (KOSync)**: Under *Tools → Progress sync → Custom sync server*, set:
+    - **Server URL**: `https://books.example.com/kosync`
+    - **Username / Password**: Your KOSync username & password from Spine **Settings** (KOReader hashes the password with MD5 automatically).
+    - **Document matching method**: `Binary` (partial MD5) — recommended so Spine matches both standard and Picco variants seamlessly.
+- **CrossPoint / BOOX Picco (low-RAM / grayscale e-ink devices):**
+  - **OPDS Catalog**: Add your **Picco OPDS URL** (`https://books.example.com/opds/t/<your-token>/picco`). Downloads automatically serve the Picco-optimized EPUB (downscaled grayscale/JPEG images with **byte-identical XHTML chapters**, so KOReader/CrossPoint XPointers remain 100% compatible with the standard EPUB!).
+  - **Progress Sync (KOSync)**: Point CrossPoint to the exact same `https://books.example.com/kosync` URL and credentials. Spine records both the standard and Picco partial MD5 hashes under the same book, so reading progress syncs seamlessly between your Kobo and BOOX Picco.
+- **Sideloaded books**: If you open a sideloaded EPUB whose hash Spine hasn't seen yet, Spine captures its KOSync progress under **Settings → Unlinked KOSync** so you can link it to a catalog book with one click.
+
+## Configuration
+
+Spine loads configuration from an optional YAML file (`SPINE_CONFIG`) and overlays `SPINE_*` environment variables (highest precedence). See [`config.example.yaml`](config.example.yaml) and [`.env.example`](.env.example).
+
+## Running with Docker Compose
+
+### External PostgreSQL 18 (Recommended for Unraid / UnPlex)
+
+Configure `.env` with `SPINE_DATABASE_URL`, `SPINE_SECRET_KEY`, and `SPINE_PUBLIC_BASE_URL`, then pull and start Spine:
+
+```bash
+cp .env.example .env
+docker compose up -d
+```
+
+To build locally from source instead of pulling from GHCR:
+
+```bash
+docker compose up -d --build
+```
+
+### Local Development Database
+
+Enable the optional `local-db` profile to launch a local `postgres:18-alpine` container alongside Spine:
+
+```bash
+SPINE_DATABASE_URL="postgres://spine:spine@postgres:5432/spine?sslmode=disable" \
+SPINE_SECRET_KEY="dev-secret-key" \
+SPINE_AUTH_COOKIE_SECURE="false" \
+docker compose --profile local-db up -d --build
+```
+
+## Development
+
+```bash
+# Run unit tests
+go test -race ./...
+
+# Build Go packages
+go build ./...
+
+# Run full PostgreSQL 18 integration tests (creates & drops a temporary database)
+TEST_POSTGRES_URL="postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable" \
+go test -tags=integration -v ./internal/integration/...
+```

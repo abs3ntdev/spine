@@ -1,0 +1,63 @@
+services:
+  spine:
+    image: ghcr.io/abs3ntdev/spine:latest
+    build: .
+    restart: unless-stopped
+    ports:
+      - "${SPINE_PORT:-8080}:8080"
+    environment:
+      # Unraid defaults: 99:100 corresponds to nobody:users.
+      PUID: "${PUID:-99}"
+      PGID: "${PGID:-100}"
+      TZ: "${TZ:-America/Los_Angeles}"
+      SPINE_LISTEN_ADDR: ":8080"
+      SPINE_PUBLIC_BASE_URL: "${SPINE_PUBLIC_BASE_URL:-}"
+      # Point to an external UnPlex PostgreSQL 18 instance by default, or use
+      # `docker compose --profile local-db up` with SPINE_DATABASE_URL pointing to `postgres:5432`.
+      SPINE_DATABASE_URL: "${SPINE_DATABASE_URL:?Set SPINE_DATABASE_URL to your PostgreSQL 18 database}"
+      SPINE_DATABASE_SCHEMA: "${SPINE_DATABASE_SCHEMA:-public}"
+      SPINE_LIBRARY_DIR: "/data/library"
+      SPINE_COVERS_DIR: "/data/covers"
+      SPINE_CACHE_DIR: "/data/cache"
+      SPINE_SECRET_KEY: "${SPINE_SECRET_KEY:?Set SPINE_SECRET_KEY}"
+      SPINE_AUTH_COOKIE_SECURE: "${SPINE_AUTH_COOKIE_SECURE:-true}"
+      SPINE_AUTH_SESSION_TTL_HOURS: "${SPINE_AUTH_SESSION_TTL_HOURS:-720}"
+      SPINE_AUTH_BOOTSTRAP_USERNAME: "${SPINE_AUTH_BOOTSTRAP_USERNAME:-}"
+      SPINE_AUTH_BOOTSTRAP_PASSWORD: "${SPINE_AUTH_BOOTSTRAP_PASSWORD:-}"
+      SPINE_HARDCOVER_DEFAULT_TOKEN: "${SPINE_HARDCOVER_DEFAULT_TOKEN:-}"
+      SPINE_HARDCOVER_ENDPOINT: "${SPINE_HARDCOVER_ENDPOINT:-https://api.hardcover.app/v1/graphql}"
+      SPINE_PROWLARR_URL: "${SPINE_PROWLARR_URL:-}"
+      SPINE_PROWLARR_API_KEY: "${SPINE_PROWLARR_API_KEY:-}"
+      SPINE_PROWLARR_INDEXER_IDS: "${SPINE_PROWLARR_INDEXER_IDS:-}"
+      SPINE_QBITTORRENT_URL: "${SPINE_QBITTORRENT_URL:-}"
+      SPINE_QBITTORRENT_USERNAME: "${SPINE_QBITTORRENT_USERNAME:-}"
+      SPINE_QBITTORRENT_PASSWORD: "${SPINE_QBITTORRENT_PASSWORD:-}"
+      SPINE_QBITTORRENT_CATEGORY: "${SPINE_QBITTORRENT_CATEGORY:-books}"
+      SPINE_QBITTORRENT_PATH_MAPS: "${SPINE_QBITTORRENT_PATH_MAPS:-}"
+    volumes:
+      # Local development default; on Unraid / UnPlex mount your shares instead, e.g.:
+      # - /mnt/user/appdata/spine:/data
+      # - /mnt/user/books:/data/library
+      # - /mnt/user/downloads:/downloads:ro
+      - ./data:/data
+
+  postgres:
+    image: postgres:18-alpine
+    profiles: ["local-db"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER:-spine}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-spine}"
+      POSTGRES_DB: "${POSTGRES_DB:-spine}"
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - spine_pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-spine} -d ${POSTGRES_DB:-spine}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  spine_pgdata:

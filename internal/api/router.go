@@ -1,0 +1,310 @@
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log/slog"
+	"net/http"
+	"path"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
+	"github.com/go-playground/validator/v10"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river"
+
+	"github.com/abs3ntdev/spine/internal/acquisition"
+	"github.com/abs3ntdev/spine/internal/auth"
+	"github.com/abs3ntdev/spine/internal/config"
+	"github.com/abs3ntdev/spine/internal/hardcover"
+	"github.com/abs3ntdev/spine/internal/kosync"
+	"github.com/abs3ntdev/spine/internal/library"
+	"github.com/abs3ntdev/spine/internal/opds"
+	"github.com/abs3ntdev/spine/web"
+)
+
+// Server wires all HTTP routes (API, KOSync, OPDS, and embedded SPA).
+type Server struct {
+	cfg       *config.Config
+	pool      *pgxpool.Pool
+	auth      *auth.Service
+	library   *library.Service
+	hardcover *hardcover.Client
+	prowlarr  *acquisition.ProwlarrClient
+	qbit      *acquisition.QBitClient
+	river     *river.Client[pgx.Tx]
+	kosync    *kosync.Handler
+	opds      *opds.Handler
+	validate  *validator.Validate
+	log       *slog.Logger
+}
+
+type ServerParams struct {
+	Config    *config.Config
+	Pool      *pgxpool.Pool
+	Auth      *auth.Service
+	Library   *library.Service
+	Hardcover *hardcover.Client
+	Prowlarr  *acquisition.ProwlarrClient
+	QBit      *acquisition.QBitClient
+	River     *river.Client[pgx.Tx]
+	KOSync    *kosync.Handler
+	OPDS      *opds.Handler
+	Log       *slog.Logger
+}
+
+func NewServer(p ServerParams) *Server {
+	log := p.Log
+	if log == nil {
+		log = slog.Default()
+	}
+	return &Server{
+		cfg:       p.Config,
+		pool:      p.Pool,
+		auth:      p.Auth,
+		library:   p.Library,
+		hardcover: p.Hardcover,
+		prowlarr:  p.Prowlarr,
+		qbit:      p.QBit,
+		river:     p.River,
+		kosync:    p.KOSync,
+		opds:      p.OPDS,
+		validate:  validator.New(validator.WithRequiredStructEnabled()),
+		log:       log.With("component", "api"),
+	}
+}
+
+func (s *Server) Router() chi.Router {
+	r := chi.NewRouter()
+	r.Use(middleware.RealIP)
+	r.Use(middleware.Recoverer)
+	r.Use(s.requestLogger)
+
+	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+
+	if s.kosync != nil {
+		r.Mount("/kosync", s.kosync.Routes())
+	}
+	if s.opds != nil {
+		r.Mount("/opds", s.opds.Routes())
+	}
+
+	r.Route("/api/v1", func(r chi.Router) {
+		// Auth endpoints
+		r.With(s.auth.OptionalUser).Get("/auth/status", s.handleAuthStatus)
+		r.Post("/auth/setup", s.handleAuthSetup)
+		r.Post("/auth/login", s.handleAuthLogin)
+		r.Post("/auth/logout", s.handleAuthLogout)
+
+		// Authenticated endpoints
+		r.Group(func(r chi.Router) {
+			r.Use(s.auth.RequireUser)
+
+			// Me
+			r.Get("/me", s.handleGetMe)
+			r.Patch("/me", s.handleUpdateMe)
+			r.Post("/me/opds-token/rotate", s.handleRotateOPDSToken)
+			r.Get("/me/hardcover/status", s.handleHardcoverStatus)
+			r.Post("/me/hardcover/import-status", s.handleHardcoverImportStatus)
+
+			// Admin
+			r.Route("/admin", func(r chi.Router) {
+				r.Use(s.auth.RequireAdmin)
+				r.Get("/users", s.handleAdminListUsers)
+				r.Post("/users", s.handleAdminCreateUser)
+				r.Delete("/users/{id}", s.handleAdminDeleteUser)
+				r.Get("/health", s.handleAdminHealth)
+				r.Get("/jobs", s.handleAdminListJobs)
+				r.Post("/jobs/{id}/retry", s.handleAdminRetryJob)
+			})
+
+			// Books
+			r.Get("/books", s.handleListBooks)
+			r.Post("/books/upload", s.handleUploadBook)
+			r.Get("/books/{id}", s.handleGetBook)
+			r.Patch("/books/{id}", s.handleUpdateBook)
+			r.Delete("/books/{id}", s.handleDeleteBook)
+			r.Get("/books/{id}/cover", s.handleGetBookCover)
+			r.Post("/books/{id}/cover", s.handleUploadBookCover)
+			r.Get("/books/{id}/download", s.handleDownloadBook)
+			r.Post("/books/{id}/progress", s.handleUpdateBookProgress)
+			r.Get("/books/{id}/progress/events", s.handleListBookProgressEvents)
+
+			// Unlinked KOSync Progress
+			r.Get("/kosync/unlinked", s.handleListUnlinkedKOSync)
+			r.Post("/kosync/unlinked/{hash}/link", s.handleLinkUnlinkedKOSync)
+			r.Delete("/kosync/unlinked/{hash}", s.handleDeleteUnlinkedKOSync)
+
+			// Series & Library Scan
+			r.Get("/series", s.handleListSeries)
+			r.Post("/library/scan", s.handleLibraryScan)
+			r.Post("/library/scan/import", s.handleLibraryScanImport)
+
+			// Shelves
+			r.Get("/shelves", s.handleListShelves)
+			r.Post("/shelves", s.handleCreateShelf)
+			r.Patch("/shelves/{id}", s.handleUpdateShelf)
+			r.Delete("/shelves/{id}", s.handleDeleteShelf)
+			r.Put("/shelves/{id}/books/{bookId}", s.handleAddBookToShelf)
+			r.Delete("/shelves/{id}/books/{bookId}", s.handleRemoveBookFromShelf)
+
+			// Hardcover
+			r.Get("/hardcover/search", s.handleHardcoverSearch)
+			r.Get("/hardcover/books/{id}", s.handleHardcoverGetBook)
+			r.Get("/hardcover/wtr", s.handleHardcoverWTR)
+
+			// Acquire
+			r.Get("/acquire/status", s.handleAcquireStatus)
+			r.Get("/acquire/search", s.handleAcquireSearch)
+			r.Post("/acquire/download", s.handleAcquireDownload)
+			r.Get("/acquire/downloads", s.handleAcquireListDownloads)
+			r.Post("/acquire/downloads/{id}/import", s.handleAcquireImportDownload)
+			r.Delete("/acquire/downloads/{id}", s.handleAcquireDeleteDownload)
+		})
+	})
+
+	// Embedded SPA fallback
+	r.NotFound(s.spaHandler())
+
+	return r
+}
+
+func (s *Server) requestLogger(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
+		next.ServeHTTP(ww, r)
+		status := ww.Status()
+		if status == 0 {
+			status = http.StatusOK
+		}
+		s.log.Debug("http request",
+			"method", r.Method,
+			"path", r.URL.Path,
+			"status", status,
+			"duration_ms", time.Since(start).Milliseconds(),
+		)
+	})
+}
+
+func (s *Server) spaHandler() http.HandlerFunc {
+	distFS, err := fs.Sub(web.DistFS, "dist")
+	if err != nil {
+		s.log.Warn("embedded web dist fs unavailable", "error", err)
+		return func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "web UI not built", http.StatusNotFound)
+		}
+	}
+	fileServer := http.FileServer(http.FS(distFS))
+
+	return func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") ||
+			strings.HasPrefix(r.URL.Path, "/kosync/") ||
+			strings.HasPrefix(r.URL.Path, "/opds/") {
+			writeError(w, http.StatusNotFound, "not found")
+			return
+		}
+
+		cleanPath := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
+		if cleanPath != "" {
+			if f, err := distFS.Open(cleanPath); err == nil {
+				stat, statErr := f.Stat()
+				_ = f.Close()
+				if statErr == nil && !stat.IsDir() {
+					if strings.HasPrefix(cleanPath, "assets/") {
+						w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+					}
+					fileServer.ServeHTTP(w, r)
+					return
+				}
+			}
+		}
+
+		// SPA fallback to index.html
+		indexFile, err := distFS.Open("index.html")
+		if err != nil {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		defer indexFile.Close()
+		data, err := io.ReadAll(indexFile)
+		if err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(data)
+	}
+}
+
+func (s *Server) baseURL(r *http.Request) string {
+	if s.cfg != nil && strings.TrimSpace(s.cfg.PublicBaseURL) != "" {
+		return strings.TrimRight(strings.TrimSpace(s.cfg.PublicBaseURL), "/")
+	}
+	scheme := "http"
+	if proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); proto != "" {
+		if first, _, ok := strings.Cut(proto, ","); ok {
+			scheme = strings.TrimSpace(first)
+		} else {
+			scheme = proto
+		}
+	} else if r.TLS != nil {
+		scheme = "https"
+	}
+	host := strings.TrimSpace(r.Header.Get("X-Forwarded-Host"))
+	if host != "" {
+		if first, _, ok := strings.Cut(host, ","); ok {
+			host = strings.TrimSpace(first)
+		}
+	}
+	if host == "" {
+		host = r.Host
+	}
+	return fmt.Sprintf("%s://%s", scheme, host)
+}
+
+func (s *Server) decodeAndValidate(w http.ResponseWriter, r *http.Request, dst any) bool {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20))
+	if err := dec.Decode(dst); err != nil {
+		if errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "request body is required")
+			return false
+		}
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON: %v", err))
+		return false
+	}
+	if err := s.validate.Struct(dst); err != nil {
+		writeError(w, http.StatusBadRequest, formatValidationError(err))
+		return false
+	}
+	return true
+}
+
+func formatValidationError(err error) string {
+	var ve validator.ValidationErrors
+	if errors.As(err, &ve) && len(ve) > 0 {
+		fe := ve[0]
+		return fmt.Sprintf("invalid field %s (%s)", fe.Field(), fe.Tag())
+	}
+	return err.Error()
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}

@@ -1,0 +1,13 @@
+.git
+.env
+.env.*
+config.yaml
+config.local.yaml
+data/
+bin/
+spine
+*.test
+*.out
+web/node_modules
+web/dist
+web/.vite

@@ -1,0 +1,123 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-serif: "Newsreader", Georgia, "Times New Roman", serif;
+  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-paper: var(--bg-paper);
+  --color-surface: var(--bg-surface);
+  --color-card: var(--bg-card);
+  --color-ink: var(--ink-primary);
+  --color-ink-muted: var(--ink-secondary);
+  --color-ink-faint: var(--ink-tertiary);
+  --color-cloth: var(--accent-primary);
+  --color-cloth-hover: var(--accent-hover);
+  --color-cloth-soft: var(--accent-soft);
+  --color-gilt: var(--accent-warm);
+  --color-gilt-soft: var(--accent-warm-soft);
+  --color-wax: var(--danger);
+  --color-wax-soft: var(--danger-soft);
+  --color-rule: var(--border-hairline);
+  --color-rule-strong: var(--border-strong);
+}
+
+:root {
+  --bg-paper: #FAF8F4;
+  --bg-surface: #F2EDE4;
+  --bg-card: #FFFFFF;
+  --ink-primary: #1C1917;
+  --ink-secondary: #57534E;
+  --ink-tertiary: #878077;
+  --accent-primary: #1E4D3B;
+  --accent-hover: #163B2D;
+  --accent-soft: #E5EFEA;
+  --accent-warm: #9A6B2F;
+  --accent-warm-soft: #F5ECDC;
+  --danger: #9B2C2C;
+  --danger-soft: #FBEAEA;
+  --border-hairline: #E4DDD2;
+  --border-strong: #CFC6B7;
+  color-scheme: light;
+}
+
+.dark {
+  --bg-paper: #141413;
+  --bg-surface: #1B1A18;
+  --bg-card: #22211E;
+  --ink-primary: #EDE8DF;
+  --ink-secondary: #A8A196;
+  --ink-tertiary: #756F66;
+  --accent-primary: #4E9A7A;
+  --accent-hover: #62B18F;
+  --accent-soft: #1B2D25;
+  --accent-warm: #D4A359;
+  --accent-warm-soft: #2C2418;
+  --danger: #E06C6C;
+  --danger-soft: #311C1C;
+  --border-hairline: #2C2A26;
+  --border-strong: #3E3B35;
+  color-scheme: dark;
+}
+
+html,
+body {
+  background-color: var(--bg-paper);
+  color: var(--ink-primary);
+  font-family: var(--font-sans);
+  min-height: 100%;
+}
+
+.font-serif {
+  font-optical-sizing: auto;
+}
+
+.book-shadow {
+  box-shadow:
+    0 1px 2px rgba(28, 25, 23, 0.08),
+    0 10px 22px -8px rgba(28, 25, 23, 0.22),
+    0 2px 5px -1px rgba(28, 25, 23, 0.08);
+}
+
+.dark .book-shadow {
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.45),
+    0 12px 24px -8px rgba(0, 0, 0, 0.65),
+    0 0 0 1px rgba(255, 255, 255, 0.06);
+}
+
+.book-spine-overlay {
+  box-shadow:
+    inset 6px 0 10px -4px rgba(255, 255, 255, 0.24),
+    inset 1px 0 0 rgba(255, 255, 255, 0.16),
+    inset -1px 0 2px rgba(0, 0, 0, 0.14);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Quiet custom scrollbars for horizontal shelves */
+.shelf-scroll::-webkit-scrollbar {
+  height: 6px;
+}
+
+.shelf-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.shelf-scroll::-webkit-scrollbar-thumb {
+  background-color: var(--border-strong);
+  border-radius: 9999px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

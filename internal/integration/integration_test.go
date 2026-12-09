@@ -1,0 +1,932 @@
+//go:build integration
+
+package integration_test
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/xml"
+	"fmt"
+	"image"
+	"image/color"
+	"image/png"
+	"io"
+	"log/slog"
+	"math"
+	"mime/multipart"
+	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+
+	"github.com/abs3ntdev/spine/internal/acquisition"
+	"github.com/abs3ntdev/spine/internal/api"
+	"github.com/abs3ntdev/spine/internal/auth"
+	"github.com/abs3ntdev/spine/internal/config"
+	"github.com/abs3ntdev/spine/internal/crypto"
+	"github.com/abs3ntdev/spine/internal/db"
+	"github.com/abs3ntdev/spine/internal/epub"
+	"github.com/abs3ntdev/spine/internal/hardcover"
+	"github.com/abs3ntdev/spine/internal/jobs"
+	"github.com/abs3ntdev/spine/internal/kosync"
+	"github.com/abs3ntdev/spine/internal/library"
+	"github.com/abs3ntdev/spine/internal/model"
+	"github.com/abs3ntdev/spine/internal/opds"
+)
+
+func TestEndToEndPostgres18(t *testing.T) {
+	adminDBURL := strings.TrimSpace(os.Getenv("TEST_POSTGRES_URL"))
+	if adminDBURL == "" {
+		t.Skip("TEST_POSTGRES_URL is not set; skipping PostgreSQL 18 integration test")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	// Create an isolated random database on the target PostgreSQL 18 server and drop it on cleanup.
+	testDBURL, dbName := createIsolatedDatabase(t, ctx, adminDBURL)
+	t.Logf("using isolated integration test database %q", dbName)
+
+	dataDir := t.TempDir()
+	cfg := &config.Config{
+		ListenAddr:     ":0",
+		DatabaseURL:    testDBURL,
+		DatabaseSchema: "public",
+		LibraryDir:     filepath.Join(dataDir, "library"),
+		CoversDir:      filepath.Join(dataDir, "covers"),
+		CacheDir:       filepath.Join(dataDir, "cache"),
+		SecretKey:      "spine-integration-test-secret-key-32-bytes-min",
+		Auth: config.AuthConfig{
+			CookieSecure:    false, // httptest server uses plain HTTP
+			SessionTTLHours: 24,
+		},
+		Hardcover: config.HardcoverConfig{
+			Endpoint: "https://api.hardcover.app/v1/graphql",
+		},
+		QBittorrent: config.QBittorrentConfig{
+			Category: "books",
+		},
+	}
+
+	for _, dir := range []string{cfg.LibraryDir, cfg.CoversDir, cfg.CacheDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("create data dir %q: %v", dir, err)
+		}
+	}
+
+	log := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
+
+	// 1. Open pool and apply Goose + River migrations on PostgreSQL 18.
+	pool, err := db.Open(ctx, cfg.DatabaseURL, cfg.DatabaseSchema)
+	if err != nil {
+		t.Fatalf("db.Open failed: %v", err)
+	}
+	t.Cleanup(pool.Close)
+
+	if err := db.Migrate(ctx, pool, cfg.DatabaseSchema); err != nil {
+		t.Fatalf("db.Migrate failed: %v", err)
+	}
+
+	box := crypto.NewBox(cfg.SecretKey)
+	hcClient := hardcover.NewClient(cfg.Hardcover.Endpoint, cfg.Hardcover.DefaultToken, log)
+	prowlarrClient := acquisition.NewProwlarrClient(cfg.Prowlarr, log)
+	qbitClient := acquisition.NewQBitClient(cfg.QBittorrent, log)
+	authSvc := auth.NewService(pool, box, cfg.Auth, log)
+	libSvc := library.NewService(pool, cfg, hcClient, log)
+
+	riverClient, err := jobs.NewClient(ctx, pool, jobs.Deps{
+		Config:    cfg,
+		Pool:      pool,
+		Auth:      authSvc,
+		Library:   libSvc,
+		Hardcover: hcClient,
+		QBit:      qbitClient,
+		Log:       log,
+	})
+	if err != nil {
+		t.Fatalf("jobs.NewClient failed: %v", err)
+	}
+	if err := riverClient.Start(ctx); err != nil {
+		t.Fatalf("riverClient.Start failed: %v", err)
+	}
+	t.Cleanup(func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer stopCancel()
+		if err := riverClient.Stop(stopCtx); err != nil {
+			t.Logf("riverClient.Stop warning: %v", err)
+		}
+	})
+
+	kosyncHandler := kosync.NewHandler(pool, authSvc, log, nil)
+	opdsHandler := opds.NewHandler(cfg, authSvc, libSvc, log)
+	apiServer := api.NewServer(api.ServerParams{
+		Config:    cfg,
+		Pool:      pool,
+		Auth:      authSvc,
+		Library:   libSvc,
+		Hardcover: hcClient,
+		Prowlarr:  prowlarrClient,
+		QBit:      qbitClient,
+		River:     riverClient,
+		KOSync:    kosyncHandler,
+		OPDS:      opdsHandler,
+		Log:       log,
+	})
+
+	ts := httptest.NewServer(apiServer.Router())
+	t.Cleanup(ts.Close)
+	cfg.PublicBaseURL = ts.URL
+
+	adminClient := newCookieClient(t)
+	spouseClient := newCookieClient(t)
+
+	// 2. Verify /healthz returns 200 OK.
+	t.Run("healthz", func(t *testing.T) {
+		resp := doReq(t, adminClient, http.MethodGet, ts.URL+"/healthz", nil, nil)
+		defer resp.Body.Close()
+		assertStatus(t, resp, http.StatusOK)
+
+		var payload map[string]string
+		decodeJSON(t, resp.Body, &payload)
+		if payload["status"] != "ok" {
+			t.Fatalf("expected status=ok, got %+v", payload)
+		}
+	})
+
+	// 3. Auth status -> setup admin -> GET /me -> create spouse -> login as spouse.
+	type meResponse struct {
+		User         *model.User `json:"user"`
+		OPDSURL      string      `json:"opds_url"`
+		OPDSPiccoURL string      `json:"opds_picco_url"`
+		KOSyncURL    string      `json:"kosync_url"`
+	}
+	var adminMe meResponse
+
+	t.Run("auth_setup_and_multiuser", func(t *testing.T) {
+		// Initial status must require setup.
+		resp := doReq(t, adminClient, http.MethodGet, ts.URL+"/api/v1/auth/status", nil, nil)
+		defer resp.Body.Close()
+		assertStatus(t, resp, http.StatusOK)
+
+		var statusResp struct {
+			NeedsSetup bool        `json:"needs_setup"`
+			User       *model.User `json:"user"`
+		}
+		decodeJSON(t, resp.Body, &statusResp)
+		if !statusResp.NeedsSetup {
+			t.Fatalf("expected needs_setup=true on fresh database")
+		}
+		if statusResp.User != nil {
+			t.Fatalf("expected user=nil before setup, got %+v", statusResp.User)
+		}
+
+		// Create initial admin account.
+		setupResp := doJSON(t, adminClient, http.MethodPost, ts.URL+"/api/v1/auth/setup", map[string]any{
+			"username":     "alice",
+			"display_name": "Alice Admin",
+			"password":     "alice-secret-123",
+		}, nil)
+		defer setupResp.Body.Close()
+		assertStatus(t, setupResp, http.StatusCreated)
+
+		// Verify /api/v1/me returns device URLs.
+		meResp := doReq(t, adminClient, http.MethodGet, ts.URL+"/api/v1/me", nil, nil)
+		defer meResp.Body.Close()
+		assertStatus(t, meResp, http.StatusOK)
+		decodeJSON(t, meResp.Body, &adminMe)
+
+		if adminMe.User == nil || adminMe.User.Username != "alice" || adminMe.User.Role != model.RoleAdmin {
+			t.Fatalf("unexpected admin /me user: %+v", adminMe.User)
+		}
+		if !strings.Contains(adminMe.OPDSURL, "/opds/t/") {
+			t.Fatalf("expected opds_url to contain /opds/t/, got %q", adminMe.OPDSURL)
+		}
+		if !strings.Contains(adminMe.OPDSPiccoURL, "/opds/t/") || !strings.HasSuffix(adminMe.OPDSPiccoURL, "/picco") {
+			t.Fatalf("expected opds_picco_url to end with /picco, got %q", adminMe.OPDSPiccoURL)
+		}
+		if !strings.HasSuffix(adminMe.KOSyncURL, "/kosync") {
+			t.Fatalf("expected kosync_url to end with /kosync, got %q", adminMe.KOSyncURL)
+		}
+
+		// Create spouse account as admin.
+		createUserResp := doJSON(t, adminClient, http.MethodPost, ts.URL+"/api/v1/admin/users", map[string]any{
+			"username":     "bob",
+			"display_name": "Bob Spouse",
+			"password":     "bob-secret-123",
+			"role":         model.RoleMember,
+		}, nil)
+		defer createUserResp.Body.Close()
+		assertStatus(t, createUserResp, http.StatusCreated)
+
+		// Login as spouse with separate cookie jar.
+		loginResp := doJSON(t, spouseClient, http.MethodPost, ts.URL+"/api/v1/auth/login", map[string]any{
+			"username": "bob",
+			"password": "bob-secret-123",
+		}, nil)
+		defer loginResp.Body.Close()
+		assertStatus(t, loginResp, http.StatusOK)
+
+		spouseMeResp := doReq(t, spouseClient, http.MethodGet, ts.URL+"/api/v1/me", nil, nil)
+		defer spouseMeResp.Body.Close()
+		assertStatus(t, spouseMeResp, http.StatusOK)
+		var spouseMe meResponse
+		decodeJSON(t, spouseMeResp.Body, &spouseMe)
+		if spouseMe.User == nil || spouseMe.User.Username != "bob" {
+			t.Fatalf("unexpected spouse /me user: %+v", spouseMe.User)
+		}
+	})
+
+	// 4. Build synthetic EPUB with 1200x1200 color PNG cover + 2 XHTML chapters, upload, and verify duplicate 409.
+	ch1Bytes := []byte(`<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Chapter 1</title></head><body><h1>Chapter One</h1><p>First chapter paragraph with a reference to the cover.</p></body></html>`)
+	ch2Bytes := []byte(`<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Chapter 2</title></head><body><h1>Chapter Two</h1><p>Second chapter paragraph for XPointer verification across devices.</p></body></html>`)
+
+	srcEPUBPath := filepath.Join(t.TempDir(), "left-hand-of-spine.epub")
+	buildSyntheticEPUB(t, srcEPUBPath, "The Left Hand of Spine", "Ursula K. Tester", makeColorPNG(t, 1200, 1200), map[string][]byte{
+		"text/ch1.xhtml": ch1Bytes,
+		"text/ch2.xhtml": ch2Bytes,
+	})
+
+	var uploadedDetail model.BookDetail
+
+	t.Run("upload_epub_and_duplicate_conflict", func(t *testing.T) {
+		resp := uploadEPUB(t, adminClient, ts.URL+"/api/v1/books/upload", srcEPUBPath, "left-hand-of-spine.epub")
+		defer resp.Body.Close()
+		assertStatus(t, resp, http.StatusCreated)
+		decodeJSON(t, resp.Body, &uploadedDetail)
+
+		if uploadedDetail.Book.ID == uuid.Nil {
+			t.Fatalf("expected non-nil book ID")
+		}
+		if uploadedDetail.Book.Title != "The Left Hand of Spine" {
+			t.Fatalf("expected title %q, got %q", "The Left Hand of Spine", uploadedDetail.Book.Title)
+		}
+		if len(uploadedDetail.Files) == 0 {
+			t.Fatalf("expected at least 1 book file after upload")
+		}
+
+		// Re-uploading the exact same EPUB must return 409 Conflict.
+		dupResp := uploadEPUB(t, adminClient, ts.URL+"/api/v1/books/upload", srcEPUBPath, "left-hand-of-spine.epub")
+		defer dupResp.Body.Close()
+		assertStatus(t, dupResp, http.StatusConflict)
+	})
+
+	// 5. Generate Picco variant, verify both OPDS feeds, and assert identical XHTML bytes across downloaded variants.
+	var (
+		stdPartialMD5   string
+		piccoPartialMD5 string
+	)
+
+	t.Run("picco_variant_and_opds_feeds", func(t *testing.T) {
+		stdFile, err := libSvc.GetBookFile(ctx, uploadedDetail.Book.ID, model.VariantStandard)
+		if err != nil {
+			t.Fatalf("GetBookFile(standard) failed: %v", err)
+		}
+		piccoFile, err := libSvc.EnsurePiccoVariant(ctx, uploadedDetail.Book.ID)
+		if err != nil {
+			t.Fatalf("EnsurePiccoVariant failed: %v", err)
+		}
+		if piccoFile.Variant != model.VariantPicco {
+			t.Fatalf("expected picco variant, got %q", piccoFile.Variant)
+		}
+
+		// Verify standard and Picco OPDS root navigation feeds are valid Atom XML.
+		stdRoot := fetchAtomFeed(t, adminClient, adminMe.OPDSURL)
+		if stdRoot.Title == "" || len(stdRoot.Entries) == 0 {
+			t.Fatalf("expected non-empty standard OPDS root feed, got %+v", stdRoot)
+		}
+		piccoRoot := fetchAtomFeed(t, adminClient, adminMe.OPDSPiccoURL)
+		if piccoRoot.Title == "" || len(piccoRoot.Entries) == 0 {
+			t.Fatalf("expected non-empty picco OPDS root feed, got %+v", piccoRoot)
+		}
+
+		// Follow acquisition feeds (/all) for both standard and Picco and confirm our book appears.
+		stdFeed := fetchAtomFeed(t, adminClient, adminMe.OPDSURL+"/all")
+		stdHref := findAcquisitionHref(t, stdFeed, uploadedDetail.Book.Title)
+
+		piccoFeed := fetchAtomFeed(t, adminClient, adminMe.OPDSPiccoURL+"/all")
+		piccoHref := findAcquisitionHref(t, piccoFeed, uploadedDetail.Book.Title)
+
+		// Download both EPUBs through OPDS.
+		stdBytes := downloadEPUB(t, adminClient, stdHref)
+		piccoBytes := downloadEPUB(t, adminClient, piccoHref)
+
+		if len(piccoBytes) >= len(stdBytes) {
+			t.Fatalf("expected Picco EPUB (%d bytes) to be smaller than standard EPUB (%d bytes)", len(piccoBytes), len(stdBytes))
+		}
+
+		// Verify both downloaded EPUBs are valid zips with byte-for-byte identical XHTML entries.
+		stdXHTML := extractXHTMLEntries(t, stdBytes)
+		piccoXHTML := extractXHTMLEntries(t, piccoBytes)
+
+		if len(stdXHTML) != 2 || len(piccoXHTML) != 2 {
+			t.Fatalf("expected 2 XHTML entries in both variants, got std=%d picco=%d", len(stdXHTML), len(piccoXHTML))
+		}
+		for name, wantBytes := range stdXHTML {
+			gotBytes, ok := piccoXHTML[name]
+			if !ok {
+				t.Fatalf("Picco EPUB missing XHTML entry %q", name)
+			}
+			if !bytes.Equal(wantBytes, gotBytes) {
+				t.Fatalf("XHTML entry %q differs between standard and Picco EPUBs", name)
+			}
+		}
+
+		stdPartialMD5, err = epub.PartialMD5(stdFile.FilePath)
+		if err != nil {
+			t.Fatalf("PartialMD5(standard) failed: %v", err)
+		}
+		piccoPartialMD5, err = epub.PartialMD5(piccoFile.FilePath)
+		if err != nil {
+			t.Fatalf("PartialMD5(picco) failed: %v", err)
+		}
+		if stdPartialMD5 == "" || piccoPartialMD5 == "" {
+			t.Fatalf("expected non-empty partial MD5 hashes: std=%q picco=%q", stdPartialMD5, piccoPartialMD5)
+		}
+		if stdPartialMD5 == piccoPartialMD5 {
+			t.Fatalf("expected standard and Picco EPUBs to have distinct partial MD5 hashes, both were %q", stdPartialMD5)
+		}
+	})
+
+	// 6. Cross-device KOSync verification (Kobo standard <-> BOOX Picco, regression block, multi-user isolation).
+	aliceKOSyncPass := "alice-kosync-device-pass"
+	aliceKOSyncKey := auth.MD5Hex(aliceKOSyncPass)
+	bobKOSyncKey := auth.MD5Hex("bob-secret-123")
+	const targetXPointer = "/body/DocFragment[2]/body/p[1]/text().12"
+
+	t.Run("cross_device_kosync_and_regression_guard", func(t *testing.T) {
+		// User 1 sets KOSync password via PATCH /api/v1/me.
+		patchResp := doJSON(t, adminClient, http.MethodPatch, ts.URL+"/api/v1/me", map[string]any{
+			"kosync_password": aliceKOSyncPass,
+		}, nil)
+		defer patchResp.Body.Close()
+		assertStatus(t, patchResp, http.StatusOK)
+
+		aliceHeaders := map[string]string{
+			"x-auth-user": "alice",
+			"x-auth-key":  aliceKOSyncKey,
+		}
+
+		// Authenticate via GET /kosync/users/auth.
+		authResp := doReq(t, http.DefaultClient, http.MethodGet, ts.URL+"/kosync/users/auth", nil, aliceHeaders)
+		defer authResp.Body.Close()
+		assertStatus(t, authResp, http.StatusOK)
+		var authPayload map[string]string
+		decodeJSON(t, authResp.Body, &authPayload)
+		if authPayload["authorized"] != "OK" {
+			t.Fatalf("expected authorized=OK, got %+v", authPayload)
+		}
+
+		// Push 0.42 + XPointer using the standard EPUB's partialMD5 (Kobo KOReader).
+		putResp := doJSON(t, http.DefaultClient, http.MethodPut, ts.URL+"/kosync/syncs/progress", map[string]any{
+			"document":   stdPartialMD5,
+			"progress":   targetXPointer,
+			"percentage": 0.42,
+			"device":     "Kobo Libra 2",
+			"device_id":  "kobo-libra-01",
+		}, aliceHeaders)
+		defer putResp.Body.Close()
+		assertStatus(t, putResp, http.StatusOK)
+
+		// Pull using the Picco-optimized EPUB's partialMD5 (BOOX Picco CrossPoint).
+		getPiccoResp := doReq(t, http.DefaultClient, http.MethodGet, ts.URL+"/kosync/syncs/progress/"+piccoPartialMD5, nil, aliceHeaders)
+		defer getPiccoResp.Body.Close()
+		assertStatus(t, getPiccoResp, http.StatusOK)
+
+		var progressResp struct {
+			Document   string  `json:"document"`
+			Progress   string  `json:"progress"`
+			Percentage float64 `json:"percentage"`
+			Device     string  `json:"device"`
+			DeviceID   string  `json:"device_id"`
+			Timestamp  int64   `json:"timestamp"`
+		}
+		decodeJSON(t, getPiccoResp.Body, &progressResp)
+		if math.Abs(progressResp.Percentage-0.42) > 1e-9 {
+			t.Fatalf("expected percentage 0.42 from Picco hash lookup, got %v", progressResp.Percentage)
+		}
+		if progressResp.Progress != targetXPointer {
+			t.Fatalf("expected XPointer %q, got %q", targetXPointer, progressResp.Progress)
+		}
+
+		// Push accidental 0.0 regression from second device -> must be blocked.
+		regressResp := doJSON(t, http.DefaultClient, http.MethodPut, ts.URL+"/kosync/syncs/progress", map[string]any{
+			"document":   piccoPartialMD5,
+			"progress":   "/body/DocFragment[1]/body/p[1]/text().0",
+			"percentage": 0.0,
+			"device":     "BOOX Picco",
+			"device_id":  "picco-01",
+		}, aliceHeaders)
+		defer regressResp.Body.Close()
+		assertStatus(t, regressResp, http.StatusOK)
+
+		// Subsequent GET must still return 0.42 + original XPointer.
+		afterRegressResp := doReq(t, http.DefaultClient, http.MethodGet, ts.URL+"/kosync/syncs/progress/"+piccoPartialMD5, nil, aliceHeaders)
+		defer afterRegressResp.Body.Close()
+		assertStatus(t, afterRegressResp, http.StatusOK)
+
+		var afterProgress struct {
+			Progress   string  `json:"progress"`
+			Percentage float64 `json:"percentage"`
+		}
+		decodeJSON(t, afterRegressResp.Body, &afterProgress)
+		if math.Abs(afterProgress.Percentage-0.42) > 1e-9 {
+			t.Fatalf("expected regression to be blocked (percentage 0.42), got %v", afterProgress.Percentage)
+		}
+		if afterProgress.Progress != targetXPointer {
+			t.Fatalf("expected XPointer to remain %q, got %q", targetXPointer, afterProgress.Progress)
+		}
+
+		// Progress events audit log must contain the rejected regression event.
+		eventsResp := doReq(t, adminClient, http.MethodGet, ts.URL+"/api/v1/books/"+uploadedDetail.Book.ID.String()+"/progress/events", nil, nil)
+		defer eventsResp.Body.Close()
+		assertStatus(t, eventsResp, http.StatusOK)
+
+		var eventsPayload struct {
+			Events []model.ProgressEvent `json:"events"`
+		}
+		decodeJSON(t, eventsResp.Body, &eventsPayload)
+		foundRejected := false
+		for _, ev := range eventsPayload.Events {
+			if !ev.Accepted && ev.Percentage == 0.0 && ev.RejectReason != "" {
+				foundRejected = true
+				break
+			}
+		}
+		if !foundRejected {
+			t.Fatalf("expected a rejected 0.0 progress event in audit log, got %+v", eventsPayload.Events)
+		}
+
+		// User 2 (spouse) pulling the same book must get {} (independent per-user progress).
+		bobHeaders := map[string]string{
+			"x-auth-user": "bob",
+			"x-auth-key":  bobKOSyncKey,
+		}
+		bobResp := doReq(t, http.DefaultClient, http.MethodGet, ts.URL+"/kosync/syncs/progress/"+stdPartialMD5, nil, bobHeaders)
+		defer bobResp.Body.Close()
+		assertStatus(t, bobResp, http.StatusOK)
+
+		var bobProgress map[string]any
+		decodeJSON(t, bobResp.Body, &bobProgress)
+		if len(bobProgress) != 0 {
+			t.Fatalf("expected empty {} KOSync progress for spouse user, got %+v", bobProgress)
+		}
+	})
+
+	// 7. Unlinked sideload KOSync -> Link to Book.
+	t.Run("unlinked_sideload_kosync_and_link", func(t *testing.T) {
+		unknownHash := "deadbeef0123456789abcdef01234567"
+		aliceHeaders := map[string]string{
+			"x-auth-user": "alice",
+			"x-auth-key":  aliceKOSyncKey,
+		}
+
+		// Push progress for an unrecognized sideloaded EPUB hash.
+		putResp := doJSON(t, http.DefaultClient, http.MethodPut, ts.URL+"/kosync/syncs/progress", map[string]any{
+			"document":   unknownHash,
+			"progress":   "/body/DocFragment[2]/body/p[1]/text().55",
+			"percentage": 0.68,
+			"device":     "Kobo Sideload",
+			"device_id":  "kobo-libra-01",
+		}, aliceHeaders)
+		defer putResp.Body.Close()
+		assertStatus(t, putResp, http.StatusOK)
+
+		type unlinkedItem struct {
+			DocumentHash    string  `json:"document_hash"`
+			Percentage      float64 `json:"percentage"`
+			ProgressLocator string  `json:"progress_locator"`
+			Device          string  `json:"device"`
+			DeviceID        string  `json:"device_id"`
+		}
+		type unlinkedListResp struct {
+			Items []unlinkedItem `json:"items"`
+		}
+
+		// GET /api/v1/kosync/unlinked must list the unknown hash.
+		listResp := doReq(t, adminClient, http.MethodGet, ts.URL+"/api/v1/kosync/unlinked", nil, nil)
+		defer listResp.Body.Close()
+		assertStatus(t, listResp, http.StatusOK)
+
+		var before unlinkedListResp
+		decodeJSON(t, listResp.Body, &before)
+		found := false
+		for _, it := range before.Items {
+			if it.DocumentHash == unknownHash {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected unknown hash %q in GET /api/v1/kosync/unlinked, got %+v", unknownHash, before.Items)
+		}
+
+		// Link the unknown hash to our catalog book.
+		linkResp := doJSON(t, adminClient, http.MethodPost, ts.URL+"/api/v1/kosync/unlinked/"+unknownHash+"/link", map[string]any{
+			"book_id": uploadedDetail.Book.ID.String(),
+		}, nil)
+		defer linkResp.Body.Close()
+		if linkResp.StatusCode < 200 || linkResp.StatusCode >= 300 {
+			body, _ := io.ReadAll(linkResp.Body)
+			t.Fatalf("expected 2xx from link unlinked kosync, got %d: %s", linkResp.StatusCode, string(body))
+		}
+
+		// Verify it disappears from GET /api/v1/kosync/unlinked.
+		afterResp := doReq(t, adminClient, http.MethodGet, ts.URL+"/api/v1/kosync/unlinked", nil, nil)
+		defer afterResp.Body.Close()
+		assertStatus(t, afterResp, http.StatusOK)
+
+		var after unlinkedListResp
+		decodeJSON(t, afterResp.Body, &after)
+		for _, it := range after.Items {
+			if it.DocumentHash == unknownHash {
+				t.Fatalf("expected hash %q to be removed from unlinked list after linking, still present: %+v", unknownHash, after.Items)
+			}
+		}
+	})
+
+	// 8. Admin Health & Jobs.
+	t.Run("admin_health_and_jobs", func(t *testing.T) {
+		healthResp := doReq(t, adminClient, http.MethodGet, ts.URL+"/api/v1/admin/health", nil, nil)
+		defer healthResp.Body.Close()
+		assertStatus(t, healthResp, http.StatusOK)
+
+		var health struct {
+			Database struct {
+				OK      bool   `json:"ok"`
+				Version string `json:"version"`
+				Error   string `json:"error"`
+			} `json:"database"`
+		}
+		decodeJSON(t, healthResp.Body, &health)
+		if !health.Database.OK {
+			t.Fatalf("expected admin health database.ok=true, got %+v", health.Database)
+		}
+		if !strings.Contains(health.Database.Version, "18") {
+			t.Fatalf("expected PostgreSQL 18 version in admin health, got %q", health.Database.Version)
+		}
+
+		jobsResp := doReq(t, adminClient, http.MethodGet, ts.URL+"/api/v1/admin/jobs", nil, nil)
+		defer jobsResp.Body.Close()
+		assertStatus(t, jobsResp, http.StatusOK)
+
+		var jobsPayload struct {
+			Jobs []struct {
+				ID    int64  `json:"id"`
+				Kind  string `json:"kind"`
+				State string `json:"state"`
+			} `json:"jobs"`
+		}
+		decodeJSON(t, jobsResp.Body, &jobsPayload)
+	})
+}
+
+// --- Database isolation helper ---
+
+func createIsolatedDatabase(t *testing.T, ctx context.Context, adminDBURL string) (string, string) {
+	t.Helper()
+
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		t.Fatalf("generate random db suffix: %v", err)
+	}
+	dbName := "spine_int_" + hex.EncodeToString(suffix[:])
+
+	adminConn, err := pgx.Connect(ctx, adminDBURL)
+	if err != nil {
+		t.Fatalf("connect to TEST_POSTGRES_URL: %v", err)
+	}
+	if _, err := adminConn.Exec(ctx, fmt.Sprintf("CREATE DATABASE %s", pgx.Identifier{dbName}.Sanitize())); err != nil {
+		_ = adminConn.Close(ctx)
+		t.Fatalf("create isolated test database %q: %v", dbName, err)
+	}
+	if err := adminConn.Close(ctx); err != nil {
+		t.Fatalf("close admin pgx connection: %v", err)
+	}
+
+	t.Cleanup(func() {
+		dropCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		conn, err := pgx.Connect(dropCtx, adminDBURL)
+		if err != nil {
+			t.Logf("cleanup reconnect to TEST_POSTGRES_URL failed: %v", err)
+			return
+		}
+		defer conn.Close(dropCtx)
+
+		_, _ = conn.Exec(dropCtx, `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`, dbName)
+		if _, err := conn.Exec(dropCtx, fmt.Sprintf("DROP DATABASE IF EXISTS %s", pgx.Identifier{dbName}.Sanitize())); err != nil {
+			t.Logf("cleanup drop database %q failed: %v", dbName, err)
+		}
+	})
+
+	parsed, err := url.Parse(adminDBURL)
+	if err != nil {
+		t.Fatalf("parse TEST_POSTGRES_URL: %v", err)
+	}
+	parsed.Path = "/" + dbName
+	return parsed.String(), dbName
+}
+
+// --- HTTP test helpers ---
+
+func newCookieClient(t *testing.T) *http.Client {
+	t.Helper()
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatalf("create cookie jar: %v", err)
+	}
+	return &http.Client{
+		Jar:     jar,
+		Timeout: 30 * time.Second,
+	}
+}
+
+func doReq(t *testing.T, client *http.Client, method, targetURL string, body io.Reader, headers map[string]string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(method, targetURL, body)
+	if err != nil {
+		t.Fatalf("create %s %s request: %v", method, targetURL, err)
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("execute %s %s: %v", method, targetURL, err)
+	}
+	return resp
+}
+
+func doJSON(t *testing.T, client *http.Client, method, targetURL string, payload any, headers map[string]string) *http.Response {
+	t.Helper()
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal json for %s %s: %v", method, targetURL, err)
+	}
+	merged := map[string]string{"Content-Type": "application/json"}
+	for k, v := range headers {
+		merged[k] = v
+	}
+	return doReq(t, client, method, targetURL, bytes.NewReader(raw), merged)
+}
+
+func uploadEPUB(t *testing.T, client *http.Client, targetURL, filePath, filename string) *http.Response {
+	t.Helper()
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		t.Fatalf("read epub %q: %v", filePath, err)
+	}
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	part, err := mw.CreateFormFile("file", filename)
+	if err != nil {
+		t.Fatalf("create multipart form file: %v", err)
+	}
+	if _, err := part.Write(data); err != nil {
+		t.Fatalf("write multipart epub bytes: %v", err)
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatalf("close multipart writer: %v", err)
+	}
+	return doReq(t, client, http.MethodPost, targetURL, &body, map[string]string{
+		"Content-Type": mw.FormDataContentType(),
+	})
+}
+
+func assertStatus(t *testing.T, resp *http.Response, want int) {
+	t.Helper()
+	if resp.StatusCode != want {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("unexpected HTTP status for %s %s: got %d, want %d; body=%s",
+			resp.Request.Method, resp.Request.URL.String(), resp.StatusCode, want, string(body))
+	}
+}
+
+func decodeJSON(t *testing.T, r io.Reader, dst any) {
+	t.Helper()
+	raw, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("read JSON response body: %v", err)
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
+		t.Fatalf("decode JSON response (%s): %v", string(raw), err)
+	}
+}
+
+// --- OPDS / Atom helpers ---
+
+type atomFeed struct {
+	XMLName xml.Name    `xml:"feed"`
+	ID      string      `xml:"id"`
+	Title   string      `xml:"title"`
+	Entries []atomEntry `xml:"entry"`
+}
+
+type atomEntry struct {
+	ID    string     `xml:"id"`
+	Title string     `xml:"title"`
+	Links []atomLink `xml:"link"`
+}
+
+type atomLink struct {
+	Rel  string `xml:"rel,attr"`
+	Href string `xml:"href,attr"`
+	Type string `xml:"type,attr"`
+}
+
+func fetchAtomFeed(t *testing.T, client *http.Client, feedURL string) atomFeed {
+	t.Helper()
+	resp := doReq(t, client, http.MethodGet, feedURL, nil, nil)
+	defer resp.Body.Close()
+	assertStatus(t, resp, http.StatusOK)
+
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read OPDS feed %q: %v", feedURL, err)
+	}
+	var feed atomFeed
+	if err := xml.Unmarshal(raw, &feed); err != nil {
+		t.Fatalf("parse Atom XML from %q: %v\nbody:\n%s", feedURL, err, string(raw))
+	}
+	return feed
+}
+
+func findAcquisitionHref(t *testing.T, feed atomFeed, wantTitle string) string {
+	t.Helper()
+	for _, entry := range feed.Entries {
+		if entry.Title != wantTitle {
+			continue
+		}
+		for _, link := range entry.Links {
+			if link.Rel == "http://opds-spec.org/acquisition" && link.Type == "application/epub+zip" && link.Href != "" {
+				return link.Href
+			}
+		}
+	}
+	t.Fatalf("book %q with EPUB acquisition link not found in OPDS feed %q (%d entries)", wantTitle, feed.Title, len(feed.Entries))
+	return ""
+}
+
+func downloadEPUB(t *testing.T, client *http.Client, downloadURL string) []byte {
+	t.Helper()
+	resp := doReq(t, client, http.MethodGet, downloadURL, nil, nil)
+	defer resp.Body.Close()
+	assertStatus(t, resp, http.StatusOK)
+
+	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "application/epub+zip") {
+		t.Fatalf("expected Content-Type application/epub+zip from %q, got %q", downloadURL, ct)
+	}
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read EPUB download %q: %v", downloadURL, err)
+	}
+	if len(data) == 0 {
+		t.Fatalf("empty EPUB download from %q", downloadURL)
+	}
+	return data
+}
+
+func extractXHTMLEntries(t *testing.T, epubBytes []byte) map[string][]byte {
+	t.Helper()
+	zr, err := zip.NewReader(bytes.NewReader(epubBytes), int64(len(epubBytes)))
+	if err != nil {
+		t.Fatalf("open downloaded EPUB as zip: %v", err)
+	}
+	out := make(map[string][]byte)
+	for _, f := range zr.File {
+		if !strings.HasSuffix(strings.ToLower(f.Name), ".xhtml") {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			t.Fatalf("open zip entry %q: %v", f.Name, err)
+		}
+		data, err := io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil {
+			t.Fatalf("read zip entry %q: %v", f.Name, err)
+		}
+		out[f.Name] = data
+	}
+	return out
+}
+
+// --- Synthetic EPUB builder ---
+
+func buildSyntheticEPUB(t *testing.T, outPath, title, author string, coverPNG []byte, chapters map[string][]byte) {
+	t.Helper()
+
+	f, err := os.Create(outPath)
+	if err != nil {
+		t.Fatalf("create synthetic epub %q: %v", outPath, err)
+	}
+	defer f.Close()
+
+	zw := zip.NewWriter(f)
+
+	// 1. Stored mimetype entry (must be first per EPUB spec).
+	mh := &zip.FileHeader{Name: "mimetype", Method: zip.Store}
+	mw, err := zw.CreateHeader(mh)
+	if err != nil {
+		t.Fatalf("create mimetype entry: %v", err)
+	}
+	if _, err := mw.Write([]byte("application/epub+zip")); err != nil {
+		t.Fatalf("write mimetype: %v", err)
+	}
+
+	// 2. META-INF/container.xml.
+	writeZipEntry(t, zw, "META-INF/container.xml", []byte(`<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>`))
+
+	// 3. OEBPS/content.opf with deterministic chapter order.
+	chapterNames := []string{"text/ch1.xhtml", "text/ch2.xhtml"}
+	var manifestBuf, spineBuf strings.Builder
+	manifestBuf.WriteString(`    <item id="cover-img" href="images/cover.png" media-type="image/png" properties="cover-image"/>` + "\n")
+	for i, name := range chapterNames {
+		if _, ok := chapters[name]; !ok {
+			t.Fatalf("missing chapter %q", name)
+		}
+		id := fmt.Sprintf("ch%d", i+1)
+		manifestBuf.WriteString(fmt.Sprintf(`    <item id="%s" href="%s" media-type="application/xhtml+xml"/>`+"\n", id, name))
+		spineBuf.WriteString(fmt.Sprintf(`    <itemref idref="%s"/>`+"\n", id))
+	}
+
+	opf := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="bookid">urn:isbn:9780441478125</dc:identifier>
+    <dc:title>%s</dc:title>
+    <dc:creator>%s</dc:creator>
+    <dc:description>Synthetic EPUB for Spine PostgreSQL 18 integration testing.</dc:description>
+    <dc:language>en</dc:language>
+    <meta name="cover" content="cover-img"/>
+  </metadata>
+  <manifest>
+%s  </manifest>
+  <spine>
+%s  </spine>
+</package>`, title, author, manifestBuf.String(), spineBuf.String())
+	writeZipEntry(t, zw, "OEBPS/content.opf", []byte(opf))
+
+	// 4. Write large color PNG cover before chapters so PartialMD5 samples overlap image bytes.
+	writeZipEntry(t, zw, "OEBPS/images/cover.png", coverPNG)
+
+	// 5. Write XHTML chapters.
+	for _, name := range chapterNames {
+		writeZipEntry(t, zw, "OEBPS/"+name, chapters[name])
+	}
+
+	if err := zw.Close(); err != nil {
+		t.Fatalf("close synthetic epub zip: %v", err)
+	}
+}
+
+func writeZipEntry(t *testing.T, zw *zip.Writer, name string, data []byte) {
+	t.Helper()
+	w, err := zw.Create(name)
+	if err != nil {
+		t.Fatalf("create zip entry %q: %v", name, err)
+	}
+	if _, err := w.Write(data); err != nil {
+		t.Fatalf("write zip entry %q: %v", name, err)
+	}
+}
+
+func makeColorPNG(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetRGBA(x, y, color.RGBA{
+				R: uint8((x*13 + y*7 + (x ^ y)) % 256),
+				G: uint8((x*5 + y*23 + (x | y)) % 256),
+				B: uint8((x*17 + y*11) % 256),
+				A: 255,
+			})
+		}
+	}
+	var buf bytes.Buffer
+	enc := &png.Encoder{CompressionLevel: png.NoCompression}
+	if err := enc.Encode(&buf, img); err != nil {
+		t.Fatalf("encode %dx%d PNG: %v", w, h, err)
+	}
+	return buf.Bytes()
+}
