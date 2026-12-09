@@ -301,8 +301,8 @@ func (q *QBitClient) doAuth(ctx context.Context, fn func() (*resty.Response, err
 		return nil, err
 	}
 
-	if resp.StatusCode() == http.StatusForbidden && q.hasCredentials() {
-		q.log.Debug("qbittorrent returned 403; re-authenticating session")
+	if (resp.StatusCode() == http.StatusForbidden || resp.StatusCode() == http.StatusUnauthorized) && q.hasCredentials() {
+		q.log.Debug("qbittorrent returned auth error; re-authenticating session", "status", resp.StatusCode())
 		if err := q.ensureLoggedIn(ctx, true); err != nil {
 			return nil, err
 		}

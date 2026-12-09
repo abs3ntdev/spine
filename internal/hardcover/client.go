@@ -147,7 +147,9 @@ query FallbackSearchBooks($pattern: String!, $limit: Int!) {
     release_year
     release_date
     pages
-    default_edition_id
+    default_ebook_edition_id
+    default_physical_edition_id
+    default_cover_edition_id
     cached_tags
     image { url }
     contributions {
@@ -204,7 +206,9 @@ query GetBook($id: Int!) {
     release_year
     release_date
     pages
-    default_edition_id
+    default_ebook_edition_id
+    default_physical_edition_id
+    default_cover_edition_id
     cached_tags
     image { url }
     contributions {
@@ -289,7 +293,9 @@ query GetWantToRead($limit: Int!) {
         release_year
         release_date
         pages
-        default_edition_id
+        default_ebook_edition_id
+        default_physical_edition_id
+        default_cover_edition_id
         cached_tags
         image { url }
         contributions {

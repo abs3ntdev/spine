@@ -1605,7 +1605,7 @@ function HealthTile({
           {statusLabel}
         </span>
       </div>
-      <p title={detail} className="truncate font-mono text-xs text-ink-muted">
+      <p title={detail} className="break-words font-mono text-xs leading-relaxed text-ink-muted">
         {detail}
       </p>
     </div>

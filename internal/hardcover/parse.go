@@ -245,20 +245,23 @@ type rawEdition struct {
 }
 
 type rawBook struct {
-	ID               flexInt64         `json:"id"`
-	Slug             string            `json:"slug"`
-	Title            string            `json:"title"`
-	Subtitle         string            `json:"subtitle"`
-	Description      string            `json:"description"`
-	ReleaseYear      *int              `json:"release_year"`
-	ReleaseDate      string            `json:"release_date"`
-	Pages            *int              `json:"pages"`
-	DefaultEditionID *flexInt64        `json:"default_edition_id"`
-	CachedTags       json.RawMessage   `json:"cached_tags"`
-	Image            flexImageURL      `json:"image"`
-	Contributions    []rawContribution `json:"contributions"`
-	BookSeries       []rawBookSeries   `json:"book_series"`
-	Editions         []rawEdition      `json:"editions"`
+	ID                       flexInt64         `json:"id"`
+	Slug                     string            `json:"slug"`
+	Title                    string            `json:"title"`
+	Subtitle                 string            `json:"subtitle"`
+	Description              string            `json:"description"`
+	ReleaseYear              *int              `json:"release_year"`
+	ReleaseDate              string            `json:"release_date"`
+	Pages                    *int              `json:"pages"`
+	DefaultEditionID         *flexInt64        `json:"default_edition_id"`
+	DefaultEbookEditionID    *flexInt64        `json:"default_ebook_edition_id"`
+	DefaultPhysicalEditionID *flexInt64        `json:"default_physical_edition_id"`
+	DefaultCoverEditionID    *flexInt64        `json:"default_cover_edition_id"`
+	CachedTags               json.RawMessage   `json:"cached_tags"`
+	Image                    flexImageURL      `json:"image"`
+	Contributions            []rawContribution `json:"contributions"`
+	BookSeries               []rawBookSeries   `json:"book_series"`
+	Editions                 []rawEdition      `json:"editions"`
 }
 
 type rawUserBookRead struct {
@@ -526,9 +529,17 @@ func mapRawBook(rb *rawBook) model.HardcoverBook {
 	} else if y := parseReleaseYear(rb.ReleaseDate); y != nil {
 		book.PublishedYear = y
 	}
-	if rb.DefaultEditionID != nil && *rb.DefaultEditionID > 0 {
-		id := int64(*rb.DefaultEditionID)
-		book.DefaultEditionID = &id
+	for _, candidate := range []*flexInt64{
+		rb.DefaultEbookEditionID,
+		rb.DefaultPhysicalEditionID,
+		rb.DefaultCoverEditionID,
+		rb.DefaultEditionID,
+	} {
+		if candidate != nil && *candidate > 0 {
+			id := int64(*candidate)
+			book.DefaultEditionID = &id
+			break
+		}
 	}
 
 	for _, bs := range rb.BookSeries {
