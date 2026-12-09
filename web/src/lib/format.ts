@@ -75,6 +75,28 @@ export function formatDateTime(iso: string | null | undefined): string {
   })
 }
 
+export function formatShortDate(iso: string | null | undefined): string {
+  if (!iso) return '—'
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return '—'
+  return date.toLocaleDateString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  })
+}
+
+export function formatDuration(seconds: number | undefined | null): string {
+  if (!seconds || seconds <= 0 || Number.isNaN(seconds)) return '0m'
+  if (seconds < 60) return '< 1m'
+  const totalMinutes = Math.round(seconds / 60)
+  const hours = Math.floor(totalMinutes / 60)
+  const minutes = totalMinutes % 60
+  if (hours === 0) return `${minutes}m`
+  if (minutes === 0) return `${hours}h`
+  return `${hours}h ${minutes}m`
+}
+
 export function findVariantFile(files: BookFile[] | null | undefined, variant: Variant): BookFile | undefined {
   return (files ?? []).find((f) => f.variant === variant)
 }

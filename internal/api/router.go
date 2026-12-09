@@ -91,13 +91,20 @@ func (s *Server) Router() chi.Router {
 	})
 
 	if s.kosync != nil {
+		s.kosync.MountRoot(r)
 		r.Mount("/kosync", s.kosync.Routes())
+		r.Mount("/crosspoint", s.kosync.Routes())
 	}
 	if s.opds != nil {
 		r.Mount("/opds", s.opds.Routes())
 	}
 
 	r.Route("/api/v1", func(r chi.Router) {
+		// CrossPoint Sync v2 & KOReader plugin device-authenticated endpoints
+		if s.kosync != nil {
+			s.kosync.MountAPIV1(r)
+		}
+
 		// Auth endpoints
 		r.With(s.auth.OptionalUser).Get("/auth/status", s.handleAuthStatus)
 		r.Post("/auth/setup", s.handleAuthSetup)
@@ -114,6 +121,11 @@ func (s *Server) Router() chi.Router {
 			r.Post("/me/opds-token/rotate", s.handleRotateOPDSToken)
 			r.Get("/me/hardcover/status", s.handleHardcoverStatus)
 			r.Post("/me/hardcover/import-status", s.handleHardcoverImportStatus)
+			r.Get("/me/koplugin.zip", s.handleDownloadKOPlugin)
+			r.Post("/me/koplugin.zip", s.handleDownloadKOPlugin)
+
+			// Reading Log
+			r.Get("/reading-log", s.handleGetReadingLog)
 
 			// Admin
 			r.Route("/admin", func(r chi.Router) {
@@ -135,8 +147,15 @@ func (s *Server) Router() chi.Router {
 			r.Get("/books/{id}/cover", s.handleGetBookCover)
 			r.Post("/books/{id}/cover", s.handleUploadBookCover)
 			r.Get("/books/{id}/download", s.handleDownloadBook)
+			r.Post("/books/{id}/replace", s.handleReplaceBookEPUB)
 			r.Post("/books/{id}/progress", s.handleUpdateBookProgress)
 			r.Get("/books/{id}/progress/events", s.handleListBookProgressEvents)
+			r.Get("/books/{id}/annotations", s.handleListBookAnnotations)
+			r.Patch("/books/{id}/annotations/{annId}", s.handleUpdateBookAnnotation)
+			r.Delete("/books/{id}/annotations/{annId}", s.handleDeleteBookAnnotation)
+			r.Get("/books/{id}/bookmarks", s.handleListBookBookmarks)
+			r.Delete("/books/{id}/bookmarks/{bmId}", s.handleDeleteBookBookmark)
+			r.Get("/books/{id}/sessions", s.handleListBookSessions)
 
 			// Unlinked KOSync Progress
 			r.Get("/kosync/unlinked", s.handleListUnlinkedKOSync)
@@ -208,6 +227,7 @@ func (s *Server) spaHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/") ||
 			strings.HasPrefix(r.URL.Path, "/kosync/") ||
+			strings.HasPrefix(r.URL.Path, "/crosspoint/") ||
 			strings.HasPrefix(r.URL.Path, "/opds/") {
 			writeError(w, http.StatusNotFound, "not found")
 			return

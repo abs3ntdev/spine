@@ -2,6 +2,8 @@ package library
 
 import (
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,6 +35,8 @@ var (
 	ErrBookNotFound           = errors.New("book not found")
 	ErrShelfNotFound          = errors.New("shelf not found")
 	ErrFileNotFound           = errors.New("book file not found")
+	ErrAnnotationNotFound     = errors.New("annotation not found")
+	ErrBookmarkNotFound       = errors.New("bookmark not found")
 	ErrDuplicateBook          = errors.New("book already exists in library")
 	ErrDuplicateHardcoverBook = errors.New("book with this hardcover id already exists")
 	ErrForbidden              = errors.New("forbidden")
@@ -76,14 +80,15 @@ func NewService(pool *pgxpool.Pool, cfg *config.Config, hc *hardcover.Client, lo
 
 // ListBooksFilter controls catalog filtering, sorting, and pagination.
 type ListBooksFilter struct {
-	UserID  uuid.UUID
-	Query   string
-	ShelfID *uuid.UUID
-	Series  string
-	Status  string
-	Sort    string
-	Limit   int
-	Offset  int
+	UserID    uuid.UUID
+	Query     string
+	ShelfID   *uuid.UUID
+	Series    string
+	Status    string
+	Unmatched bool
+	Sort      string
+	Limit     int
+	Offset    int
 }
 
 type ListBooksResult struct {
@@ -132,11 +137,51 @@ type UpdateBookParams struct {
 	PageCount            *int
 	HardcoverID          *int64
 	HardcoverEditionID   *int64
+	LockedFields         *[]string
 	RefreshFromHardcover bool
 	HardcoverToken       string
 	CoverURL             string
 	CoverData            []byte
 	CoverMIME            string
+}
+
+// allowedLockedFields enumerates valid metadata lock field keys.
+var allowedLockedFields = map[string]struct{}{
+	"title":          {},
+	"authors":        {},
+	"series":         {},
+	"description":    {},
+	"tags":           {},
+	"cover":          {},
+	"isbn13":         {},
+	"published_year": {},
+	"page_count":     {},
+}
+
+// NormalizeLockedFields filters and deduplicates locked field names to allowed values.
+func NormalizeLockedFields(fields []string) []string {
+	out := make([]string, 0, len(fields))
+	seen := make(map[string]struct{}, len(fields))
+	for _, f := range fields {
+		key := strings.ToLower(strings.TrimSpace(f))
+		if _, ok := allowedLockedFields[key]; !ok {
+			continue
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, key)
+	}
+	return out
+}
+
+// ReplaceEPUBResult summarizes an EPUB replacement and automatic re-anchoring pass.
+type ReplaceEPUBResult struct {
+	Book                  *model.BookDetail `json:"book"`
+	ReanchoredProgress    int               `json:"reanchored_progress"`
+	ReanchoredAnnotations int               `json:"reanchored_annotations"`
+	UnanchoredAnnotations int               `json:"unanchored_annotations"`
 }
 
 // ListBooks returns paginated books with per-user reading progress, files, and shelf IDs.
@@ -168,6 +213,9 @@ func (s *Service) ListBooks(ctx context.Context, f ListBooksFilter) (*ListBooksR
 		where.And(`(rp.status IS NULL OR rp.status = ?)`, model.ProgressStatusUnread)
 	case model.ProgressStatusReading, model.ProgressStatusFinished:
 		where.And(`rp.status = ?`, strings.TrimSpace(f.Status))
+	}
+	if f.Unmatched {
+		where.And(`b.hardcover_id IS NULL`)
 	}
 
 	countQ := bqb.New(
@@ -202,9 +250,10 @@ func (s *Service) ListBooks(ctx context.Context, f ListBooksFilter) (*ListBooksR
 		`SELECT b.id, b.hardcover_id, b.hardcover_edition_id, b.title, b.sort_title,
 		        b.authors, b.authors_text, b.series_name, b.series_index, b.description,
 		        b.tags, b.isbn13, b.published_year, b.page_count, b.cover_path,
-		        b.metadata_rev, b.created_at, b.updated_at,
+		        b.locked_fields, b.metadata_rev, b.created_at, b.updated_at,
 		        rp.user_id, rp.percentage, rp.progress_locator, rp.device, rp.device_id,
-		        rp.status, rp.started_at, rp.finished_at, rp.updated_at
+		        rp.status, rp.spine_index, rp.char_offset, rp.true_percentage,
+		        rp.chapter_title, rp.context_snippet, rp.started_at, rp.finished_at, rp.updated_at
 		 FROM books b
 		 LEFT JOIN reading_progress rp ON rp.book_id = b.id AND rp.user_id = ?`,
 		f.UserID,
@@ -269,7 +318,7 @@ func (s *Service) GetBook(ctx context.Context, bookID uuid.UUID) (*model.Book, e
 		`SELECT id, hardcover_id, hardcover_edition_id, title, sort_title,
 		        authors, authors_text, series_name, series_index, description,
 		        tags, isbn13, published_year, page_count, cover_path,
-		        metadata_rev, created_at, updated_at
+		        locked_fields, metadata_rev, created_at, updated_at
 		 FROM books WHERE id = ?`,
 		bookID,
 	).ToPgsql()
@@ -292,9 +341,10 @@ func (s *Service) GetBookDetail(ctx context.Context, userID, bookID uuid.UUID) (
 		`SELECT b.id, b.hardcover_id, b.hardcover_edition_id, b.title, b.sort_title,
 		        b.authors, b.authors_text, b.series_name, b.series_index, b.description,
 		        b.tags, b.isbn13, b.published_year, b.page_count, b.cover_path,
-		        b.metadata_rev, b.created_at, b.updated_at,
+		        b.locked_fields, b.metadata_rev, b.created_at, b.updated_at,
 		        rp.user_id, rp.percentage, rp.progress_locator, rp.device, rp.device_id,
-		        rp.status, rp.started_at, rp.finished_at, rp.updated_at
+		        rp.status, rp.spine_index, rp.char_offset, rp.true_percentage,
+		        rp.chapter_title, rp.context_snippet, rp.started_at, rp.finished_at, rp.updated_at
 		 FROM books b
 		 LEFT JOIN reading_progress rp ON rp.book_id = b.id AND rp.user_id = ?
 		 WHERE b.id = ?`,
@@ -585,7 +635,7 @@ func (s *Service) ImportEPUB(ctx context.Context, p ImportParams) (*model.BookDe
 		 RETURNING id, hardcover_id, hardcover_edition_id, title, sort_title,
 		           authors, authors_text, series_name, series_index, description,
 		           tags, isbn13, published_year, page_count, cover_path,
-		           metadata_rev, created_at, updated_at`,
+		           locked_fields, metadata_rev, created_at, updated_at`,
 		bookID, hardcoverID, hardcoverEditionID, title, ComputeSortTitle(title), authorsJSON, authorsText,
 		seriesName, seriesIndex, description, pgtype.FlatArray[string](tags), isbn13, publishedYear, pageCount,
 		coverRelPath,
@@ -716,6 +766,40 @@ func (s *Service) UpdateBook(ctx context.Context, userID, bookID uuid.UUID, p Up
 		return nil, err
 	}
 
+	// Apply metadata field lock updates first so Hardcover refresh respects them immediately.
+	if p.LockedFields != nil {
+		book.LockedFields = NormalizeLockedFields(*p.LockedFields)
+	}
+	if book.LockedFields == nil {
+		book.LockedFields = []string{}
+	}
+
+	// Fast path: when only locked_fields changed, persist without re-baking the EPUB.
+	onlyLocks := p.LockedFields != nil &&
+		p.Title == nil && p.Authors == nil && p.SeriesName == nil && !p.ClearSeries &&
+		p.SeriesIndex == nil && p.Description == nil && p.Tags == nil &&
+		p.ISBN13 == nil && p.PublishedYear == nil && p.PageCount == nil &&
+		p.HardcoverID == nil && p.HardcoverEditionID == nil &&
+		!p.RefreshFromHardcover && strings.TrimSpace(p.CoverURL) == "" && len(p.CoverData) == 0
+	if onlyLocks {
+		lockQ, lockArgs, qErr := bqb.New(
+			`UPDATE books SET locked_fields = ?, updated_at = NOW() WHERE id = ?`,
+			pgtype.FlatArray[string](book.LockedFields), book.ID,
+		).ToPgsql()
+		if qErr != nil {
+			return nil, fmt.Errorf("build update locked_fields query: %w", qErr)
+		}
+		if _, execErr := s.pool.Exec(ctx, lockQ, lockArgs...); execErr != nil {
+			return nil, fmt.Errorf("update locked_fields: %w", execErr)
+		}
+		return s.GetBookDetail(ctx, userID, bookID)
+	}
+
+	locked := make(map[string]bool, len(book.LockedFields))
+	for _, lf := range book.LockedFields {
+		locked[lf] = true
+	}
+
 	var (
 		coverData = p.CoverData
 		coverMIME = p.CoverMIME
@@ -730,7 +814,7 @@ func (s *Service) UpdateBook(ctx context.Context, userID, bookID uuid.UUID, p Up
 		}
 	}
 
-	// Optional Hardcover re-match/refresh.
+	// Optional Hardcover re-match/refresh (respecting locked_fields).
 	if p.HardcoverID != nil {
 		book.HardcoverID = p.HardcoverID
 		if p.HardcoverEditionID != nil {
@@ -742,38 +826,38 @@ func (s *Service) UpdateBook(ctx context.Context, userID, bookID uuid.UUID, p Up
 				return nil, fmt.Errorf("fetch hardcover book %d: %w", *p.HardcoverID, hcErr)
 			}
 			if hcBook != nil {
-				if p.Title == nil && strings.TrimSpace(hcBook.Title) != "" {
+				if !locked["title"] && p.Title == nil && strings.TrimSpace(hcBook.Title) != "" {
 					book.Title = strings.TrimSpace(hcBook.Title)
 				}
-				if p.Authors == nil && len(hcBook.Authors) > 0 {
+				if !locked["authors"] && p.Authors == nil && len(hcBook.Authors) > 0 {
 					book.Authors = hcBook.Authors
 				}
-				if p.Description == nil && strings.TrimSpace(hcBook.Description) != "" {
+				if !locked["description"] && p.Description == nil && strings.TrimSpace(hcBook.Description) != "" {
 					book.Description = strings.TrimSpace(hcBook.Description)
 				}
-				if p.SeriesName == nil && !p.ClearSeries && hcBook.SeriesName != nil {
+				if !locked["series"] && p.SeriesName == nil && !p.ClearSeries && hcBook.SeriesName != nil {
 					book.SeriesName = hcBook.SeriesName
 				}
-				if p.SeriesIndex == nil && !p.ClearSeries && hcBook.SeriesIndex != nil {
+				if !locked["series"] && p.SeriesIndex == nil && !p.ClearSeries && hcBook.SeriesIndex != nil {
 					book.SeriesIndex = hcBook.SeriesIndex
 				}
-				if p.ISBN13 == nil && strings.TrimSpace(hcBook.ISBN13) != "" {
+				if !locked["isbn13"] && p.ISBN13 == nil && strings.TrimSpace(hcBook.ISBN13) != "" {
 					v := strings.TrimSpace(hcBook.ISBN13)
 					book.ISBN13 = &v
 				}
-				if p.PublishedYear == nil && hcBook.PublishedYear != nil {
+				if !locked["published_year"] && p.PublishedYear == nil && hcBook.PublishedYear != nil {
 					book.PublishedYear = hcBook.PublishedYear
 				}
-				if p.PageCount == nil && hcBook.PageCount != nil {
+				if !locked["page_count"] && p.PageCount == nil && hcBook.PageCount != nil {
 					book.PageCount = hcBook.PageCount
 				}
-				if p.Tags == nil && len(hcBook.Tags) > 0 {
+				if !locked["tags"] && p.Tags == nil && len(hcBook.Tags) > 0 {
 					book.Tags = hcBook.Tags
 				}
 				if p.HardcoverEditionID == nil && hcBook.DefaultEditionID != nil {
 					book.HardcoverEditionID = hcBook.DefaultEditionID
 				}
-				if len(coverData) == 0 && hcBook.CoverURL != "" {
+				if !locked["cover"] && len(coverData) == 0 && hcBook.CoverURL != "" {
 					if data, mime, dlErr := s.hc.DownloadCover(ctx, hcBook.CoverURL); dlErr == nil && len(data) > 0 {
 						coverData = data
 						coverMIME = mime
@@ -932,13 +1016,15 @@ func (s *Service) UpdateBook(ctx context.Context, userID, bookID uuid.UUID, p Up
 			published_year = ?,
 			page_count = ?,
 			cover_path = ?,
+			locked_fields = ?,
 			metadata_rev = ?,
 			updated_at = NOW()
 		 WHERE id = ?`,
 		book.HardcoverID, book.HardcoverEditionID, book.Title, book.SortTitle,
 		authorsJSON, book.AuthorsText, book.SeriesName, book.SeriesIndex,
 		book.Description, pgtype.FlatArray[string](book.Tags), book.ISBN13,
-		book.PublishedYear, book.PageCount, book.CoverPath, newRev, book.ID,
+		book.PublishedYear, book.PageCount, book.CoverPath,
+		pgtype.FlatArray[string](book.LockedFields), newRev, book.ID,
 	).ToPgsql()
 	if err != nil {
 		return nil, fmt.Errorf("build update book query: %w", err)
@@ -1010,6 +1096,412 @@ func (s *Service) UpdateCover(ctx context.Context, userID, bookID uuid.UUID, cov
 		CoverData: coverData,
 		CoverMIME: coverMIME,
 	})
+}
+
+// ReplaceBookEPUB replaces the managed EPUB file for an existing catalog entry while preserving
+// its metadata, cover, and historical KOSync hashes, then automatically re-anchors all users'
+// reading progress (via context snippets) and live annotations (via quote text) to the new EPUB.
+func (s *Service) ReplaceBookEPUB(
+	ctx context.Context,
+	userID, bookID uuid.UUID,
+	srcPath, origFilename string,
+) (*ReplaceEPUBResult, error) {
+	if strings.TrimSpace(srcPath) == "" {
+		return nil, errors.New("source path is required")
+	}
+
+	book, err := s.GetBook(ctx, bookID)
+	if err != nil {
+		return nil, err
+	}
+	stdFile, err := s.getBookFileRow(ctx, bookID, model.VariantStandard)
+	if err != nil {
+		return nil, err
+	}
+
+	rawPartialMD5, _ := epub.PartialMD5(srcPath)
+	parsedLang := ""
+	if parsed, err := epub.ParseMetadata(srcPath); err == nil && parsed != nil {
+		parsedLang = parsed.Language
+	}
+
+	var coverData []byte
+	var coverMIME string
+	if coverPath := s.GetCoverFilePath(book); coverPath != "" {
+		if data, err := os.ReadFile(coverPath); err == nil && len(data) > 0 {
+			coverData = data
+			coverMIME = http.DetectContentType(data)
+		}
+	}
+
+	newRev := book.MetadataRev + 1
+	authorDir := SanitizeDirName(primaryAuthor(book.Authors))
+	destDir := filepath.Join(s.cfg.LibraryDir, authorDir)
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create author directory: %w", err)
+	}
+
+	sanitizedFileName := ensureEPUBExt(epub.SanitizeFilename(book.AuthorsText, book.Title))
+	destPath := filepath.Join(destDir, sanitizedFileName)
+	if destPath != stdFile.FilePath {
+		destPath = uniqueFilePath(destDir, sanitizedFileName, book.ID)
+	}
+
+	tmpPath := filepath.Join(destDir, fmt.Sprintf(".%s.replace.rev%d.tmp.epub", book.ID, newRev))
+	bakeMeta := buildEPUBMetadata(
+		book.Title, book.Authors, book.Description,
+		book.SeriesName, book.SeriesIndex, book.ISBN13, parsedLang, book.Tags,
+		coverData, coverMIME,
+	)
+	if err := epub.BakeMetadata(srcPath, tmpPath, bakeMeta); err != nil {
+		s.log.Warn("bake metadata during replace failed; copying raw epub instead", "src", srcPath, "error", err)
+		if cpErr := copyFile(srcPath, tmpPath); cpErr != nil {
+			_ = os.Remove(tmpPath)
+			return nil, fmt.Errorf("copy replacement epub: %w", cpErr)
+		}
+	}
+
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return nil, fmt.Errorf("replace managed epub: %w", err)
+	}
+	if destPath != stdFile.FilePath {
+		_ = os.Remove(stdFile.FilePath)
+	}
+
+	fileStat, err := os.Stat(destPath)
+	if err != nil {
+		return nil, fmt.Errorf("stat replaced epub: %w", err)
+	}
+	sha256Hex, err := epub.FileSHA256(destPath)
+	if err != nil {
+		return nil, fmt.Errorf("compute replaced sha256: %w", err)
+	}
+	bakedPartialMD5, err := epub.PartialMD5(destPath)
+	if err != nil {
+		return nil, fmt.Errorf("compute replaced partial md5: %w", err)
+	}
+	managedFileName := filepath.Base(destPath)
+	managedFilenameMD5 := epub.FilenameMD5(managedFileName)
+
+	newDOM, domErr := epub.OpenBookDOM(destPath)
+	if domErr != nil {
+		s.log.Warn("open replaced epub DOM for re-anchoring failed", "book_id", bookID, "path", destPath, "error", domErr)
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin replace epub tx: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+
+	updBookQ, updBookArgs, err := bqb.New(
+		`UPDATE books SET metadata_rev = ?, updated_at = NOW() WHERE id = ?`,
+		newRev, book.ID,
+	).ToPgsql()
+	if err != nil {
+		return nil, fmt.Errorf("build update book rev query: %w", err)
+	}
+	if _, err := tx.Exec(ctx, updBookQ, updBookArgs...); err != nil {
+		return nil, fmt.Errorf("update book rev: %w", err)
+	}
+
+	updFileQ, updFileArgs, err := bqb.New(
+		`UPDATE book_files SET
+			file_path = ?,
+			file_name = ?,
+			size_bytes = ?,
+			sha256 = ?,
+			metadata_rev = ?
+		 WHERE book_id = ? AND variant = ?`,
+		destPath, managedFileName, fileStat.Size(), sha256Hex, newRev, book.ID, model.VariantStandard,
+	).ToPgsql()
+	if err != nil {
+		return nil, fmt.Errorf("build update replaced book_file query: %w", err)
+	}
+	if _, err := tx.Exec(ctx, updFileQ, updFileArgs...); err != nil {
+		return nil, fmt.Errorf("update replaced book_file: %w", err)
+	}
+
+	// Append new hashes without ever deleting historical hashes.
+	if err := insertBookHashTx(ctx, tx, bakedPartialMD5, book.ID, model.HashKindPartialMD5, model.VariantStandard, newRev); err != nil {
+		return nil, err
+	}
+	if err := insertBookHashTx(ctx, tx, managedFilenameMD5, book.ID, model.HashKindFilenameMD5, model.VariantStandard, newRev); err != nil {
+		return nil, err
+	}
+	if rawPartialMD5 != "" && rawPartialMD5 != bakedPartialMD5 {
+		if err := insertBookHashTx(ctx, tx, rawPartialMD5, book.ID, model.HashKindPartialMD5, model.VariantStandard, newRev); err != nil {
+			return nil, err
+		}
+	}
+	if origFilename != "" {
+		origMD5 := epub.FilenameMD5(filepath.Base(origFilename))
+		if origMD5 != "" && origMD5 != managedFilenameMD5 {
+			if err := insertBookHashTx(ctx, tx, origMD5, book.ID, model.HashKindFilenameMD5, model.VariantStandard, newRev); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	// Delete stale picco variant so it regenerates from the new EPUB.
+	delPiccoQ, delPiccoArgs, err := bqb.New(
+		`DELETE FROM book_files WHERE book_id = ? AND variant = ? RETURNING file_path`,
+		book.ID, model.VariantPicco,
+	).ToPgsql()
+	if err != nil {
+		return nil, fmt.Errorf("build delete stale picco query: %w", err)
+	}
+	var stalePiccoPath string
+	if err := tx.QueryRow(ctx, delPiccoQ, delPiccoArgs...).Scan(&stalePiccoPath); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return nil, fmt.Errorf("delete stale picco row: %w", err)
+	}
+
+	reanchoredProgress := 0
+	reanchoredAnnotations := 0
+	unanchoredAnnotations := 0
+
+	if newDOM != nil {
+		// Re-anchor every user's reading_progress on this book using stored context_snippet.
+		rpQ, rpArgs, err := bqb.New(
+			`SELECT user_id, context_snippet
+			 FROM reading_progress
+			 WHERE book_id = ? AND context_snippet <> ''`,
+			book.ID,
+		).ToPgsql()
+		if err != nil {
+			return nil, fmt.Errorf("build reanchor progress query: %w", err)
+		}
+		type rpRow struct {
+			userID  uuid.UUID
+			snippet string
+		}
+		rpRows, err := tx.Query(ctx, rpQ, rpArgs...)
+		if err != nil {
+			return nil, fmt.Errorf("query reading progress for reanchor: %w", err)
+		}
+		var progressTargets []rpRow
+		for rpRows.Next() {
+			var r rpRow
+			if scanErr := rpRows.Scan(&r.userID, &r.snippet); scanErr != nil {
+				rpRows.Close()
+				return nil, fmt.Errorf("scan reading progress for reanchor: %w", scanErr)
+			}
+			progressTargets = append(progressTargets, r)
+		}
+		if err := rpRows.Err(); err != nil {
+			rpRows.Close()
+			return nil, err
+		}
+		rpRows.Close()
+
+		for _, target := range progressTargets {
+			canon := epub.FindSnippetPosition(newDOM, target.snippet)
+			if canon == nil {
+				continue
+			}
+			updRPQ, updRPArgs, err := bqb.New(
+				`UPDATE reading_progress
+				 SET progress_locator = ?,
+				     spine_index = ?,
+				     char_offset = ?,
+				     true_percentage = ?,
+				     chapter_title = ?,
+				     position_json = NULL,
+				     updated_at = NOW()
+				 WHERE user_id = ? AND book_id = ?`,
+				canon.XPath, canon.Spine, canon.CharOffset, canon.TruePercentage, canon.ChapterTitle,
+				target.userID, book.ID,
+			).ToPgsql()
+			if err != nil {
+				return nil, fmt.Errorf("build update reanchored progress query: %w", err)
+			}
+			if _, err := tx.Exec(ctx, updRPQ, updRPArgs...); err != nil {
+				return nil, fmt.Errorf("update reanchored progress: %w", err)
+			}
+			reanchoredProgress++
+		}
+
+		// Re-anchor every live annotation on this book by quote text.
+		reanchoredAnnotations, unanchoredAnnotations, err = reanchorAnnotationsTx(ctx, tx, newDOM, book.ID, nil, false)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit replace epub tx: %w", err)
+	}
+
+	if stalePiccoPath != "" {
+		_ = os.Remove(stalePiccoPath)
+	}
+
+	detail, err := s.GetBookDetail(ctx, userID, bookID)
+	if err != nil {
+		return nil, err
+	}
+
+	return &ReplaceEPUBResult{
+		Book:                  detail,
+		ReanchoredProgress:    reanchoredProgress,
+		ReanchoredAnnotations: reanchoredAnnotations,
+		UnanchoredAnnotations: unanchoredAnnotations,
+	}, nil
+}
+
+// ReanchorUserBookAnnotations attempts to anchor any unanchored annotations for a user and book
+// against the book's standard EPUB DOM (e.g., after linking an unlinked document hash).
+func (s *Service) ReanchorUserBookAnnotations(ctx context.Context, userID, bookID uuid.UUID) (int, error) {
+	stdFile, err := s.getBookFileRow(ctx, bookID, model.VariantStandard)
+	if err != nil {
+		return 0, nil
+	}
+	dom, err := epub.OpenBookDOM(stdFile.FilePath)
+	if err != nil || dom == nil {
+		return 0, nil
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+
+	reanchored, _, err := reanchorAnnotationsTx(ctx, tx, dom, bookID, &userID, true)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return reanchored, nil
+}
+
+func reanchorAnnotationsTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	dom *epub.BookDOM,
+	bookID uuid.UUID,
+	onlyUserID *uuid.UUID,
+	onlyUnanchored bool,
+) (int, int, error) {
+	q := bqb.New(
+		`SELECT id, spine, text, ko_datetime
+		 FROM annotations
+		 WHERE book_id = ? AND deleted = FALSE AND text <> ''`,
+		bookID,
+	)
+	if onlyUserID != nil {
+		q.Space(`AND user_id = ?`, *onlyUserID)
+	}
+	if onlyUnanchored {
+		q.Space(`AND (unanchored = TRUE OR pos0 = '')`)
+	}
+	sqlStr, args, err := q.ToPgsql()
+	if err != nil {
+		return 0, 0, fmt.Errorf("build reanchor annotations query: %w", err)
+	}
+
+	type annRow struct {
+		id         uuid.UUID
+		spine      int
+		text       string
+		koDatetime *string
+	}
+	rows, err := tx.Query(ctx, sqlStr, args...)
+	if err != nil {
+		return 0, 0, fmt.Errorf("query annotations for reanchor: %w", err)
+	}
+	var targets []annRow
+	for rows.Next() {
+		var r annRow
+		if scanErr := rows.Scan(&r.id, &r.spine, &r.text, &r.koDatetime); scanErr != nil {
+			rows.Close()
+			return 0, 0, fmt.Errorf("scan annotation for reanchor: %w", scanErr)
+		}
+		targets = append(targets, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, 0, err
+	}
+	rows.Close()
+
+	reanchored := 0
+	unanchored := 0
+
+	for _, target := range targets {
+		xpRange := epub.ClippingToXPointers(dom, target.spine, target.text, nil, nil)
+		matchedSpine := target.spine
+		if xpRange == nil {
+			for sp := 0; sp < len(dom.Spine); sp++ {
+				if sp == target.spine {
+					continue
+				}
+				if candidate := epub.ClippingToXPointers(dom, sp, target.text, nil, nil); candidate != nil {
+					xpRange = candidate
+					matchedSpine = sp
+					break
+				}
+			}
+		}
+
+		if xpRange == nil || xpRange.Pos0 == "" {
+			updQ, updArgs, qErr := bqb.New(
+				`UPDATE annotations SET unanchored = TRUE, updated_at = NOW() WHERE id = ?`,
+				target.id,
+			).ToPgsql()
+			if qErr != nil {
+				return 0, 0, qErr
+			}
+			if _, execErr := tx.Exec(ctx, updQ, updArgs...); execErr != nil {
+				return 0, 0, execErr
+			}
+			unanchored++
+			continue
+		}
+
+		var startOff, endOff *int64
+		if offsets := epub.XPointersToOffsets(dom, xpRange.Pos0, xpRange.Pos1, target.text); offsets != nil {
+			matchedSpine = offsets.Spine
+			so := int64(offsets.Start)
+			eo := int64(offsets.End)
+			startOff = &so
+			endOff = &eo
+		}
+
+		var koKey *string
+		if target.koDatetime != nil && *target.koDatetime != "" {
+			sum := md5.Sum([]byte(*target.koDatetime + "|" + xpRange.Pos0))
+			k := hex.EncodeToString(sum[:])
+			koKey = &k
+		}
+
+		updQ, updArgs, qErr := bqb.New(
+			`UPDATE annotations
+			 SET spine = ?,
+			     start_offset = ?,
+			     end_offset = ?,
+			     pos0 = ?,
+			     pos1 = ?,
+			     ko_key = COALESCE(?, ko_key),
+			     unanchored = FALSE,
+			     version = version + 1,
+			     revision = nextval('sync_revision_seq'),
+			     updated_at = NOW()
+			 WHERE id = ?`,
+			matchedSpine, startOff, endOff, xpRange.Pos0, xpRange.Pos1, koKey, target.id,
+		).ToPgsql()
+		if qErr != nil {
+			return 0, 0, qErr
+		}
+		if _, execErr := tx.Exec(ctx, updQ, updArgs...); execErr != nil {
+			return 0, 0, execErr
+		}
+		reanchored++
+	}
+
+	return reanchored, unanchored, nil
 }
 
 func (s *Service) findDuplicateBook(ctx context.Context, sha256Hex, partialMD5 string, hardcoverID *int64) (*DuplicateBookError, error) {
@@ -1524,7 +2016,7 @@ func scanBook(row rowScanner) (*model.Book, error) {
 		&b.ID, &b.HardcoverID, &b.HardcoverEditionID, &b.Title, &b.SortTitle,
 		&authorsJSON, &b.AuthorsText, &b.SeriesName, &b.SeriesIndex, &b.Description,
 		&b.Tags, &b.ISBN13, &b.PublishedYear, &b.PageCount, &b.CoverPath,
-		&b.MetadataRev, &b.CreatedAt, &b.UpdatedAt,
+		&b.LockedFields, &b.MetadataRev, &b.CreatedAt, &b.UpdatedAt,
 	); err != nil {
 		return nil, err
 	}
@@ -1539,30 +2031,39 @@ func scanBook(row rowScanner) (*model.Book, error) {
 	if b.Tags == nil {
 		b.Tags = []string{}
 	}
+	if b.LockedFields == nil {
+		b.LockedFields = []string{}
+	}
 	return &b, nil
 }
 
 func scanBookWithProgress(row rowScanner) (model.BookDetail, error) {
 	var (
-		b           model.Book
-		authorsJSON []byte
-		rpUserID    *uuid.UUID
-		rpPct       *float64
-		rpLocator   *string
-		rpDevice    *string
-		rpDeviceID  *string
-		rpStatus    *string
-		rpStarted   *time.Time
-		rpFinished  *time.Time
-		rpUpdated   *time.Time
+		b                model.Book
+		authorsJSON      []byte
+		rpUserID         *uuid.UUID
+		rpPct            *float64
+		rpLocator        *string
+		rpDevice         *string
+		rpDeviceID       *string
+		rpStatus         *string
+		rpSpineIndex     *int
+		rpCharOffset     *int
+		rpTruePct        *float64
+		rpChapterTitle   *string
+		rpContextSnippet *string
+		rpStarted        *time.Time
+		rpFinished       *time.Time
+		rpUpdated        *time.Time
 	)
 	if err := row.Scan(
 		&b.ID, &b.HardcoverID, &b.HardcoverEditionID, &b.Title, &b.SortTitle,
 		&authorsJSON, &b.AuthorsText, &b.SeriesName, &b.SeriesIndex, &b.Description,
 		&b.Tags, &b.ISBN13, &b.PublishedYear, &b.PageCount, &b.CoverPath,
-		&b.MetadataRev, &b.CreatedAt, &b.UpdatedAt,
+		&b.LockedFields, &b.MetadataRev, &b.CreatedAt, &b.UpdatedAt,
 		&rpUserID, &rpPct, &rpLocator, &rpDevice, &rpDeviceID,
-		&rpStatus, &rpStarted, &rpFinished, &rpUpdated,
+		&rpStatus, &rpSpineIndex, &rpCharOffset, &rpTruePct,
+		&rpChapterTitle, &rpContextSnippet, &rpStarted, &rpFinished, &rpUpdated,
 	); err != nil {
 		return model.BookDetail{}, err
 	}
@@ -1577,6 +2078,9 @@ func scanBookWithProgress(row rowScanner) (model.BookDetail, error) {
 	if b.Tags == nil {
 		b.Tags = []string{}
 	}
+	if b.LockedFields == nil {
+		b.LockedFields = []string{}
+	}
 
 	detail := model.BookDetail{
 		Book:     b,
@@ -1585,13 +2089,16 @@ func scanBookWithProgress(row rowScanner) (model.BookDetail, error) {
 	}
 	if rpUserID != nil && rpPct != nil && rpStatus != nil && rpUpdated != nil {
 		rp := &model.ReadingProgress{
-			UserID:     *rpUserID,
-			BookID:     b.ID,
-			Percentage: *rpPct,
-			Status:     *rpStatus,
-			StartedAt:  rpStarted,
-			FinishedAt: rpFinished,
-			UpdatedAt:  *rpUpdated,
+			UserID:         *rpUserID,
+			BookID:         b.ID,
+			Percentage:     *rpPct,
+			Status:         *rpStatus,
+			SpineIndex:     rpSpineIndex,
+			CharOffset:     rpCharOffset,
+			TruePercentage: rpTruePct,
+			StartedAt:      rpStarted,
+			FinishedAt:     rpFinished,
+			UpdatedAt:      *rpUpdated,
 		}
 		if rpLocator != nil {
 			rp.ProgressLocator = *rpLocator
@@ -1601,6 +2108,12 @@ func scanBookWithProgress(row rowScanner) (model.BookDetail, error) {
 		}
 		if rpDeviceID != nil {
 			rp.DeviceID = *rpDeviceID
+		}
+		if rpChapterTitle != nil {
+			rp.ChapterTitle = *rpChapterTitle
+		}
+		if rpContextSnippet != nil {
+			rp.ContextSnippet = *rpContextSnippet
 		}
 		detail.ReadingProgress = rp
 	}

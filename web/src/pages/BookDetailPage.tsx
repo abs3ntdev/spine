@@ -1,20 +1,29 @@
-import { useState } from 'react'
+import { useRef, useState, type ChangeEvent } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
   ArrowLeft,
+  Bookmark as BookmarkIcon,
   BookMarked,
+  BookOpen,
   Check,
   CheckCircle2,
+  Clock,
   Download,
+  FileDown,
+  FileUp,
+  History,
+  Highlighter,
   Loader2,
+  Lock,
   Pencil,
   RotateCcw,
   ShieldAlert,
   Sparkles,
   Tablet,
   Trash2,
+  X,
 } from 'lucide-react'
 import { BookCover } from '../components/BookCover'
 import { EditBookModal } from '../components/EditBookModal'
@@ -26,20 +35,124 @@ import {
   formatAuthors,
   formatBytes,
   formatDateTime,
+  formatDuration,
   formatPercent,
   formatSeriesIndex,
   normalizePercent,
 } from '../lib/format'
-import type { ProgressStatus } from '../lib/types'
+import type { Annotation, Bookmark, ProgressStatus, ReplaceEPUBResponse } from '../lib/types'
+
+type SyncTab = 'highlights' | 'bookmarks' | 'sessions' | 'history'
+
+const HIGHLIGHT_COLORS = [
+  { key: 'yellow', label: 'Yellow', dot: 'bg-amber-400', border: 'border-amber-400/70' },
+  { key: 'green', label: 'Green', dot: 'bg-emerald-500', border: 'border-emerald-500/70' },
+  { key: 'blue', label: 'Blue', dot: 'bg-sky-500', border: 'border-sky-500/70' },
+  { key: 'pink', label: 'Pink', dot: 'bg-rose-400', border: 'border-rose-400/70' },
+  { key: 'orange', label: 'Orange', dot: 'bg-orange-400', border: 'border-orange-400/70' },
+  { key: 'purple', label: 'Purple', dot: 'bg-violet-400', border: 'border-violet-400/70' },
+  { key: 'gray', label: 'Gray', dot: 'bg-stone-400', border: 'border-stone-400/70' },
+] as const
+
+function colorMeta(rawColor: string | undefined) {
+  const key = (rawColor || 'yellow').toLowerCase().trim()
+  if (key === 'red') return HIGHLIGHT_COLORS[3]
+  if (key === 'olive') return HIGHLIGHT_COLORS[1]
+  if (key === 'cyan') return HIGHLIGHT_COLORS[2]
+  return HIGHLIGHT_COLORS.find((c) => c.key === key) ?? HIGHLIGHT_COLORS[0]
+}
+
+function formatReplaceSummary(res: ReplaceEPUBResponse): string {
+  const parts: string[] = []
+  if (res.reanchored_progress > 0) {
+    parts.push('progress')
+  }
+  if (res.reanchored_annotations > 0) {
+    parts.push(
+      `${res.reanchored_annotations} ${res.reanchored_annotations === 1 ? 'highlight' : 'highlights'}`,
+    )
+  }
+
+  let msg =
+    parts.length > 0
+      ? `Replaced EPUB — re-anchored ${parts.join(' and ')}`
+      : 'Replaced EPUB file successfully'
+
+  if (res.unanchored_annotations > 0) {
+    msg += ` · ${res.unanchored_annotations} ${res.unanchored_annotations === 1 ? 'highlight' : 'highlights'} marked unanchored`
+  }
+
+  return msg
+}
+
+function buildNotesMarkdown(
+  title: string,
+  authors: string,
+  annotations: Annotation[],
+  bookmarks: Bookmark[],
+): string {
+  const lines: string[] = [`# ${title}`, `*${authors}*`, '']
+
+  if (annotations.length > 0) {
+    lines.push('## Highlights', '')
+    for (const ann of annotations) {
+      const meta: string[] = []
+      if (ann.chapter) meta.push(ann.chapter)
+      if (ann.color) meta.push(ann.color)
+      if (ann.unanchored) meta.push('unanchored')
+      if (meta.length > 0) {
+        lines.push(`### ${meta.join(' · ')}`)
+      }
+      const quoted = (ann.text || '')
+        .split('\n')
+        .map((line) => `> ${line}`)
+        .join('\n')
+      lines.push(quoted)
+      if (ann.note && ann.note.trim()) {
+        lines.push('', `**Note:** ${ann.note.trim()}`)
+      }
+      lines.push('')
+    }
+  }
+
+  if (bookmarks.length > 0) {
+    lines.push('## Bookmarks', '')
+    for (const bm of bookmarks) {
+      const heading = bm.title || bm.name || 'Bookmark'
+      const pct = formatPercent(bm.percentage)
+      lines.push(`- **${heading}** (${pct})${bm.summary ? ` — ${bm.summary}` : ''}`)
+    }
+    lines.push('')
+  }
+
+  return lines.join('\n')
+}
+
+function slugifyFilename(title: string): string {
+  const slug = title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+  return slug || 'book'
+}
 
 export function BookDetailPage() {
   const { id } = useParams<{ id: string }>()
   const navigate = useNavigate()
   const qc = useQueryClient()
+  const replaceInputRef = useRef<HTMLInputElement>(null)
 
   const [editOpen, setEditOpen] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [customPct, setCustomPct] = useState<string>('')
+  const [activeTab, setActiveTab] = useState<SyncTab>('highlights')
+  const [replaceBanner, setReplaceBanner] = useState<string | null>(null)
+  const [replaceError, setReplaceError] = useState<string | null>(null)
+
+  // Inline annotation editing state
+  const [editingAnnId, setEditingAnnId] = useState<string | null>(null)
+  const [editAnnNote, setEditAnnNote] = useState('')
+  const [editAnnColor, setEditAnnColor] = useState('yellow')
 
   const bookQuery = useQuery({
     queryKey: ['book', id],
@@ -50,6 +163,24 @@ export function BookDetailPage() {
   const eventsQuery = useQuery({
     queryKey: ['book', id, 'events'],
     queryFn: () => api.getProgressEvents(id!),
+    enabled: Boolean(id),
+  })
+
+  const annotationsQuery = useQuery({
+    queryKey: ['book', id, 'annotations'],
+    queryFn: () => api.listBookAnnotations(id!),
+    enabled: Boolean(id),
+  })
+
+  const bookmarksQuery = useQuery({
+    queryKey: ['book', id, 'bookmarks'],
+    queryFn: () => api.listBookBookmarks(id!),
+    enabled: Boolean(id),
+  })
+
+  const sessionsQuery = useQuery({
+    queryKey: ['book', id, 'sessions'],
+    queryFn: () => api.listBookSessions(id!),
     enabled: Boolean(id),
   })
 
@@ -66,6 +197,7 @@ export function BookDetailPage() {
       void qc.invalidateQueries({ queryKey: ['book', id, 'events'] })
       void qc.invalidateQueries({ queryKey: ['books'] })
       void qc.invalidateQueries({ queryKey: ['series'] })
+      void qc.invalidateQueries({ queryKey: ['reading-log'] })
       setCustomPct('')
     },
   })
@@ -92,6 +224,49 @@ export function BookDetailPage() {
       void qc.invalidateQueries({ queryKey: ['shelves'] })
       void qc.invalidateQueries({ queryKey: ['series'] })
       navigate('/', { replace: true })
+    },
+  })
+
+  const replaceFileMutation = useMutation({
+    mutationFn: (file: File) => api.replaceBookFile(id!, file),
+    onSuccess: (res) => {
+      setReplaceError(null)
+      setReplaceBanner(formatReplaceSummary(res))
+      if (res.book) {
+        qc.setQueryData(['book', id], res.book)
+      }
+      void qc.invalidateQueries({ queryKey: ['book', id] })
+      void qc.invalidateQueries({ queryKey: ['book', id, 'annotations'] })
+      void qc.invalidateQueries({ queryKey: ['book', id, 'bookmarks'] })
+      void qc.invalidateQueries({ queryKey: ['book', id, 'events'] })
+      void qc.invalidateQueries({ queryKey: ['books'] })
+    },
+    onError: (err) => {
+      setReplaceBanner(null)
+      setReplaceError(err instanceof Error ? err.message : 'Failed to replace EPUB file.')
+    },
+  })
+
+  const updateAnnotationMutation = useMutation({
+    mutationFn: ({ annId, note, color }: { annId: string; note: string; color: string }) =>
+      api.updateBookAnnotation(id!, annId, { note, color }),
+    onSuccess: () => {
+      setEditingAnnId(null)
+      void qc.invalidateQueries({ queryKey: ['book', id, 'annotations'] })
+    },
+  })
+
+  const deleteAnnotationMutation = useMutation({
+    mutationFn: (annId: string) => api.deleteBookAnnotation(id!, annId),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['book', id, 'annotations'] })
+    },
+  })
+
+  const deleteBookmarkMutation = useMutation({
+    mutationFn: (bmId: string) => api.deleteBookBookmark(id!, bmId),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['book', id, 'bookmarks'] })
     },
   })
 
@@ -125,6 +300,8 @@ export function BookDetailPage() {
   const { book } = detail
   const files = detail.files ?? []
   const shelfIds = new Set(detail.shelf_ids ?? [])
+  const lockedFields = book.locked_fields ?? []
+  const lockedSet = new Set(lockedFields)
   const progress = detail.reading_progress
   const pct = normalizePercent(progress?.percentage)
   const currentStatus = (progress?.status || 'unread') as ProgressStatus
@@ -132,6 +309,10 @@ export function BookDetailPage() {
   const piccoFile = findVariantFile(files, 'picco')
   const shelves = shelvesQuery.data ?? []
   const events = eventsQuery.data ?? []
+  const annotations = annotationsQuery.data ?? []
+  const bookmarks = bookmarksQuery.data ?? []
+  const sessions = sessionsQuery.data?.sessions ?? []
+  const sessionsSummary = sessionsQuery.data?.summary ?? { total_seconds: 0, session_count: 0 }
 
   const handleStatusChange = (status: ProgressStatus) => {
     if (status === 'finished') {
@@ -156,6 +337,39 @@ export function BookDetailPage() {
       status,
       force: true,
     })
+  }
+
+  const handleReplaceFileChange = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file) return
+    if (!/\.epub$/i.test(file.name)) {
+      setReplaceBanner(null)
+      setReplaceError('Choose an .epub file to replace the volume.')
+      return
+    }
+    setReplaceBanner(null)
+    setReplaceError(null)
+    replaceFileMutation.mutate(file)
+  }
+
+  const handleExportMarkdown = () => {
+    const md = buildNotesMarkdown(book.title, formatAuthors(book), annotations, bookmarks)
+    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `${slugifyFilename(book.title)}-notes.md`
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+
+  const startEditAnnotation = (ann: Annotation) => {
+    setEditingAnnId(ann.id)
+    setEditAnnNote(ann.note ?? '')
+    setEditAnnColor(ann.color || 'yellow')
   }
 
   return (
@@ -212,16 +426,59 @@ export function BookDetailPage() {
         </div>
       </div>
 
+      {/* Replace EPUB feedback banners */}
+      {replaceBanner && (
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-cloth/30 bg-cloth-soft px-4 py-3 text-sm text-cloth">
+          <span className="inline-flex items-center gap-2">
+            <CheckCircle2 className="h-4 w-4 shrink-0" />
+            {replaceBanner}
+          </span>
+          <button
+            type="button"
+            onClick={() => setReplaceBanner(null)}
+            aria-label="Dismiss banner"
+            className="rounded p-1 hover:bg-cloth/10 cursor-pointer"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {replaceError && (
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-wax/30 bg-wax-soft px-4 py-3 text-sm text-wax">
+          <span>{replaceError}</span>
+          <button
+            type="button"
+            onClick={() => setReplaceError(null)}
+            aria-label="Dismiss error"
+            className="rounded p-1 hover:bg-wax/10 cursor-pointer"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Main Two-Column Spread */}
       <div className="grid gap-8 lg:grid-cols-[260px_minmax(0,1fr)] items-start">
-        {/* Left Column: Cover + Downloads */}
+        {/* Left Column: Cover + Downloads + Replace EPUB */}
         <div className="space-y-5 flex flex-col items-center lg:items-stretch">
-          <BookCover
-            src={book.cover_path ? coverUrl(book.id, book.metadata_rev) : null}
-            title={book.title}
-            author={formatAuthors(book)}
-            size="xl"
-          />
+          <div className="relative">
+            <BookCover
+              src={book.cover_path ? coverUrl(book.id, book.metadata_rev) : null}
+              title={book.title}
+              author={formatAuthors(book)}
+              size="xl"
+            />
+            {lockedSet.has('cover') && (
+              <span
+                title="Cover locked against Hardcover refreshes"
+                className="absolute top-2.5 right-2.5 inline-flex items-center gap-1 rounded-full border border-gilt/35 bg-paper/95 dark:bg-card/95 px-2 py-0.5 text-[10px] font-medium text-gilt shadow-sm"
+              >
+                <Lock className="h-2.5 w-2.5" />
+                Locked
+              </span>
+            )}
+          </div>
 
           <div className="w-full max-w-[260px] space-y-2">
             <a
@@ -253,6 +510,32 @@ export function BookDetailPage() {
                 </span>
               )}
             </a>
+
+            <input
+              ref={replaceInputRef}
+              type="file"
+              accept=".epub,application/epub+zip"
+              className="hidden"
+              onChange={handleReplaceFileChange}
+            />
+            <button
+              type="button"
+              disabled={replaceFileMutation.isPending}
+              onClick={() => replaceInputRef.current?.click()}
+              className="flex w-full items-center justify-center gap-2 rounded-md border border-rule bg-paper px-3.5 py-2 text-xs font-medium text-ink-muted hover:border-rule-strong hover:text-ink disabled:opacity-50 transition-colors cursor-pointer"
+            >
+              {replaceFileMutation.isPending ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  Replacing & re-anchoring...
+                </>
+              ) : (
+                <>
+                  <FileUp className="h-3.5 w-3.5" />
+                  Replace EPUB
+                </>
+              )}
+            </button>
           </div>
         </div>
 
@@ -260,21 +543,34 @@ export function BookDetailPage() {
         <div className="space-y-7 min-w-0">
           <div className="space-y-3">
             {book.series_name && (
-              <Link
-                to={`/?series=${encodeURIComponent(book.series_name)}`}
-                className="inline-flex items-center gap-1.5 rounded-full bg-gilt-soft px-3 py-1 text-xs font-medium text-gilt hover:underline"
-              >
-                {book.series_index != null
-                  ? `Book ${formatSeriesIndex(book.series_index)} of ${book.series_name}`
-                  : book.series_name}
-              </Link>
+              <div className="flex items-center gap-2 flex-wrap">
+                <Link
+                  to={`/?series=${encodeURIComponent(book.series_name)}`}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-gilt-soft px-3 py-1 text-xs font-medium text-gilt hover:underline"
+                >
+                  {book.series_index != null
+                    ? `Book ${formatSeriesIndex(book.series_index)} of ${book.series_name}`
+                    : book.series_name}
+                </Link>
+                {lockedSet.has('series') && <LockedFieldBadge field="series" />}
+              </div>
             )}
 
-            <h1 className="font-serif text-3xl sm:text-4xl font-medium tracking-[-0.02em] text-ink leading-[1.15]">
-              {book.title}
-            </h1>
+            <div className="flex items-start gap-2.5 flex-wrap">
+              <h1 className="font-serif text-3xl sm:text-4xl font-medium tracking-[-0.02em] text-ink leading-[1.15]">
+                {book.title}
+              </h1>
+              {lockedSet.has('title') && (
+                <span className="mt-2">
+                  <LockedFieldBadge field="title" />
+                </span>
+              )}
+            </div>
 
-            <p className="text-base text-ink-muted">{formatAuthors(book)}</p>
+            <div className="flex items-center gap-2 flex-wrap">
+              <p className="text-base text-ink-muted">{formatAuthors(book)}</p>
+              {lockedSet.has('authors') && <LockedFieldBadge field="authors" />}
+            </div>
 
             {/* Bibliographic Strip */}
             <dl className="flex flex-wrap gap-x-6 gap-y-2 pt-2 border-t border-rule text-xs">
@@ -305,10 +601,25 @@ export function BookDetailPage() {
                   </dd>
                 </div>
               )}
+              {lockedFields.length > 0 && (
+                <div>
+                  <dt className="text-ink-faint">Protected fields</dt>
+                  <dd>
+                    <button
+                      type="button"
+                      onClick={() => setEditOpen(true)}
+                      className="inline-flex items-center gap-1 font-medium text-gilt hover:underline cursor-pointer"
+                    >
+                      <Lock className="h-3 w-3" />
+                      {lockedFields.join(', ')}
+                    </button>
+                  </dd>
+                </div>
+              )}
             </dl>
 
             {(book.tags ?? []).length > 0 && (
-              <div className="flex flex-wrap gap-1.5 pt-1">
+              <div className="flex flex-wrap items-center gap-1.5 pt-1">
                 {(book.tags ?? []).map((tag) => (
                   <span
                     key={tag}
@@ -317,26 +628,48 @@ export function BookDetailPage() {
                     {tag}
                   </span>
                 ))}
+                {lockedSet.has('tags') && <LockedFieldBadge field="tags" />}
               </div>
             )}
           </div>
 
           {/* Reading Progress Card */}
           <section className="rounded-lg border border-rule bg-card p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h2 className="font-serif text-lg font-medium text-ink">Reading progress</h2>
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="space-y-1.5 min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="font-serif text-lg font-medium text-ink">Reading progress</h2>
+                  {progress?.chapter_title && (
+                    <span className="inline-flex items-center gap-1 rounded-full border border-rule bg-surface px-2.5 py-0.5 text-xs font-medium text-ink-muted max-w-xs truncate">
+                      <BookOpen className="h-3 w-3 text-cloth shrink-0" />
+                      <span className="truncate">{progress.chapter_title}</span>
+                    </span>
+                  )}
+                </div>
                 {progress?.device && (
-                  <p className="text-xs text-ink-muted mt-0.5">
+                  <p className="text-xs text-ink-muted">
                     Last synced from <span className="font-medium text-ink">{progress.device}</span>{' '}
                     on {formatDateTime(progress.updated_at)}
                   </p>
                 )}
               </div>
-              <span className="font-mono text-2xl font-medium text-cloth tabular-nums">
-                {formatPercent(progress?.percentage)}
-              </span>
+              <div className="text-right shrink-0">
+                <span className="block font-mono text-2xl font-medium text-cloth tabular-nums">
+                  {formatPercent(progress?.percentage)}
+                </span>
+                {progress?.true_percentage != null && (
+                  <span className="block font-mono text-[11px] text-ink-faint tabular-nums">
+                    EPUB canonical {formatPercent(progress.true_percentage)}
+                  </span>
+                )}
+              </div>
             </div>
+
+            {progress?.context_snippet && (
+              <blockquote className="border-l-2 border-gilt/60 bg-surface/50 rounded-r-md px-3.5 py-2.5 font-serif italic text-sm text-ink-muted leading-relaxed">
+                “{progress.context_snippet.trim()}”
+              </blockquote>
+            )}
 
             <div className="h-2 w-full overflow-hidden rounded-full bg-surface">
               <div
@@ -462,7 +795,10 @@ export function BookDetailPage() {
           {/* Description */}
           {book.description && (
             <section className="space-y-2">
-              <h2 className="font-serif text-lg font-medium text-ink">Synopsis</h2>
+              <div className="flex items-center gap-2">
+                <h2 className="font-serif text-lg font-medium text-ink">Synopsis</h2>
+                {lockedSet.has('description') && <LockedFieldBadge field="description" />}
+              </div>
               <div className="max-w-[70ch] whitespace-pre-line text-[15px] leading-relaxed text-ink-muted">
                 {book.description}
               </div>
@@ -471,101 +807,510 @@ export function BookDetailPage() {
         </div>
       </div>
 
-      {/* Sync History Panel */}
-      <section className="space-y-3 border-t border-rule pt-8">
-        <div className="flex items-baseline justify-between gap-4">
-          <div>
-            <h2 className="font-serif text-xl font-medium text-ink">KOSync history</h2>
-            <p className="text-xs text-ink-muted mt-0.5">
-              Recent reading position updates received from KOReader and CrossPoint devices.
-            </p>
+      {/* Tabbed Sync Panel: Highlights, Bookmarks, Sessions, Sync History */}
+      <section className="space-y-4 border-t border-rule pt-8">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-rule">
+          <div className="flex items-center gap-1 sm:gap-5 overflow-x-auto -mb-px">
+            <SyncTabButton
+              active={activeTab === 'highlights'}
+              onClick={() => setActiveTab('highlights')}
+              icon={<Highlighter className="h-3.5 w-3.5" />}
+              label={`Highlights (${annotations.length})`}
+            />
+            <SyncTabButton
+              active={activeTab === 'bookmarks'}
+              onClick={() => setActiveTab('bookmarks')}
+              icon={<BookmarkIcon className="h-3.5 w-3.5" />}
+              label={`Bookmarks (${bookmarks.length})`}
+            />
+            <SyncTabButton
+              active={activeTab === 'sessions'}
+              onClick={() => setActiveTab('sessions')}
+              icon={<Clock className="h-3.5 w-3.5" />}
+              label={`Sessions (${formatDuration(sessionsSummary.total_seconds)})`}
+            />
+            <SyncTabButton
+              active={activeTab === 'history'}
+              onClick={() => setActiveTab('history')}
+              icon={<History className="h-3.5 w-3.5" />}
+              label={`Sync History (${events.length})`}
+            />
           </div>
-          <span className="font-mono text-xs text-ink-faint tabular-nums">
-            {events.length} {events.length === 1 ? 'event' : 'events'}
-          </span>
+
+          {activeTab === 'highlights' && (
+            <button
+              type="button"
+              disabled={annotations.length === 0 && bookmarks.length === 0}
+              onClick={handleExportMarkdown}
+              className="mb-2 inline-flex items-center gap-1.5 rounded-md border border-rule bg-card px-3 py-1.5 text-xs font-medium text-ink hover:border-cloth hover:text-cloth disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+            >
+              <FileDown className="h-3.5 w-3.5" />
+              Export Markdown
+            </button>
+          )}
         </div>
 
-        {eventsQuery.isLoading ? (
-          <div className="py-8 text-sm text-ink-muted flex items-center gap-2">
-            <Loader2 className="h-4 w-4 animate-spin" />
-            Loading sync events...
-          </div>
-        ) : events.length === 0 ? (
-          <div className="rounded-lg border border-rule bg-card px-5 py-8 text-center text-sm text-ink-muted">
-            No sync events recorded for this volume yet.
-          </div>
-        ) : (
-          <div className="overflow-x-auto rounded-lg border border-rule bg-card">
-            <table className="w-full text-left text-sm">
-              <thead>
-                <tr className="border-b border-rule bg-surface/60 text-xs font-medium text-ink-muted">
-                  <th className="px-4 py-2.5">Device</th>
-                  <th className="px-4 py-2.5">Timestamp</th>
-                  <th className="px-4 py-2.5">Progress</th>
-                  <th className="px-4 py-2.5">XPointer / Locator</th>
-                  <th className="px-4 py-2.5 text-right">Status</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-rule">
-                {events.map((ev) => {
-                  const isZeroGuard =
-                    !ev.accepted &&
-                    (ev.reject_reason?.toLowerCase().includes('0') ||
-                      ev.reject_reason?.toLowerCase().includes('zero') ||
-                      ev.reject_reason?.toLowerCase().includes('guard'))
+        {/* HIGHLIGHTS TAB */}
+        {activeTab === 'highlights' && (
+          <div className="space-y-3">
+            {(updateAnnotationMutation.isError || deleteAnnotationMutation.isError) && (
+              <p className="rounded-md border border-wax/30 bg-wax-soft px-3.5 py-2 text-xs text-wax">
+                {updateAnnotationMutation.error?.message || deleteAnnotationMutation.error?.message}
+              </p>
+            )}
+
+            {annotationsQuery.isLoading ? (
+              <div className="py-8 text-sm text-ink-muted flex items-center gap-2">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                Loading highlights...
+              </div>
+            ) : annotationsQuery.isError ? (
+              <div className="rounded-lg border border-wax/30 bg-wax-soft px-4 py-3 text-sm text-wax">
+                Could not load highlights: {annotationsQuery.error.message}
+              </div>
+            ) : annotations.length === 0 ? (
+              <div className="rounded-lg border border-rule bg-card px-5 py-8 text-center text-sm text-ink-muted">
+                No highlights or notes synced for this volume yet.
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {annotations.map((ann) => {
+                  const cm = colorMeta(ann.color)
+                  const isEditing = editingAnnId === ann.id
+                  const deleting =
+                    deleteAnnotationMutation.isPending &&
+                    deleteAnnotationMutation.variables === ann.id
                   return (
-                    <tr key={ev.id} className="hover:bg-surface/40">
-                      <td className="px-4 py-2.5 font-medium text-ink whitespace-nowrap">
-                        {ev.device || ev.device_id || 'Manual / Web'}
-                      </td>
-                      <td className="px-4 py-2.5 font-mono text-xs text-ink-muted whitespace-nowrap tabular-nums">
-                        {formatDateTime(ev.created_at)}
-                      </td>
-                      <td className="px-4 py-2.5 font-mono text-xs font-medium text-ink whitespace-nowrap tabular-nums">
-                        {formatPercent(ev.percentage)}
-                      </td>
-                      <td className="px-4 py-2.5 max-w-xs">
-                        <code
-                          title={ev.progress_locator}
-                          className="block truncate font-mono text-[11px] text-ink-muted"
-                        >
-                          {ev.progress_locator || '—'}
-                        </code>
-                      </td>
-                      <td className="px-4 py-2.5 text-right whitespace-nowrap">
-                        {ev.accepted ? (
-                          <span className="inline-flex items-center gap-1 rounded-full bg-cloth-soft px-2.5 py-0.5 text-xs font-medium text-cloth">
-                            <CheckCircle2 className="h-3 w-3" />
-                            Accepted
-                          </span>
-                        ) : (
+                    <article
+                      key={ann.id}
+                      className="rounded-lg border border-rule bg-card p-4 space-y-3"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2 min-w-0">
                           <span
-                            title={ev.reject_reason}
-                            className="inline-flex items-center gap-1 rounded-full bg-wax-soft px-2.5 py-0.5 text-xs font-medium text-wax"
-                          >
-                            {isZeroGuard ? (
-                              <ShieldAlert className="h-3 w-3" />
-                            ) : (
+                            title={`Color: ${cm.label}`}
+                            className={`h-2.5 w-2.5 rounded-full shrink-0 ${cm.dot}`}
+                          />
+                          {ann.chapter && (
+                            <span className="rounded-full border border-rule bg-surface px-2.5 py-0.5 text-[11px] font-medium text-ink-muted truncate max-w-xs">
+                              {ann.chapter}
+                            </span>
+                          )}
+                          {ann.unanchored && (
+                            <span
+                              title="Could not be automatically re-anchored after replacing the EPUB"
+                              className="inline-flex items-center gap-1 rounded-full border border-gilt/35 bg-gilt-soft px-2 py-0.5 text-[11px] font-medium text-gilt"
+                            >
                               <AlertTriangle className="h-3 w-3" />
-                            )}
-                            {isZeroGuard
-                              ? 'Rejected (0% guard)'
-                              : ev.reject_reason
-                                ? `Rejected (${ev.reject_reason})`
-                                : 'Rejected'}
+                              Unanchored
+                            </span>
+                          )}
+                          <span className="font-mono text-[11px] text-ink-faint tabular-nums">
+                            {formatDateTime(ann.created_at)}
                           </span>
-                        )}
-                      </td>
-                    </tr>
+                        </div>
+
+                        <div className="flex items-center gap-1">
+                          {!isEditing && (
+                            <button
+                              type="button"
+                              onClick={() => startEditAnnotation(ann)}
+                              aria-label="Edit highlight note or color"
+                              className="rounded-md p-1.5 text-ink-faint hover:bg-surface hover:text-ink transition-colors cursor-pointer"
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={deleting}
+                            onClick={() => deleteAnnotationMutation.mutate(ann.id)}
+                            aria-label="Delete highlight"
+                            className="rounded-md p-1.5 text-ink-faint hover:bg-wax-soft hover:text-wax disabled:opacity-40 transition-colors cursor-pointer"
+                          >
+                            {deleting ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Trash2 className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
+                      <blockquote
+                        className={`border-l-2 ${cm.border} pl-3.5 font-serif text-[15px] leading-relaxed text-ink whitespace-pre-line`}
+                      >
+                        {ann.text}
+                      </blockquote>
+
+                      {isEditing ? (
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault()
+                            updateAnnotationMutation.mutate({
+                              annId: ann.id,
+                              note: editAnnNote,
+                              color: editAnnColor,
+                            })
+                          }}
+                          className="rounded-md border border-rule bg-surface/50 p-3 space-y-3"
+                        >
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-xs font-medium text-ink-muted">Color</span>
+                            <div className="flex items-center gap-1.5">
+                              {HIGHLIGHT_COLORS.map((c) => {
+                                const selected = editAnnColor.toLowerCase() === c.key
+                                return (
+                                  <button
+                                    key={c.key}
+                                    type="button"
+                                    onClick={() => setEditAnnColor(c.key)}
+                                    title={c.label}
+                                    aria-label={`Color ${c.label}`}
+                                    aria-pressed={selected}
+                                    className={`h-5 w-5 rounded-full ${c.dot} transition-transform cursor-pointer ${
+                                      selected
+                                        ? 'ring-2 ring-offset-2 ring-cloth ring-offset-card scale-105'
+                                        : 'opacity-75 hover:opacity-100'
+                                    }`}
+                                  />
+                                )
+                              })}
+                            </div>
+                          </div>
+
+                          <div>
+                            <label
+                              htmlFor={`ann-note-${ann.id}`}
+                              className="block text-xs font-medium text-ink-muted mb-1"
+                            >
+                              Note
+                            </label>
+                            <textarea
+                              id={`ann-note-${ann.id}`}
+                              rows={2}
+                              value={editAnnNote}
+                              onChange={(e) => setEditAnnNote(e.target.value)}
+                              placeholder="Add a personal margin note..."
+                              className="w-full rounded-md border border-rule bg-card px-3 py-2 text-xs text-ink placeholder:text-ink-faint focus:border-cloth focus:outline-none"
+                            />
+                          </div>
+
+                          <div className="flex items-center justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setEditingAnnId(null)}
+                              className="rounded-md px-2.5 py-1 text-xs text-ink-muted hover:text-ink cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="submit"
+                              disabled={updateAnnotationMutation.isPending}
+                              className="inline-flex items-center gap-1 rounded-md bg-cloth px-3 py-1 text-xs font-medium text-white hover:bg-cloth-hover disabled:opacity-50 cursor-pointer"
+                            >
+                              {updateAnnotationMutation.isPending ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <Check className="h-3 w-3" />
+                              )}
+                              Save
+                            </button>
+                          </div>
+                        </form>
+                      ) : (
+                        ann.note &&
+                        ann.note.trim() && (
+                          <p className="rounded-md bg-surface/65 px-3 py-2 text-xs text-ink-muted leading-relaxed whitespace-pre-line">
+                            {ann.note}
+                          </p>
+                        )
+                      )}
+                    </article>
                   )
                 })}
-              </tbody>
-            </table>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* BOOKMARKS TAB */}
+        {activeTab === 'bookmarks' && (
+          <div className="space-y-3">
+            {deleteBookmarkMutation.isError && (
+              <p className="rounded-md border border-wax/30 bg-wax-soft px-3.5 py-2 text-xs text-wax">
+                {deleteBookmarkMutation.error.message}
+              </p>
+            )}
+
+            {bookmarksQuery.isLoading ? (
+              <div className="py-8 text-sm text-ink-muted flex items-center gap-2">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                Loading bookmarks...
+              </div>
+            ) : bookmarksQuery.isError ? (
+              <div className="rounded-lg border border-wax/30 bg-wax-soft px-4 py-3 text-sm text-wax">
+                Could not load bookmarks: {bookmarksQuery.error.message}
+              </div>
+            ) : bookmarks.length === 0 ? (
+              <div className="rounded-lg border border-rule bg-card px-5 py-8 text-center text-sm text-ink-muted">
+                No bookmarks synced for this volume yet.
+              </div>
+            ) : (
+              <div className="divide-y divide-rule rounded-lg border border-rule bg-card overflow-hidden">
+                {bookmarks.map((bm) => {
+                  const deleting =
+                    deleteBookmarkMutation.isPending && deleteBookmarkMutation.variables === bm.id
+                  return (
+                    <div
+                      key={bm.id}
+                      className="flex items-start justify-between gap-4 px-4 py-3.5 hover:bg-surface/40 transition-colors"
+                    >
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-serif text-base font-medium text-ink">
+                            {bm.title || bm.name || 'Bookmark'}
+                          </span>
+                          <span className="rounded-full bg-cloth-soft px-2 py-0.5 font-mono text-[11px] font-medium text-cloth tabular-nums">
+                            {formatPercent(bm.percentage)}
+                          </span>
+                          <span className="font-mono text-[11px] text-ink-faint tabular-nums">
+                            {formatDateTime(bm.created_at)}
+                          </span>
+                        </div>
+                        {bm.summary && (
+                          <p className="text-xs text-ink-muted leading-relaxed">{bm.summary}</p>
+                        )}
+                        {bm.xpath && (
+                          <code
+                            title={bm.xpath}
+                            className="block truncate font-mono text-[11px] text-ink-faint max-w-xl"
+                          >
+                            {bm.xpath}
+                          </code>
+                        )}
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={deleting}
+                        onClick={() => deleteBookmarkMutation.mutate(bm.id)}
+                        aria-label="Delete bookmark"
+                        className="rounded-md p-1.5 text-ink-faint hover:bg-wax-soft hover:text-wax disabled:opacity-40 transition-colors cursor-pointer shrink-0"
+                      >
+                        {deleting ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Trash2 className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* SESSIONS TAB */}
+        {activeTab === 'sessions' && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-3 divide-x divide-rule rounded-lg border border-rule bg-card overflow-hidden">
+              <div className="px-4 py-3 space-y-0.5">
+                <p className="text-[11px] font-medium text-ink-faint">Total time</p>
+                <p className="font-serif text-xl font-medium text-ink tabular-nums">
+                  {formatDuration(sessionsSummary.total_seconds)}
+                </p>
+              </div>
+              <div className="px-4 py-3 space-y-0.5">
+                <p className="text-[11px] font-medium text-ink-faint">Sessions</p>
+                <p className="font-serif text-xl font-medium text-ink tabular-nums">
+                  {sessionsSummary.session_count}
+                </p>
+              </div>
+              <div className="px-4 py-3 space-y-0.5">
+                <p className="text-[11px] font-medium text-ink-faint">Last read</p>
+                <p className="font-mono text-xs sm:text-sm font-medium text-ink tabular-nums pt-1">
+                  {sessionsSummary.last_session_at
+                    ? formatDateTime(sessionsSummary.last_session_at)
+                    : '—'}
+                </p>
+              </div>
+            </div>
+
+            {sessionsQuery.isLoading ? (
+              <div className="py-8 text-sm text-ink-muted flex items-center gap-2">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                Loading reading sessions...
+              </div>
+            ) : sessionsQuery.isError ? (
+              <div className="rounded-lg border border-wax/30 bg-wax-soft px-4 py-3 text-sm text-wax">
+                Could not load sessions: {sessionsQuery.error.message}
+              </div>
+            ) : sessions.length === 0 ? (
+              <div className="rounded-lg border border-rule bg-card px-5 py-8 text-center text-sm text-ink-muted">
+                No reading sessions recorded for this volume yet.
+              </div>
+            ) : (
+              <div className="overflow-x-auto rounded-lg border border-rule bg-card">
+                <table className="w-full text-left text-sm">
+                  <thead>
+                    <tr className="border-b border-rule bg-surface/60 text-xs font-medium text-ink-muted">
+                      <th className="px-4 py-2.5">Started</th>
+                      <th className="px-4 py-2.5">Ended</th>
+                      <th className="px-4 py-2.5">Duration</th>
+                      <th className="px-4 py-2.5 text-right">Device</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-rule">
+                    {sessions.map((s) => (
+                      <tr key={s.id} className="hover:bg-surface/40">
+                        <td className="px-4 py-2.5 font-mono text-xs text-ink whitespace-nowrap tabular-nums">
+                          {formatDateTime(s.started_at)}
+                        </td>
+                        <td className="px-4 py-2.5 font-mono text-xs text-ink-muted whitespace-nowrap tabular-nums">
+                          {formatDateTime(s.ended_at)}
+                        </td>
+                        <td className="px-4 py-2.5 font-mono text-xs font-medium text-cloth whitespace-nowrap tabular-nums">
+                          {formatDuration(s.seconds)}
+                        </td>
+                        <td className="px-4 py-2.5 text-right text-xs text-ink-muted whitespace-nowrap">
+                          {s.device_id || '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* SYNC HISTORY TAB */}
+        {activeTab === 'history' && (
+          <div className="space-y-3">
+            {eventsQuery.isLoading ? (
+              <div className="py-8 text-sm text-ink-muted flex items-center gap-2">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                Loading sync events...
+              </div>
+            ) : events.length === 0 ? (
+              <div className="rounded-lg border border-rule bg-card px-5 py-8 text-center text-sm text-ink-muted">
+                No sync events recorded for this volume yet.
+              </div>
+            ) : (
+              <div className="overflow-x-auto rounded-lg border border-rule bg-card">
+                <table className="w-full text-left text-sm">
+                  <thead>
+                    <tr className="border-b border-rule bg-surface/60 text-xs font-medium text-ink-muted">
+                      <th className="px-4 py-2.5">Device</th>
+                      <th className="px-4 py-2.5">Timestamp</th>
+                      <th className="px-4 py-2.5">Progress</th>
+                      <th className="px-4 py-2.5">XPointer / Locator</th>
+                      <th className="px-4 py-2.5 text-right">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-rule">
+                    {events.map((ev) => {
+                      const isZeroGuard =
+                        !ev.accepted &&
+                        (ev.reject_reason?.toLowerCase().includes('0') ||
+                          ev.reject_reason?.toLowerCase().includes('zero') ||
+                          ev.reject_reason?.toLowerCase().includes('guard'))
+                      return (
+                        <tr key={ev.id} className="hover:bg-surface/40">
+                          <td className="px-4 py-2.5 font-medium text-ink whitespace-nowrap">
+                            {ev.device || ev.device_id || 'Manual / Web'}
+                          </td>
+                          <td className="px-4 py-2.5 font-mono text-xs text-ink-muted whitespace-nowrap tabular-nums">
+                            {formatDateTime(ev.created_at)}
+                          </td>
+                          <td className="px-4 py-2.5 font-mono text-xs font-medium text-ink whitespace-nowrap tabular-nums">
+                            {formatPercent(ev.percentage)}
+                          </td>
+                          <td className="px-4 py-2.5 max-w-xs">
+                            <code
+                              title={ev.progress_locator}
+                              className="block truncate font-mono text-[11px] text-ink-muted"
+                            >
+                              {ev.progress_locator || '—'}
+                            </code>
+                          </td>
+                          <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                            {ev.accepted ? (
+                              <span className="inline-flex items-center gap-1 rounded-full bg-cloth-soft px-2.5 py-0.5 text-xs font-medium text-cloth">
+                                <CheckCircle2 className="h-3 w-3" />
+                                Accepted
+                              </span>
+                            ) : (
+                              <span
+                                title={ev.reject_reason}
+                                className="inline-flex items-center gap-1 rounded-full bg-wax-soft px-2.5 py-0.5 text-xs font-medium text-wax"
+                              >
+                                {isZeroGuard ? (
+                                  <ShieldAlert className="h-3 w-3" />
+                                ) : (
+                                  <AlertTriangle className="h-3 w-3" />
+                                )}
+                                {isZeroGuard
+                                  ? 'Rejected (0% guard)'
+                                  : ev.reject_reason
+                                    ? `Rejected (${ev.reject_reason})`
+                                    : 'Rejected'}
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         )}
       </section>
 
       <EditBookModal open={editOpen} onClose={() => setEditOpen(false)} book={book} />
     </div>
+  )
+}
+
+function LockedFieldBadge({ field }: { field: string }) {
+  return (
+    <span
+      title={`${field} is locked against Hardcover refreshes`}
+      className="inline-flex items-center gap-1 rounded-full border border-gilt/30 bg-gilt-soft px-2 py-0.5 text-[10px] font-medium text-gilt shrink-0"
+    >
+      <Lock className="h-2.5 w-2.5" />
+      Locked
+    </span>
+  )
+}
+
+function SyncTabButton({
+  active,
+  onClick,
+  icon,
+  label,
+}: {
+  active: boolean
+  onClick: () => void
+  icon: React.ReactNode
+  label: string
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={`inline-flex items-center gap-1.5 whitespace-nowrap border-b-2 px-2 pb-2.5 text-xs sm:text-sm font-medium transition-colors cursor-pointer ${
+        active
+          ? 'border-cloth text-ink'
+          : 'border-transparent text-ink-muted hover:text-ink'
+      }`}
+    >
+      <span className={active ? 'text-cloth' : 'text-ink-faint'}>{icon}</span>
+      {label}
+    </button>
   )
 }

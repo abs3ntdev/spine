@@ -9,6 +9,7 @@ import {
   List,
   Loader2,
   Search,
+  Sparkles,
   Tablet,
   Trash2,
   Upload,
@@ -56,6 +57,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
   const shelfId = searchParams.get('shelf_id') ?? ''
   const seriesFilter = searchParams.get('series') ?? ''
   const statusFilter = searchParams.get('status') ?? ''
+  const unmatchedFilter = searchParams.get('unmatched') === 'true'
   const sort = searchParams.get('sort') ?? ''
   const urlQuery = searchParams.get('q') ?? ''
 
@@ -112,17 +114,18 @@ export function LibraryPage({ user }: LibraryPageProps) {
   const readingQuery = useQuery({
     queryKey: ['books', 'continue-reading'],
     queryFn: () => api.listBooks({ status: 'reading', sort: 'progress', limit: 12 }),
-    enabled: !shelfId && !seriesFilter && !urlQuery && !statusFilter,
+    enabled: !shelfId && !seriesFilter && !urlQuery && !statusFilter && !unmatchedFilter,
   })
 
   const booksQuery = useQuery({
-    queryKey: ['books', { q: urlQuery, shelfId, seriesFilter, statusFilter, sort }],
+    queryKey: ['books', { q: urlQuery, shelfId, seriesFilter, statusFilter, unmatchedFilter, sort }],
     queryFn: () =>
       api.listBooks({
         q: urlQuery || undefined,
         shelf_id: shelfId || undefined,
         series: seriesFilter || undefined,
         status: statusFilter || undefined,
+        unmatched: unmatchedFilter || undefined,
         sort,
         limit: 120,
       }),
@@ -149,7 +152,12 @@ export function LibraryPage({ user }: LibraryPageProps) {
   const books = booksQuery.data?.books ?? []
   const total = booksQuery.data?.total ?? books.length
   const showContinueReading =
-    !shelfId && !seriesFilter && !urlQuery && !statusFilter && continueBooks.length > 0
+    !shelfId &&
+    !seriesFilter &&
+    !urlQuery &&
+    !statusFilter &&
+    !unmatchedFilter &&
+    continueBooks.length > 0
 
   const headingTitle = activeShelf
     ? activeShelf.name
@@ -186,7 +194,13 @@ export function LibraryPage({ user }: LibraryPageProps) {
           <p className="text-sm text-ink-muted">
             <span className="font-mono tabular-nums">{total}</span>{' '}
             {total === 1 ? 'volume' : 'volumes'}
-            {activeShelf ? ' on this shelf' : seriesFilter ? ' in this series' : ' cataloged'}
+            {activeShelf
+              ? ' on this shelf'
+              : seriesFilter
+                ? ' in this series'
+                : unmatchedFilter
+                  ? ' without a Hardcover match'
+                  : ' cataloged'}
           </p>
         </div>
 
@@ -316,6 +330,20 @@ export function LibraryPage({ user }: LibraryPageProps) {
               })}
             </div>
 
+            <button
+              type="button"
+              aria-pressed={unmatchedFilter}
+              onClick={() => updateParam('unmatched', unmatchedFilter ? '' : 'true')}
+              className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                unmatchedFilter
+                  ? 'border-gilt bg-gilt-soft text-gilt'
+                  : 'border-rule bg-card text-ink-muted hover:border-rule-strong hover:text-ink'
+              }`}
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              No Hardcover Match
+            </button>
+
             <select
               aria-label="Sort books"
               value={sort}
@@ -371,18 +399,18 @@ export function LibraryPage({ user }: LibraryPageProps) {
             </div>
             <div className="space-y-1 max-w-sm mx-auto">
               <h3 className="font-serif text-xl font-medium text-ink">
-                {urlQuery || statusFilter || shelfId || seriesFilter
+                {urlQuery || statusFilter || shelfId || seriesFilter || unmatchedFilter
                   ? 'No matching books'
                   : 'Your shelves are empty'}
               </h3>
               <p className="text-sm text-ink-muted">
-                {urlQuery || statusFilter || shelfId || seriesFilter
+                {urlQuery || statusFilter || shelfId || seriesFilter || unmatchedFilter
                   ? 'Try clearing a filter or searching by another title or author.'
                   : 'Upload an EPUB file, import an existing folder in Settings, or search MAM in Acquire.'}
               </p>
             </div>
             <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
-              {(urlQuery || statusFilter || shelfId || seriesFilter) && (
+              {(urlQuery || statusFilter || shelfId || seriesFilter || unmatchedFilter) && (
                 <button
                   type="button"
                   onClick={() => navigate('/')}

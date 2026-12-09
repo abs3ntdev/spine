@@ -69,6 +69,7 @@ type Book struct {
 	PublishedYear      *int      `json:"published_year,omitempty"`
 	PageCount          *int      `json:"page_count,omitempty"`
 	CoverPath          string    `json:"cover_path"`
+	LockedFields       []string  `json:"locked_fields"`
 	MetadataRev        int       `json:"metadata_rev"`
 	CreatedAt          time.Time `json:"created_at"`
 	UpdatedAt          time.Time `json:"updated_at"`
@@ -117,9 +118,115 @@ type ReadingProgress struct {
 	Device          string     `json:"device"`
 	DeviceID        string     `json:"device_id"`
 	Status          string     `json:"status"`
+	SpineIndex      *int       `json:"spine_index,omitempty"`
+	CharOffset      *int       `json:"char_offset,omitempty"`
+	TruePercentage  *float64   `json:"true_percentage,omitempty"`
+	ChapterTitle    string     `json:"chapter_title,omitempty"`
+	ContextSnippet  string     `json:"context_snippet,omitempty"`
 	StartedAt       *time.Time `json:"started_at,omitempty"`
 	FinishedAt      *time.Time `json:"finished_at,omitempty"`
 	UpdatedAt       time.Time  `json:"updated_at"`
+}
+
+// Annotation represents a canonical highlight/clipping synced between CrossPoint and KOReader.
+type Annotation struct {
+	ID                uuid.UUID  `json:"id"`
+	UserID            uuid.UUID  `json:"user_id"`
+	BookID            *uuid.UUID `json:"book_id,omitempty"`
+	DocumentHash      string     `json:"document_hash"`
+	ClippingID        string     `json:"clipping_id"`
+	Revision          int64      `json:"revision"`
+	Version           int        `json:"version"`
+	Deleted           bool       `json:"deleted"`
+	Spine             int        `json:"spine"`
+	StartPage         int        `json:"start_page"`
+	EndPage           int        `json:"end_page"`
+	Pages             int        `json:"pages"`
+	StartWord         int        `json:"start_word"`
+	EndWord           int        `json:"end_word"`
+	Words             int        `json:"words"`
+	Para              *int       `json:"para,omitempty"`
+	Chapter           string     `json:"chapter"`
+	Text              string     `json:"text"`
+	CreatedAtUnix     int64      `json:"created_at_unix"`
+	LayoutSignature   int64      `json:"layout_signature"`
+	StartOffset       *int64     `json:"start_offset,omitempty"`
+	EndOffset         *int64     `json:"end_offset,omitempty"`
+	KOKey             *string    `json:"ko_key,omitempty"`
+	KODatetime        *string    `json:"ko_datetime,omitempty"`
+	KODatetimeUpdated *string    `json:"ko_datetime_updated,omitempty"`
+	Pos0              string     `json:"pos0,omitempty"`
+	Pos1              string     `json:"pos1,omitempty"`
+	Drawer            string     `json:"drawer"`
+	Color             string     `json:"color"`
+	Note              string     `json:"note"`
+	PageNo            *int       `json:"pageno,omitempty"`
+	Unanchored        bool       `json:"unanchored"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
+}
+
+// Bookmark represents a canonical bookmark/dogear synced between CrossPoint and KOReader.
+type Bookmark struct {
+	ID           uuid.UUID  `json:"id"`
+	UserID       uuid.UUID  `json:"user_id"`
+	BookID       *uuid.UUID `json:"book_id,omitempty"`
+	DocumentHash string     `json:"document_hash"`
+	BookmarkID   string     `json:"bookmark_id"`
+	Revision     int64      `json:"revision"`
+	Deleted      bool       `json:"deleted"`
+	XPath        string     `json:"xpath"`
+	Percentage   float64    `json:"percentage"`
+	Summary      string     `json:"summary"`
+	SI           int        `json:"si"`
+	PC           int        `json:"pc"`
+	PP           int        `json:"pp"`
+	Name         string     `json:"name"`
+	VO           *int64     `json:"vo,omitempty"`
+	Title        string     `json:"title"`
+	KOKey        *string    `json:"ko_key,omitempty"`
+	KODatetime   *string    `json:"ko_datetime,omitempty"`
+	CreatedAt    time.Time  `json:"created_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
+}
+
+// ReadingSession represents a single reading session logged by CrossPoint or another reader.
+type ReadingSession struct {
+	ID               uuid.UUID  `json:"id"`
+	UserID           uuid.UUID  `json:"user_id"`
+	BookID           *uuid.UUID `json:"book_id,omitempty"`
+	DocumentHash     string     `json:"document_hash"`
+	SessionID        string     `json:"session_id"`
+	DeviceID         string     `json:"device_id"`
+	StartedAt        time.Time  `json:"started_at"`
+	EndedAt          time.Time  `json:"ended_at"`
+	Seconds          int        `json:"seconds"`
+	UTCOffsetMinutes int        `json:"utc_offset_minutes"`
+	CreatedAt        time.Time  `json:"created_at"`
+}
+
+// ReadingStatsSummary aggregates reading session totals for a book.
+type ReadingStatsSummary struct {
+	TotalSeconds  int        `json:"total_seconds"`
+	SessionCount  int        `json:"session_count"`
+	LastSessionAt *time.Time `json:"last_session_at,omitempty"`
+}
+
+// ReadingLogBook pairs a finished book with its progress and reading duration.
+type ReadingLogBook struct {
+	Book            Book            `json:"book"`
+	ReadingProgress ReadingProgress `json:"reading_progress"`
+	TotalSeconds    int             `json:"total_seconds"`
+	SessionCount    int             `json:"session_count"`
+}
+
+// ReadingLog summarizes books finished and reading time for a given calendar year.
+type ReadingLog struct {
+	Year          int              `json:"year"`
+	FinishedCount int              `json:"finished_count"`
+	TotalSeconds  int              `json:"total_seconds"`
+	TotalSessions int              `json:"total_sessions"`
+	Books         []ReadingLogBook `json:"books"`
 }
 
 // ProgressEvent is an audit record of an incoming KOSync progress update.

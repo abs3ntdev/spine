@@ -44,6 +44,7 @@ export interface Book {
   published_year?: number | null
   page_count?: number | null
   cover_path: string
+  locked_fields?: string[] | null
   metadata_rev: number
   created_at: string
   updated_at: string
@@ -88,9 +89,116 @@ export interface ReadingProgress {
   device: string
   device_id: string
   status: ProgressStatus | string
+  spine_index?: number | null
+  char_offset?: number | null
+  true_percentage?: number | null
+  chapter_title?: string
+  context_snippet?: string
   started_at?: string | null
   finished_at?: string | null
   updated_at: string
+}
+
+export interface Annotation {
+  id: string
+  user_id: string
+  book_id?: string | null
+  document_hash: string
+  clipping_id: string
+  revision: number
+  version: number
+  deleted: boolean
+  spine: number
+  start_page: number
+  end_page: number
+  pages: number
+  start_word: number
+  end_word: number
+  words: number
+  para?: number | null
+  chapter: string
+  text: string
+  created_at_unix: number
+  layout_signature: number
+  start_offset?: number | null
+  end_offset?: number | null
+  ko_key?: string | null
+  ko_datetime?: string | null
+  ko_datetime_updated?: string | null
+  pos0?: string
+  pos1?: string
+  drawer: string
+  color: string
+  note: string
+  pageno?: number | null
+  unanchored: boolean
+  created_at: string
+  updated_at: string
+}
+
+export interface Bookmark {
+  id: string
+  user_id: string
+  book_id?: string | null
+  document_hash: string
+  bookmark_id: string
+  revision: number
+  deleted: boolean
+  xpath: string
+  percentage: number
+  summary: string
+  si: number
+  pc: number
+  pp: number
+  name: string
+  vo?: number | null
+  title: string
+  ko_key?: string | null
+  ko_datetime?: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface ReadingSession {
+  id: string
+  user_id: string
+  book_id?: string | null
+  document_hash: string
+  session_id: string
+  device_id: string
+  started_at: string
+  ended_at: string
+  seconds: number
+  utc_offset_minutes: number
+  created_at: string
+}
+
+export interface ReadingStatsSummary {
+  total_seconds: number
+  session_count: number
+  last_session_at?: string | null
+}
+
+export interface ReplaceEPUBResponse {
+  book: BookDetail
+  reanchored_progress: number
+  reanchored_annotations: number
+  unanchored_annotations: number
+}
+
+export interface ReadingLogBook {
+  book: Book
+  reading_progress: ReadingProgress
+  total_seconds: number
+  session_count: number
+}
+
+export interface ReadingLog {
+  year: number
+  finished_count: number
+  total_seconds: number
+  total_sessions: number
+  books: ReadingLogBook[]
 }
 
 export interface ProgressEvent {
@@ -232,6 +340,8 @@ export interface MeResponse {
   opds_url: string
   opds_picco_url: string
   kosync_url: string
+  crosspoint_url?: string
+  koreader_plugin_url?: string
 }
 
 export interface HardcoverStatusResponse {
@@ -252,6 +362,10 @@ export interface UnlinkedKOSyncProgress {
   progress_locator: string
   device: string
   device_id: string
+  title_hint?: string
+  authors_hint?: string
+  suggested_book_id?: string | null
+  suggested_book_title?: string
   updated_at: string
 }
 
@@ -292,6 +406,7 @@ export interface BooksListParams {
   shelf_id?: string
   series?: string
   status?: string
+  unmatched?: boolean
   sort?: string
   limit?: number
   offset?: number
@@ -309,6 +424,7 @@ export interface UpdateBookInput {
   page_count?: number | null
   hardcover_id?: number | null
   hardcover_edition_id?: number | null
+  locked_fields?: string[]
   refresh_from_hardcover?: boolean
   cover_url?: string
 }

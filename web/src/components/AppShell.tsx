@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   BookMarked,
   BookOpen,
+  BookOpenCheck,
   Compass,
   Layers,
   LogOut,
@@ -86,6 +87,12 @@ export function AppShell({ user, children }: AppShellProps) {
       label: 'Series',
       icon: Layers,
       active: location.pathname.startsWith('/series'),
+    },
+    {
+      to: '/log',
+      label: 'Reading Log',
+      icon: BookOpenCheck,
+      active: location.pathname.startsWith('/log'),
     },
     {
       to: '/acquire',

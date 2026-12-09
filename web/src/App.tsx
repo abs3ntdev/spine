@@ -8,6 +8,7 @@ import { AcquirePage } from './pages/AcquirePage'
 import { AuthPage } from './pages/AuthPage'
 import { BookDetailPage } from './pages/BookDetailPage'
 import { LibraryPage } from './pages/LibraryPage'
+import { ReadingLogPage } from './pages/ReadingLogPage'
 import { SeriesPage } from './pages/SeriesPage'
 import { SettingsPage } from './pages/SettingsPage'
 
@@ -90,6 +91,7 @@ function AuthGate() {
         <Route path="/" element={<LibraryPage user={user} />} />
         <Route path="/books/:id" element={<BookDetailPage />} />
         <Route path="/series" element={<SeriesPage />} />
+        <Route path="/log" element={<ReadingLogPage />} />
         <Route path="/acquire" element={<AcquirePage />} />
         <Route path="/settings" element={<SettingsPage user={user} />} />
         <Route path="/login" element={<Navigate to="/" replace />} />

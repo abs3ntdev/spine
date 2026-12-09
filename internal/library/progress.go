@@ -2,6 +2,7 @@ package library
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -89,7 +90,9 @@ func (s *Service) SetManualProgress(
 		         ELSE NULL
 		     END,
 		     updated_at = EXCLUDED.updated_at
-		 RETURNING user_id, book_id, percentage, progress_locator, device, device_id, status, started_at, finished_at, updated_at`,
+		 RETURNING user_id, book_id, percentage, progress_locator, device, device_id, status,
+		           spine_index, char_offset, true_percentage, chapter_title, context_snippet,
+		           started_at, finished_at, updated_at`,
 		userID, bookID, percentage, status, startedAt, finishedAt, now,
 	).ToPgsql()
 	if err != nil {
@@ -99,7 +102,9 @@ func (s *Service) SetManualProgress(
 	var rp model.ReadingProgress
 	if err := tx.QueryRow(ctx, q, args...).Scan(
 		&rp.UserID, &rp.BookID, &rp.Percentage, &rp.ProgressLocator,
-		&rp.Device, &rp.DeviceID, &rp.Status, &rp.StartedAt, &rp.FinishedAt, &rp.UpdatedAt,
+		&rp.Device, &rp.DeviceID, &rp.Status,
+		&rp.SpineIndex, &rp.CharOffset, &rp.TruePercentage, &rp.ChapterTitle, &rp.ContextSnippet,
+		&rp.StartedAt, &rp.FinishedAt, &rp.UpdatedAt,
 	); err != nil {
 		return nil, fmt.Errorf("upsert manual progress: %w", err)
 	}
@@ -125,7 +130,9 @@ func (s *Service) SetManualProgress(
 // GetReadingProgress fetches a user's progress for a book, returning (nil, nil) if none exists.
 func (s *Service) GetReadingProgress(ctx context.Context, userID, bookID uuid.UUID) (*model.ReadingProgress, error) {
 	q, args, err := bqb.New(
-		`SELECT user_id, book_id, percentage, progress_locator, device, device_id, status, started_at, finished_at, updated_at
+		`SELECT user_id, book_id, percentage, progress_locator, device, device_id, status,
+		        spine_index, char_offset, true_percentage, chapter_title, context_snippet,
+		        started_at, finished_at, updated_at
 		 FROM reading_progress WHERE user_id = ? AND book_id = ?`,
 		userID, bookID,
 	).ToPgsql()
@@ -135,7 +142,9 @@ func (s *Service) GetReadingProgress(ctx context.Context, userID, bookID uuid.UU
 	var rp model.ReadingProgress
 	err = s.pool.QueryRow(ctx, q, args...).Scan(
 		&rp.UserID, &rp.BookID, &rp.Percentage, &rp.ProgressLocator,
-		&rp.Device, &rp.DeviceID, &rp.Status, &rp.StartedAt, &rp.FinishedAt, &rp.UpdatedAt,
+		&rp.Device, &rp.DeviceID, &rp.Status,
+		&rp.SpineIndex, &rp.CharOffset, &rp.TruePercentage, &rp.ChapterTitle, &rp.ContextSnippet,
+		&rp.StartedAt, &rp.FinishedAt, &rp.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
@@ -184,4 +193,113 @@ func (s *Service) ListProgressEvents(ctx context.Context, userID, bookID uuid.UU
 		events = append(events, ev)
 	}
 	return events, rows.Err()
+}
+
+// GetReadingLog returns books finished by userID in the given calendar year along with
+// per-book and overall reading session totals for that year.
+func (s *Service) GetReadingLog(ctx context.Context, userID uuid.UUID, year int) (*model.ReadingLog, error) {
+	if year <= 0 {
+		year = time.Now().UTC().Year()
+	}
+
+	booksQ, booksArgs, err := bqb.New(
+		`SELECT b.id, b.hardcover_id, b.hardcover_edition_id, b.title, b.sort_title,
+		        b.authors, b.authors_text, b.series_name, b.series_index, b.description,
+		        b.tags, b.isbn13, b.published_year, b.page_count, b.cover_path,
+		        b.locked_fields, b.metadata_rev, b.created_at, b.updated_at,
+		        rp.user_id, rp.percentage, rp.progress_locator, rp.device, rp.device_id,
+		        rp.status, rp.spine_index, rp.char_offset, rp.true_percentage,
+		        rp.chapter_title, rp.context_snippet, rp.started_at, rp.finished_at, rp.updated_at,
+		        COALESCE(rs.total_seconds, 0)::INT AS total_seconds,
+		        COALESCE(rs.session_count, 0)::INT AS session_count
+		 FROM reading_progress rp
+		 JOIN books b ON b.id = rp.book_id
+		 LEFT JOIN (
+		     SELECT book_id, SUM(seconds) AS total_seconds, COUNT(*) AS session_count
+		     FROM reading_sessions
+		     WHERE user_id = ? AND book_id IS NOT NULL
+		     GROUP BY book_id
+		 ) rs ON rs.book_id = b.id
+		 WHERE rp.user_id = ?
+		   AND rp.status = ?
+		   AND EXTRACT(YEAR FROM COALESCE(rp.finished_at, rp.updated_at)) = ?
+		 ORDER BY COALESCE(rp.finished_at, rp.updated_at) DESC, b.id DESC`,
+		userID, userID, model.ProgressStatusFinished, year,
+	).ToPgsql()
+	if err != nil {
+		return nil, fmt.Errorf("build reading log books query: %w", err)
+	}
+
+	rows, err := s.pool.Query(ctx, booksQ, booksArgs...)
+	if err != nil {
+		return nil, fmt.Errorf("query reading log books: %w", err)
+	}
+	defer rows.Close()
+
+	books := make([]model.ReadingLogBook, 0)
+	for rows.Next() {
+		var (
+			b           model.Book
+			authorsJSON []byte
+			rp          model.ReadingProgress
+			item        model.ReadingLogBook
+		)
+		if err := rows.Scan(
+			&b.ID, &b.HardcoverID, &b.HardcoverEditionID, &b.Title, &b.SortTitle,
+			&authorsJSON, &b.AuthorsText, &b.SeriesName, &b.SeriesIndex, &b.Description,
+			&b.Tags, &b.ISBN13, &b.PublishedYear, &b.PageCount, &b.CoverPath,
+			&b.LockedFields, &b.MetadataRev, &b.CreatedAt, &b.UpdatedAt,
+			&rp.UserID, &rp.Percentage, &rp.ProgressLocator, &rp.Device, &rp.DeviceID,
+			&rp.Status, &rp.SpineIndex, &rp.CharOffset, &rp.TruePercentage,
+			&rp.ChapterTitle, &rp.ContextSnippet, &rp.StartedAt, &rp.FinishedAt, &rp.UpdatedAt,
+			&item.TotalSeconds, &item.SessionCount,
+		); err != nil {
+			return nil, fmt.Errorf("scan reading log row: %w", err)
+		}
+		if len(authorsJSON) > 0 {
+			if err := json.Unmarshal(authorsJSON, &b.Authors); err != nil {
+				b.Authors = []model.Author{}
+			}
+		}
+		if b.Authors == nil {
+			b.Authors = []model.Author{}
+		}
+		if b.Tags == nil {
+			b.Tags = []string{}
+		}
+		if b.LockedFields == nil {
+			b.LockedFields = []string{}
+		}
+		rp.BookID = b.ID
+		item.Book = b
+		item.ReadingProgress = rp
+		books = append(books, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate reading log rows: %w", err)
+	}
+
+	totQ, totArgs, err := bqb.New(
+		`SELECT COALESCE(SUM(seconds), 0)::INT, COUNT(*)::INT
+		 FROM reading_sessions
+		 WHERE user_id = ?
+		   AND EXTRACT(YEAR FROM started_at) = ?`,
+		userID, year,
+	).ToPgsql()
+	if err != nil {
+		return nil, fmt.Errorf("build reading log totals query: %w", err)
+	}
+
+	var totalSeconds, totalSessions int
+	if err := s.pool.QueryRow(ctx, totQ, totArgs...).Scan(&totalSeconds, &totalSessions); err != nil {
+		return nil, fmt.Errorf("query reading log totals: %w", err)
+	}
+
+	return &model.ReadingLog{
+		Year:          year,
+		FinishedCount: len(books),
+		TotalSeconds:  totalSeconds,
+		TotalSessions: totalSessions,
+		Books:         books,
+	}, nil
 }

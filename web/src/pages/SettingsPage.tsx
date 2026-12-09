@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from 'react'
+import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Activity,
@@ -101,6 +101,9 @@ export function SettingsPage({ user }: SettingsPageProps) {
   const [kosyncPassword, setKosyncPassword] = useState('')
   const [kosyncSaved, setKosyncSaved] = useState(false)
 
+  // spine.koplugin download optional pre-baked password
+  const [kopluginPassword, setKopluginPassword] = useState('')
+
   // Unlinked sideload progress feedback
   const [unlinkedBanner, setUnlinkedBanner] = useState<string | null>(null)
 
@@ -135,6 +138,13 @@ export function SettingsPage({ user }: SettingsPageProps) {
       setKosyncPassword('')
       setKosyncSaved(true)
       window.setTimeout(() => setKosyncSaved(false), 3000)
+    },
+  })
+
+  const downloadPluginMutation = useMutation({
+    mutationFn: () => api.downloadKOPluginZip(kopluginPassword || undefined),
+    onSuccess: () => {
+      setKopluginPassword('')
     },
   })
 
@@ -346,43 +356,106 @@ export function SettingsPage({ user }: SettingsPageProps) {
 
         <div className="grid gap-5 md:grid-cols-2">
           {/* KOReader Card */}
-          <div className="rounded-lg border border-rule bg-card p-5 space-y-4">
-            <div className="flex items-start gap-3">
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-cloth-soft text-cloth">
-                <BookOpen className="h-4 w-4" />
+          <div className="rounded-lg border border-rule bg-card p-5 space-y-4 flex flex-col justify-between">
+            <div className="space-y-4">
+              <div className="flex items-start gap-3">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-cloth-soft text-cloth">
+                  <BookOpen className="h-4 w-4" />
+                </div>
+                <div>
+                  <h3 className="font-serif text-lg font-medium text-ink">KOReader</h3>
+                  <p className="text-xs text-ink-muted">Kobo Libra Colour & full-color readers</p>
+                </div>
               </div>
-              <div>
-                <h3 className="font-serif text-lg font-medium text-ink">KOReader</h3>
-                <p className="text-xs text-ink-muted">Kobo Libra Colour & full-color readers</p>
+
+              <div className="space-y-3">
+                <CopyField label="KOSync Server URL" value={me?.kosync_url ?? ''} />
+                <CopyField
+                  label="Sync Username"
+                  value={me?.user.kosync_username ?? user.kosync_username}
+                />
+                <CopyField label="OPDS Standard Catalog URL" value={me?.opds_url ?? ''} />
               </div>
             </div>
 
-            <div className="space-y-3">
-              <CopyField label="KOSync Server URL" value={me?.kosync_url ?? ''} />
-              <CopyField
-                label="KOSync Username"
-                value={me?.user.kosync_username ?? user.kosync_username}
+            {/* spine.koplugin Download Box */}
+            <div className="border-t border-rule pt-4 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-mono text-xs font-medium text-ink">spine.koplugin</span>
+                <span className="rounded-full bg-cloth-soft px-2 py-0.5 text-[10px] font-medium text-cloth">
+                  Highlights · Bookmarks
+                </span>
+              </div>
+              <input
+                type="password"
+                value={kopluginPassword}
+                onChange={(e) => setKopluginPassword(e.target.value)}
+                placeholder="Optional sync password to pre-bake credentials"
+                aria-label="Optional KOSync password for plugin"
+                className="w-full rounded-md border border-rule bg-paper px-2.5 py-1.5 text-xs text-ink placeholder:text-ink-faint focus:border-cloth focus:outline-none"
               />
-              <CopyField label="OPDS Standard Catalog URL" value={me?.opds_url ?? ''} />
+              <button
+                type="button"
+                disabled={downloadPluginMutation.isPending}
+                onClick={() => downloadPluginMutation.mutate()}
+                className="flex w-full items-center justify-center gap-1.5 rounded-md bg-cloth px-3 py-2 text-xs font-medium text-white hover:bg-cloth-hover disabled:opacity-50 transition-colors cursor-pointer"
+              >
+                {downloadPluginMutation.isPending ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    Preparing plugin...
+                  </>
+                ) : (
+                  <>
+                    <Download className="h-3.5 w-3.5" />
+                    Download spine.koplugin.zip
+                  </>
+                )}
+              </button>
+              {downloadPluginMutation.isError && (
+                <p className="text-[11px] text-wax">{downloadPluginMutation.error.message}</p>
+              )}
+              <p className="text-[11px] text-ink-faint">
+                Unzip into <code className="font-mono text-ink-muted">koreader/plugins/</code> on
+                your Kobo.
+              </p>
             </div>
           </div>
 
-          {/* CrossPoint Card */}
+          {/* CrossPoint Card (Native v2) */}
           <div className="rounded-lg border border-rule bg-card p-5 space-y-4">
             <div className="flex items-start gap-3">
               <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-gilt-soft text-gilt">
                 <Tablet className="h-4 w-4" />
               </div>
-              <div>
-                <h3 className="font-serif text-lg font-medium text-ink">CrossPoint</h3>
-                <p className="text-xs text-ink-muted">BOOX Picco & compact e-ink readers</p>
+              <div className="space-y-1.5 min-w-0">
+                <div>
+                  <h3 className="font-serif text-lg font-medium text-ink">CrossPoint</h3>
+                  <p className="text-xs text-ink-muted">BOOX Picco & compact e-ink readers</p>
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {(['Rich Progress', 'Clippings', 'Bookmarks'] as const).map((cap) => (
+                    <span
+                      key={cap}
+                      className="rounded-full border border-rule bg-surface px-2 py-0.5 text-[10px] font-medium text-ink-muted"
+                    >
+                      {cap}
+                    </span>
+                  ))}
+                  <span className="rounded-full border border-gilt/30 bg-gilt-soft px-2 py-0.5 text-[10px] font-medium text-gilt">
+                    Sessions · v2
+                  </span>
+                </div>
               </div>
             </div>
 
             <div className="space-y-3">
-              <CopyField label="KOSync Server URL" value={me?.kosync_url ?? ''} />
               <CopyField
-                label="KOSync Username"
+                label="CrossPoint Sync Server URL"
+                value={me?.crosspoint_url || me?.kosync_url || ''}
+              />
+              <CopyField
+                label="Sync Username"
                 value={me?.user.kosync_username ?? user.kosync_username}
               />
               <CopyField
@@ -1466,7 +1539,15 @@ function UnlinkedKOSyncRow({
   onDelete: () => void
 }) {
   const [filter, setFilter] = useState('')
-  const [selectedBookId, setSelectedBookId] = useState('')
+  const [selectedBookId, setSelectedBookId] = useState(item.suggested_book_id ?? '')
+
+  useEffect(() => {
+    if (item.suggested_book_id && !selectedBookId) {
+      setSelectedBookId(item.suggested_book_id)
+    }
+    // Only pre-fill when a suggestion becomes available and user hasn't picked one yet
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [item.suggested_book_id])
 
   const filteredBooks = useMemo(() => {
     const q = filter.trim().toLowerCase()
@@ -1482,29 +1563,60 @@ function UnlinkedKOSyncRow({
     selectedBookId && filteredBooks.some((b) => b.book.id === selectedBookId)
       ? selectedBookId
       : ''
+  const isSuggestedSelected =
+    Boolean(item.suggested_book_id) && effectiveBookId === item.suggested_book_id
 
   return (
     <div className="p-4 space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0">
-          <code
-            title={item.document_hash}
-            className="rounded bg-surface border border-rule px-2 py-0.5 font-mono text-xs text-ink"
-          >
-            {item.document_hash.slice(0, 12)}
-          </code>
-          <span className="text-sm font-medium text-ink">
-            {item.device || item.device_id || 'Unknown device'}
-          </span>
-          <span className="font-mono text-xs font-medium text-cloth tabular-nums">
-            {formatPercent(item.percentage)}
-          </span>
-          <span
-            title={formatDateTime(item.updated_at)}
-            className="font-mono text-xs text-ink-faint tabular-nums"
-          >
-            {formatRelativeTime(item.updated_at) || '—'}
-          </span>
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="space-y-1.5 min-w-0">
+          {(item.title_hint || item.authors_hint) && (
+            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+              {item.title_hint && (
+                <p className="font-serif text-base font-medium text-ink leading-snug">
+                  {item.title_hint}
+                </p>
+              )}
+              {item.authors_hint && (
+                <p className="text-xs text-ink-muted">{item.authors_hint}</p>
+              )}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0">
+            <code
+              title={item.document_hash}
+              className="rounded bg-surface border border-rule px-2 py-0.5 font-mono text-xs text-ink"
+            >
+              {item.document_hash.slice(0, 12)}
+            </code>
+            <span className="text-sm font-medium text-ink">
+              {item.device || item.device_id || 'Unknown device'}
+            </span>
+            <span className="font-mono text-xs font-medium text-cloth tabular-nums">
+              {formatPercent(item.percentage)}
+            </span>
+            <span
+              title={formatDateTime(item.updated_at)}
+              className="font-mono text-xs text-ink-faint tabular-nums"
+            >
+              {formatRelativeTime(item.updated_at) || '—'}
+            </span>
+            {item.suggested_book_id && (
+              <span
+                title={
+                  item.suggested_book_title
+                    ? `Suggested match: ${item.suggested_book_title}`
+                    : 'Suggested library match'
+                }
+                className="inline-flex items-center gap-1 rounded-full bg-cloth-soft px-2 py-0.5 text-[11px] font-medium text-cloth"
+              >
+                <Sparkles className="h-3 w-3 shrink-0" />
+                Suggested match
+                {item.suggested_book_title ? `: ${item.suggested_book_title}` : ''}
+              </span>
+            )}
+          </div>
         </div>
 
         <button
@@ -1541,7 +1653,9 @@ function UnlinkedKOSyncRow({
           value={effectiveBookId}
           onChange={(e) => setSelectedBookId(e.target.value)}
           disabled={booksLoading || linking}
-          className="flex-1 min-w-0 rounded-md border border-rule bg-paper px-2.5 py-1.5 text-xs text-ink focus:border-cloth focus:outline-none"
+          className={`flex-1 min-w-0 rounded-md border bg-paper px-2.5 py-1.5 text-xs text-ink focus:border-cloth focus:outline-none ${
+            isSuggestedSelected ? 'border-cloth/50' : 'border-rule'
+          }`}
         >
           <option value="">
             {booksLoading
@@ -1552,6 +1666,7 @@ function UnlinkedKOSyncRow({
           </option>
           {filteredBooks.map((b) => (
             <option key={b.book.id} value={b.book.id}>
+              {b.book.id === item.suggested_book_id ? '★ ' : ''}
               {b.book.title} — {formatAuthors(b.book)}
             </option>
           ))}

@@ -20,6 +20,7 @@ import (
 	"github.com/abs3ntdev/spine/internal/config"
 	"github.com/abs3ntdev/spine/internal/crypto"
 	"github.com/abs3ntdev/spine/internal/db"
+	"github.com/abs3ntdev/spine/internal/epub"
 	"github.com/abs3ntdev/spine/internal/hardcover"
 	"github.com/abs3ntdev/spine/internal/jobs"
 	"github.com/abs3ntdev/spine/internal/kosync"
@@ -93,6 +94,7 @@ func run(log *slog.Logger) error {
 	}
 	log.Info("river background workers started")
 
+	domCache := epub.NewDOMCache(32)
 	kosyncHandler := kosync.NewHandler(pool, authSvc, log, func(hookCtx context.Context, user *model.User, bookID uuid.UUID, percentage float64) {
 		if user == nil || !user.HardcoverConnected {
 			return
@@ -101,7 +103,7 @@ func run(log *slog.Logger) error {
 			log.Warn("enqueue push_hardcover_progress from kosync failed",
 				"user_id", user.ID, "book_id", bookID, "error", err)
 		}
-	})
+	}, domCache)
 
 	opdsHandler := opds.NewHandler(cfg, authSvc, libSvc, log)
 

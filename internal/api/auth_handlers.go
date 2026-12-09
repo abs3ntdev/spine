@@ -1,10 +1,13 @@
 package api
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -15,6 +18,7 @@ import (
 	"github.com/abs3ntdev/spine/internal/auth"
 	"github.com/abs3ntdev/spine/internal/hardcover"
 	"github.com/abs3ntdev/spine/internal/model"
+	"github.com/abs3ntdev/spine/koplugin"
 )
 
 type authStatusResponse struct {
@@ -132,26 +136,60 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 type meResponse struct {
-	User         *model.User `json:"user"`
-	OPDSURL      string      `json:"opds_url"`
-	OPDSPiccoURL string      `json:"opds_picco_url"`
-	KOSyncURL    string      `json:"kosync_url"`
+	User              *model.User `json:"user"`
+	OPDSURL           string      `json:"opds_url"`
+	OPDSPiccoURL      string      `json:"opds_picco_url"`
+	KOSyncURL         string      `json:"kosync_url"`
+	CrossPointURL     string      `json:"crosspoint_url"`
+	KOReaderPluginURL string      `json:"koreader_plugin_url"`
 }
 
 func (s *Server) buildMeResponse(r *http.Request, user *model.User) meResponse {
 	base := s.baseURL(r)
 	tok := url.PathEscape(user.OPDSToken)
 	return meResponse{
-		User:         user,
-		OPDSURL:      base + "/opds/t/" + tok,
-		OPDSPiccoURL: base + "/opds/t/" + tok + "/picco",
-		KOSyncURL:    base + "/kosync",
+		User:              user,
+		OPDSURL:           base + "/opds/t/" + tok,
+		OPDSPiccoURL:      base + "/opds/t/" + tok + "/picco",
+		KOSyncURL:         base + "/kosync",
+		CrossPointURL:     base,
+		KOReaderPluginURL: base,
 	}
 }
 
 func (s *Server) handleGetMe(w http.ResponseWriter, r *http.Request) {
 	user := auth.UserFromContext(r.Context())
 	writeJSON(w, http.StatusOK, s.buildMeResponse(r, user))
+}
+
+type downloadKOPluginRequest struct {
+	KOSyncPassword string `json:"kosync_password"`
+}
+
+func (s *Server) handleDownloadKOPlugin(w http.ResponseWriter, r *http.Request) {
+	user := auth.UserFromContext(r.Context())
+	var password string
+	if r.Method == http.MethodPost && r.Body != nil {
+		var req downloadKOPluginRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON: %v", err))
+			return
+		}
+		password = strings.TrimSpace(req.KOSyncPassword)
+	}
+
+	zipBytes, err := koplugin.BuildZip(s.baseURL(r), user.KOSyncUsername, password)
+	if err != nil {
+		s.log.Error("build spine.koplugin.zip", "user_id", user.ID, "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to build KOReader plugin zip")
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", `attachment; filename="spine.koplugin.zip"`)
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(zipBytes)
 }
 
 type updateMeRequest struct {

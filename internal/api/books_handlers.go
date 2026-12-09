@@ -34,6 +34,9 @@ func (s *Server) handleListBooks(w http.ResponseWriter, r *http.Request) {
 		Status: q.Get("status"),
 		Sort:   q.Get("sort"),
 	}
+	if rawUnmatched := strings.ToLower(strings.TrimSpace(q.Get("unmatched"))); rawUnmatched == "true" || rawUnmatched == "1" {
+		filter.Unmatched = true
+	}
 	if rawShelf := strings.TrimSpace(q.Get("shelf_id")); rawShelf != "" {
 		id, err := uuid.Parse(rawShelf)
 		if err != nil {
@@ -210,6 +213,7 @@ type updateBookRequest struct {
 	PageCount            *int            `json:"page_count"`
 	HardcoverID          *int64          `json:"hardcover_id"`
 	HardcoverEditionID   *int64          `json:"hardcover_edition_id"`
+	LockedFields         *[]string       `json:"locked_fields"`
 	CoverURL             string          `json:"cover_url"`
 	RefreshFromHardcover bool            `json:"refresh_from_hardcover"`
 }
@@ -259,6 +263,7 @@ func (s *Server) handleUpdateBook(w http.ResponseWriter, r *http.Request) {
 		PageCount:            req.PageCount,
 		HardcoverID:          req.HardcoverID,
 		HardcoverEditionID:   req.HardcoverEditionID,
+		LockedFields:         req.LockedFields,
 		RefreshFromHardcover: req.RefreshFromHardcover,
 		HardcoverToken:       hcTok,
 		CoverURL:             req.CoverURL,
@@ -431,6 +436,72 @@ func (s *Server) handleDownloadBook(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/epub+zip")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, safeName))
 	http.ServeContent(w, r, safeName, fi.ModTime(), f)
+}
+
+func (s *Server) handleReplaceBookEPUB(w http.ResponseWriter, r *http.Request) {
+	user := auth.UserFromContext(r.Context())
+	bookID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid book id")
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, 200<<20)
+	if err := r.ParseMultipartForm(32 << 20); err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid multipart form: %v", err))
+		return
+	}
+
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "file field is required")
+		return
+	}
+	defer file.Close()
+
+	if !strings.EqualFold(filepath.Ext(header.Filename), ".epub") {
+		writeError(w, http.StatusBadRequest, "only .epub files are supported")
+		return
+	}
+
+	if err := os.MkdirAll(s.cfg.CacheDir, 0o755); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to prepare upload directory")
+		return
+	}
+	tmpFile, err := os.CreateTemp(s.cfg.CacheDir, "replace-*.epub")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to create temp upload file")
+		return
+	}
+	tmpPath := tmpFile.Name()
+	defer os.Remove(tmpPath)
+
+	if _, err := io.Copy(tmpFile, file); err != nil {
+		_ = tmpFile.Close()
+		writeError(w, http.StatusInternalServerError, "failed to save uploaded file")
+		return
+	}
+	if err := tmpFile.Close(); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to close uploaded file")
+		return
+	}
+
+	res, err := s.library.ReplaceBookEPUB(r.Context(), user.ID, bookID, tmpPath, header.Filename)
+	if err != nil {
+		if errors.Is(err, library.ErrBookNotFound) || errors.Is(err, library.ErrFileNotFound) {
+			writeError(w, http.StatusNotFound, "book not found")
+			return
+		}
+		s.log.Error("replace book epub", "book_id", bookID, "filename", header.Filename, "error", err)
+		writeError(w, http.StatusInternalServerError, fmt.Sprintf("failed to replace book epub: %v", err))
+		return
+	}
+
+	if err := jobs.EnqueueOptimizePicco(r.Context(), s.river, bookID); err != nil {
+		s.log.Warn("enqueue optimize_picco after replace failed", "book_id", bookID, "error", err)
+	}
+
+	writeJSON(w, http.StatusOK, res)
 }
 
 type updateProgressRequest struct {
@@ -722,19 +793,24 @@ func (s *Server) handleRemoveBookFromShelf(w http.ResponseWriter, r *http.Reques
 // --- Unlinked KOSync Progress ---
 
 type unlinkedKOSyncItem struct {
-	DocumentHash    string    `json:"document_hash"`
-	Percentage      float64   `json:"percentage"`
-	ProgressLocator string    `json:"progress_locator"`
-	Device          string    `json:"device"`
-	DeviceID        string    `json:"device_id"`
-	UpdatedAt       time.Time `json:"updated_at"`
+	DocumentHash       string     `json:"document_hash"`
+	Percentage         float64    `json:"percentage"`
+	ProgressLocator    string     `json:"progress_locator"`
+	Device             string     `json:"device"`
+	DeviceID           string     `json:"device_id"`
+	TitleHint          string     `json:"title_hint,omitempty"`
+	AuthorsHint        string     `json:"authors_hint,omitempty"`
+	SuggestedBookID    *uuid.UUID `json:"suggested_book_id,omitempty"`
+	SuggestedBookTitle string     `json:"suggested_book_title,omitempty"`
+	UpdatedAt          time.Time  `json:"updated_at"`
 }
 
 func (s *Server) handleListUnlinkedKOSync(w http.ResponseWriter, r *http.Request) {
 	user := auth.UserFromContext(r.Context())
 
 	q, args, err := bqb.New(
-		`SELECT document_hash, percentage, progress_locator, device, device_id, updated_at
+		`SELECT document_hash, percentage, progress_locator, device, device_id,
+		        title_hint, authors_hint, updated_at
 		 FROM unlinked_kosync_progress
 		 WHERE user_id = ?
 		 ORDER BY updated_at DESC`,
@@ -751,7 +827,6 @@ func (s *Server) handleListUnlinkedKOSync(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusInternalServerError, "failed to list unlinked progress")
 		return
 	}
-	defer rows.Close()
 
 	items := make([]unlinkedKOSyncItem, 0)
 	for rows.Next() {
@@ -762,8 +837,11 @@ func (s *Server) handleListUnlinkedKOSync(w http.ResponseWriter, r *http.Request
 			&item.ProgressLocator,
 			&item.Device,
 			&item.DeviceID,
+			&item.TitleHint,
+			&item.AuthorsHint,
 			&item.UpdatedAt,
 		); err != nil {
+			rows.Close()
 			s.log.Error("scan unlinked kosync progress", "error", err)
 			writeError(w, http.StatusInternalServerError, "failed to scan unlinked progress")
 			return
@@ -771,8 +849,45 @@ func (s *Server) handleListUnlinkedKOSync(w http.ResponseWriter, r *http.Request
 		items = append(items, item)
 	}
 	if err := rows.Err(); err != nil {
+		rows.Close()
 		writeError(w, http.StatusInternalServerError, "failed to read unlinked progress")
 		return
+	}
+	rows.Close()
+
+	// Populate best case-insensitive title match suggestion when title_hint is present.
+	for i := range items {
+		hint := strings.TrimSpace(items[i].TitleHint)
+		if hint == "" {
+			continue
+		}
+		var (
+			sugID    uuid.UUID
+			sugTitle string
+		)
+		exactQ, exactArgs, qErr := bqb.New(
+			`SELECT id, title FROM books WHERE LOWER(title) = LOWER(?) LIMIT 1`,
+			hint,
+		).ToPgsql()
+		if qErr == nil {
+			if scanErr := s.pool.QueryRow(r.Context(), exactQ, exactArgs...).Scan(&sugID, &sugTitle); scanErr == nil {
+				idCopy := sugID
+				items[i].SuggestedBookID = &idCopy
+				items[i].SuggestedBookTitle = sugTitle
+				continue
+			}
+		}
+		fuzzyQ, fuzzyArgs, qErr := bqb.New(
+			`SELECT id, title FROM books WHERE title ILIKE ? ORDER BY LENGTH(title) ASC LIMIT 1`,
+			"%"+hint+"%",
+		).ToPgsql()
+		if qErr == nil {
+			if scanErr := s.pool.QueryRow(r.Context(), fuzzyQ, fuzzyArgs...).Scan(&sugID, &sugTitle); scanErr == nil {
+				idCopy := sugID
+				items[i].SuggestedBookID = &idCopy
+				items[i].SuggestedBookTitle = sugTitle
+			}
+		}
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
@@ -819,7 +934,7 @@ func (s *Server) handleLinkUnlinkedKOSync(w http.ResponseWriter, r *http.Request
 	defer tx.Rollback(r.Context()) //nolint:errcheck
 
 	selQ, selArgs, err := bqb.New(
-		`SELECT percentage, progress_locator, device, device_id, updated_at
+		`SELECT percentage, progress_locator, device, device_id, position_json, updated_at
 		 FROM unlinked_kosync_progress
 		 WHERE user_id = ? AND document_hash = ?
 		 FOR UPDATE`,
@@ -831,11 +946,13 @@ func (s *Server) handleLinkUnlinkedKOSync(w http.ResponseWriter, r *http.Request
 	}
 
 	var unlinked unlinkedKOSyncItem
+	var unlinkedPosJSON []byte
 	err = tx.QueryRow(r.Context(), selQ, selArgs...).Scan(
 		&unlinked.Percentage,
 		&unlinked.ProgressLocator,
 		&unlinked.Device,
 		&unlinked.DeviceID,
+		&unlinkedPosJSON,
 		&unlinked.UpdatedAt,
 	)
 	if err != nil {
@@ -901,11 +1018,16 @@ func (s *Server) handleLinkUnlinkedKOSync(w http.ResponseWriter, r *http.Request
 			startedAt = &t
 		}
 
+		var nullablePosJSON any
+		if len(unlinkedPosJSON) > 0 {
+			nullablePosJSON = unlinkedPosJSON
+		}
+
 		upQ, upArgs, err := bqb.New(
 			`INSERT INTO reading_progress (
 				user_id, book_id, percentage, progress_locator, device, device_id,
-				status, started_at, finished_at, updated_at
-			 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				status, started_at, finished_at, position_json, updated_at
+			 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			 ON CONFLICT (user_id, book_id) DO UPDATE SET
 				percentage = EXCLUDED.percentage,
 				progress_locator = EXCLUDED.progress_locator,
@@ -914,9 +1036,10 @@ func (s *Server) handleLinkUnlinkedKOSync(w http.ResponseWriter, r *http.Request
 				status = EXCLUDED.status,
 				started_at = COALESCE(reading_progress.started_at, EXCLUDED.started_at),
 				finished_at = COALESCE(reading_progress.finished_at, EXCLUDED.finished_at),
+				position_json = EXCLUDED.position_json,
 				updated_at = EXCLUDED.updated_at`,
 			user.ID, book.ID, unlinked.Percentage, unlinked.ProgressLocator,
-			unlinked.Device, unlinked.DeviceID, status, startedAt, finishedAt, unlinked.UpdatedAt,
+			unlinked.Device, unlinked.DeviceID, status, startedAt, finishedAt, nullablePosJSON, unlinked.UpdatedAt,
 		).ToPgsql()
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to build progress migration query")
@@ -925,6 +1048,25 @@ func (s *Server) handleLinkUnlinkedKOSync(w http.ResponseWriter, r *http.Request
 		if _, err := tx.Exec(r.Context(), upQ, upArgs...); err != nil {
 			s.log.Error("migrate unlinked kosync progress", "book_id", book.ID, "error", err)
 			writeError(w, http.StatusInternalServerError, "failed to migrate reading progress")
+			return
+		}
+	}
+
+	// Backfill book_id on annotations, bookmarks, and reading_sessions previously recorded under this hash.
+	backfillQueries := []string{
+		`UPDATE annotations SET book_id = ?, updated_at = NOW() WHERE user_id = ? AND LOWER(document_hash) = LOWER(?) AND book_id IS NULL`,
+		`UPDATE bookmarks SET book_id = ?, updated_at = NOW() WHERE user_id = ? AND LOWER(document_hash) = LOWER(?) AND book_id IS NULL`,
+		`UPDATE reading_sessions SET book_id = ? WHERE user_id = ? AND LOWER(document_hash) = LOWER(?) AND book_id IS NULL`,
+	}
+	for _, stmt := range backfillQueries {
+		bfQ, bfArgs, qErr := bqb.New(stmt, book.ID, user.ID, hash).ToPgsql()
+		if qErr != nil {
+			writeError(w, http.StatusInternalServerError, "failed to build sync backfill query")
+			return
+		}
+		if _, execErr := tx.Exec(r.Context(), bfQ, bfArgs...); execErr != nil {
+			s.log.Error("backfill book_id for linked kosync hash", "hash", hash, "book_id", book.ID, "error", execErr)
+			writeError(w, http.StatusInternalServerError, "failed to backfill linked sync data")
 			return
 		}
 	}
@@ -947,6 +1089,11 @@ func (s *Server) handleLinkUnlinkedKOSync(w http.ResponseWriter, r *http.Request
 		s.log.Error("commit link unlinked kosync tx", "hash", hash, "error", err)
 		writeError(w, http.StatusInternalServerError, "failed to commit link")
 		return
+	}
+
+	// Re-anchor any previously unanchored annotations against the book's EPUB.
+	if _, reanchorErr := s.library.ReanchorUserBookAnnotations(r.Context(), user.ID, book.ID); reanchorErr != nil {
+		s.log.Warn("reanchor annotations after kosync link failed", "book_id", book.ID, "error", reanchorErr)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})

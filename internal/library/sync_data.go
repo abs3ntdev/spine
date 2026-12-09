@@ -1,0 +1,243 @@
+package library
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/nullism/bqb"
+
+	"github.com/abs3ntdev/spine/internal/model"
+)
+
+const bookAnnotationSelectCols = `
+	id, user_id, book_id, document_hash, clipping_id, revision, version, deleted,
+	spine, start_page, end_page, pages, start_word, end_word, words, para,
+	chapter, text, created_at_unix, layout_signature, start_offset, end_offset,
+	ko_key, ko_datetime, ko_datetime_updated, pos0, pos1, drawer, color, note,
+	pageno, unanchored, created_at, updated_at`
+
+func scanBookAnnotation(row rowScanner) (model.Annotation, error) {
+	var a model.Annotation
+	err := row.Scan(
+		&a.ID, &a.UserID, &a.BookID, &a.DocumentHash, &a.ClippingID, &a.Revision, &a.Version, &a.Deleted,
+		&a.Spine, &a.StartPage, &a.EndPage, &a.Pages, &a.StartWord, &a.EndWord, &a.Words, &a.Para,
+		&a.Chapter, &a.Text, &a.CreatedAtUnix, &a.LayoutSignature, &a.StartOffset, &a.EndOffset,
+		&a.KOKey, &a.KODatetime, &a.KODatetimeUpdated, &a.Pos0, &a.Pos1, &a.Drawer, &a.Color, &a.Note,
+		&a.PageNo, &a.Unanchored, &a.CreatedAt, &a.UpdatedAt,
+	)
+	return a, err
+}
+
+// ListBookAnnotations returns all live annotations/highlights for a user on a book.
+func (s *Service) ListBookAnnotations(ctx context.Context, userID, bookID uuid.UUID) ([]model.Annotation, error) {
+	if _, err := s.GetBook(ctx, bookID); err != nil {
+		return nil, err
+	}
+
+	q, args, err := bqb.New(
+		`SELECT `+bookAnnotationSelectCols+`
+		 FROM annotations
+		 WHERE user_id = ? AND book_id = ? AND deleted = FALSE
+		 ORDER BY spine ASC, COALESCE(start_offset, 0) ASC, created_at ASC`,
+		userID, bookID,
+	).ToPgsql()
+	if err != nil {
+		return nil, fmt.Errorf("build list book annotations query: %w", err)
+	}
+
+	rows, err := s.pool.Query(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list book annotations: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]model.Annotation, 0)
+	for rows.Next() {
+		a, err := scanBookAnnotation(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan book annotation: %w", err)
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// UpdateBookAnnotation updates note and/or color on a user's annotation, bumping version and revision.
+func (s *Service) UpdateBookAnnotation(
+	ctx context.Context,
+	userID, bookID, annID uuid.UUID,
+	note, color *string,
+) (*model.Annotation, error) {
+	nowDT := time.Now().UTC().Format("2006-01-02 15:04:05")
+	q := bqb.New(`UPDATE annotations SET version = version + 1, revision = nextval('sync_revision_seq'), ko_datetime_updated = ?, updated_at = NOW()`, nowDT)
+	if note != nil {
+		q.Comma(`note = ?`, *note)
+	}
+	if color != nil {
+		c := strings.TrimSpace(*color)
+		if c == "" {
+			c = "yellow"
+		}
+		q.Comma(`color = ?`, c)
+	}
+	q.Space(`WHERE id = ? AND user_id = ? AND book_id = ? AND deleted = FALSE RETURNING `+bookAnnotationSelectCols, annID, userID, bookID)
+
+	sqlStr, args, err := q.ToPgsql()
+	if err != nil {
+		return nil, fmt.Errorf("build update annotation query: %w", err)
+	}
+
+	a, err := scanBookAnnotation(s.pool.QueryRow(ctx, sqlStr, args...))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrAnnotationNotFound
+		}
+		return nil, fmt.Errorf("update annotation: %w", err)
+	}
+	return &a, nil
+}
+
+// DeleteBookAnnotation soft-deletes a user's annotation and bumps sync_revision_seq so devices remove it.
+func (s *Service) DeleteBookAnnotation(ctx context.Context, userID, bookID, annID uuid.UUID) error {
+	q, args, err := bqb.New(
+		`UPDATE annotations
+		 SET deleted = TRUE,
+		     text = '',
+		     chapter = '',
+		     note = '',
+		     version = version + 1,
+		     revision = nextval('sync_revision_seq'),
+		     updated_at = NOW()
+		 WHERE id = ? AND user_id = ? AND book_id = ? AND deleted = FALSE`,
+		annID, userID, bookID,
+	).ToPgsql()
+	if err != nil {
+		return fmt.Errorf("build delete annotation query: %w", err)
+	}
+	tag, err := s.pool.Exec(ctx, q, args...)
+	if err != nil {
+		return fmt.Errorf("delete annotation: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrAnnotationNotFound
+	}
+	return nil
+}
+
+// ListBookBookmarks returns all live bookmarks for a user on a book.
+func (s *Service) ListBookBookmarks(ctx context.Context, userID, bookID uuid.UUID) ([]model.Bookmark, error) {
+	if _, err := s.GetBook(ctx, bookID); err != nil {
+		return nil, err
+	}
+
+	q, args, err := bqb.New(
+		`SELECT id, user_id, book_id, document_hash, bookmark_id, revision, deleted,
+		        xpath, percentage, summary, si, pc, pp, name, vo, title,
+		        ko_key, ko_datetime, created_at, updated_at
+		 FROM bookmarks
+		 WHERE user_id = ? AND book_id = ? AND deleted = FALSE
+		 ORDER BY si ASC, percentage ASC, created_at ASC`,
+		userID, bookID,
+	).ToPgsql()
+	if err != nil {
+		return nil, fmt.Errorf("build list book bookmarks query: %w", err)
+	}
+
+	rows, err := s.pool.Query(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list book bookmarks: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]model.Bookmark, 0)
+	for rows.Next() {
+		var b model.Bookmark
+		if err := rows.Scan(
+			&b.ID, &b.UserID, &b.BookID, &b.DocumentHash, &b.BookmarkID, &b.Revision, &b.Deleted,
+			&b.XPath, &b.Percentage, &b.Summary, &b.SI, &b.PC, &b.PP, &b.Name, &b.VO, &b.Title,
+			&b.KOKey, &b.KODatetime, &b.CreatedAt, &b.UpdatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan book bookmark: %w", err)
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+// DeleteBookBookmark soft-deletes a user's bookmark and bumps sync_revision_seq so devices remove it.
+func (s *Service) DeleteBookBookmark(ctx context.Context, userID, bookID, bmID uuid.UUID) error {
+	q, args, err := bqb.New(
+		`UPDATE bookmarks
+		 SET deleted = TRUE,
+		     xpath = '',
+		     summary = '',
+		     name = '',
+		     title = '',
+		     vo = NULL,
+		     revision = nextval('sync_revision_seq'),
+		     updated_at = NOW()
+		 WHERE id = ? AND user_id = ? AND book_id = ? AND deleted = FALSE`,
+		bmID, userID, bookID,
+	).ToPgsql()
+	if err != nil {
+		return fmt.Errorf("build delete bookmark query: %w", err)
+	}
+	tag, err := s.pool.Exec(ctx, q, args...)
+	if err != nil {
+		return fmt.Errorf("delete bookmark: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrBookmarkNotFound
+	}
+	return nil
+}
+
+// ListBookSessions returns reading sessions and aggregate summary statistics for a user on a book.
+func (s *Service) ListBookSessions(ctx context.Context, userID, bookID uuid.UUID) ([]model.ReadingSession, model.ReadingStatsSummary, error) {
+	if _, err := s.GetBook(ctx, bookID); err != nil {
+		return nil, model.ReadingStatsSummary{}, err
+	}
+
+	q, args, err := bqb.New(
+		`SELECT id, user_id, book_id, document_hash, session_id, device_id,
+		        started_at, ended_at, seconds, utc_offset_minutes, created_at
+		 FROM reading_sessions
+		 WHERE user_id = ? AND book_id = ?
+		 ORDER BY started_at DESC, created_at DESC`,
+		userID, bookID,
+	).ToPgsql()
+	if err != nil {
+		return nil, model.ReadingStatsSummary{}, fmt.Errorf("build list book sessions query: %w", err)
+	}
+
+	rows, err := s.pool.Query(ctx, q, args...)
+	if err != nil {
+		return nil, model.ReadingStatsSummary{}, fmt.Errorf("list book sessions: %w", err)
+	}
+	defer rows.Close()
+
+	sessions := make([]model.ReadingSession, 0)
+	var summary model.ReadingStatsSummary
+	for rows.Next() {
+		var rs model.ReadingSession
+		if err := rows.Scan(
+			&rs.ID, &rs.UserID, &rs.BookID, &rs.DocumentHash, &rs.SessionID, &rs.DeviceID,
+			&rs.StartedAt, &rs.EndedAt, &rs.Seconds, &rs.UTCOffsetMinutes, &rs.CreatedAt,
+		); err != nil {
+			return nil, model.ReadingStatsSummary{}, fmt.Errorf("scan reading session: %w", err)
+		}
+		sessions = append(sessions, rs)
+		summary.TotalSeconds += rs.Seconds
+		summary.SessionCount++
+		if summary.LastSessionAt == nil || rs.EndedAt.After(*summary.LastSessionAt) {
+			t := rs.EndedAt
+			summary.LastSessionAt = &t
+		}
+	}
+	return sessions, summary, rows.Err()
+}

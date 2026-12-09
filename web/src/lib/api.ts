@@ -2,8 +2,10 @@ import type {
   AcquireStatusResponse,
   AdminHealthResponse,
   AdminJobsResponse,
+  Annotation,
   AuthStatusResponse,
   BookDetail,
+  Bookmark,
   BooksListParams,
   Download,
   HardcoverBook,
@@ -13,7 +15,11 @@ import type {
   MeResponse,
   ProgressEvent,
   ProwlarrRelease,
+  ReadingLog,
   ReadingProgress,
+  ReadingSession,
+  ReadingStatsSummary,
+  ReplaceEPUBResponse,
   RiverJob,
   ScanCandidate,
   SeriesSummary,
@@ -132,6 +138,43 @@ export const api = {
       method: 'POST',
     }),
 
+  downloadKOPluginZip: async (kosyncPassword?: string): Promise<void> => {
+    const trimmed = kosyncPassword?.trim()
+    const res = await fetch('/api/v1/me/koplugin.zip', {
+      method: trimmed ? 'POST' : 'GET',
+      credentials: 'include',
+      headers: trimmed ? { 'Content-Type': 'application/json' } : undefined,
+      body: trimmed ? JSON.stringify({ kosync_password: trimmed }) : undefined,
+    })
+
+    if (!res.ok) {
+      let message = `Download failed (${res.status})`
+      const contentType = res.headers.get('content-type') || ''
+      try {
+        if (contentType.includes('application/json')) {
+          const data = (await res.json()) as { error?: string; message?: string }
+          message = data.error || data.message || message
+        } else {
+          const text = await res.text()
+          if (text.trim()) message = text.trim()
+        }
+      } catch {
+        // Keep default status error message
+      }
+      throw new ApiError(res.status, message)
+    }
+
+    const blob = await res.blob()
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = 'spine.koplugin.zip'
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  },
+
   // Unlinked KOSync Progress
   listUnlinkedKOSync: (): Promise<UnlinkedKOSyncListResponse> =>
     request<{ items?: UnlinkedKOSyncProgress[] | null }>('/api/v1/kosync/unlinked').then(
@@ -192,6 +235,7 @@ export const api = {
         shelf_id: params.shelf_id,
         series: params.series,
         status: params.status,
+        unmatched: params.unmatched ? 'true' : undefined,
         sort: params.sort,
         limit: params.limit,
         offset: params.offset,
@@ -237,6 +281,15 @@ export const api = {
     })
   },
 
+  replaceBookFile: (bookId: string, file: File) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    return request<ReplaceEPUBResponse>(`/api/v1/books/${encodeURIComponent(bookId)}/replace`, {
+      method: 'POST',
+      body: fd,
+    })
+  },
+
   deleteBook: (id: string) =>
     request<void>(`/api/v1/books/${encodeURIComponent(id)}`, {
       method: 'DELETE',
@@ -255,6 +308,58 @@ export const api = {
     request<{ events: ProgressEvent[] | null }>(
       `/api/v1/books/${encodeURIComponent(bookId)}/progress/events`,
     ).then((res) => res.events ?? []),
+
+  listBookAnnotations: (bookId: string) =>
+    request<{ annotations?: Annotation[] | null } | Annotation[]>(
+      `/api/v1/books/${encodeURIComponent(bookId)}/annotations`,
+    ).then((res) => (Array.isArray(res) ? res : (res.annotations ?? []))),
+
+  updateBookAnnotation: (bookId: string, annId: string, body: { note?: string; color?: string }) =>
+    request<Annotation>(
+      `/api/v1/books/${encodeURIComponent(bookId)}/annotations/${encodeURIComponent(annId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+      },
+    ),
+
+  deleteBookAnnotation: (bookId: string, annId: string) =>
+    request<void>(
+      `/api/v1/books/${encodeURIComponent(bookId)}/annotations/${encodeURIComponent(annId)}`,
+      {
+        method: 'DELETE',
+      },
+    ),
+
+  listBookBookmarks: (bookId: string) =>
+    request<{ bookmarks?: Bookmark[] | null } | Bookmark[]>(
+      `/api/v1/books/${encodeURIComponent(bookId)}/bookmarks`,
+    ).then((res) => (Array.isArray(res) ? res : (res.bookmarks ?? []))),
+
+  deleteBookBookmark: (bookId: string, bmId: string) =>
+    request<void>(
+      `/api/v1/books/${encodeURIComponent(bookId)}/bookmarks/${encodeURIComponent(bmId)}`,
+      {
+        method: 'DELETE',
+      },
+    ),
+
+  listBookSessions: (bookId: string) =>
+    request<{ sessions?: ReadingSession[] | null; summary?: ReadingStatsSummary }>(
+      `/api/v1/books/${encodeURIComponent(bookId)}/sessions`,
+    ).then((res) => ({
+      sessions: res.sessions ?? [],
+      summary: res.summary ?? { total_seconds: 0, session_count: 0 },
+    })),
+
+  // Reading Log
+  getReadingLog: (year?: number) =>
+    request<ReadingLog & { books?: ReadingLog['books'] | null }>(
+      `/api/v1/reading-log${buildQuery({ year })}`,
+    ).then((res) => ({
+      ...res,
+      books: res.books ?? [],
+    })),
 
   // Series
   listSeries: () =>

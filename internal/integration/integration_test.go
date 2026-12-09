@@ -592,6 +592,282 @@ func TestEndToEndPostgres18(t *testing.T) {
 		}
 		decodeJSON(t, jobsResp.Body, &jobsPayload)
 	})
+
+	// 9. Native CrossPoint Sync v2, bidirectional KOReader sync, koplugin.zip, unmatched filter, locks, sessions, reading log, and Replace EPUB re-anchoring.
+	t.Run("crosspoint_v2_koreader_bidirectional_and_features", func(t *testing.T) {
+		adminHeaders := map[string]string{
+			"x-auth-user": "alice",
+			"x-auth-key":  aliceKOSyncKey,
+		}
+
+		// A. CrossPoint root PUT /syncs/progress with rich position (no progress string; spine synthesizes crengine XPointer).
+		cpPut := doJSON(t, http.DefaultClient, http.MethodPut, ts.URL+"/syncs/progress", map[string]any{
+			"document":   piccoPartialMD5,
+			"progress":   "",
+			"percentage": 0.55,
+			"device":     "BOOX Picco",
+			"device_id":  "picco-nightly-1",
+			"position": map[string]any{
+				"pctQ":  550000,
+				"spine": 1,
+				"page":  1,
+				"pages": 2,
+				"para":  1,
+			},
+		}, adminHeaders)
+		defer cpPut.Body.Close()
+		assertStatus(t, cpPut, http.StatusOK)
+
+		// Pulling via standard hash restores rich position + synthesized crengine XPointer in progress!
+		cpGet := doReq(t, http.DefaultClient, http.MethodGet, ts.URL+"/syncs/progress/"+stdPartialMD5, nil, adminHeaders)
+		defer cpGet.Body.Close()
+		assertStatus(t, cpGet, http.StatusOK)
+		var cpProg struct {
+			Progress   string         `json:"progress"`
+			Percentage float64        `json:"percentage"`
+			Position   map[string]any `json:"position"`
+		}
+		decodeJSON(t, cpGet.Body, &cpProg)
+		if !strings.HasPrefix(cpProg.Progress, "/body/DocFragment[2]/") {
+			t.Fatalf("expected synthesized crengine XPointer in chapter 2, got %q", cpProg.Progress)
+		}
+		if cpProg.Position == nil {
+			t.Fatalf("expected CrossPoint rich position to be restored on pull")
+		}
+
+		// Book detail should expose canonical context_snippet and spine_index.
+		bookResp := doReq(t, adminClient, http.MethodGet, ts.URL+"/api/v1/books/"+uploadedDetail.Book.ID.String(), nil, nil)
+		defer bookResp.Body.Close()
+		assertStatus(t, bookResp, http.StatusOK)
+		var bookDetail model.BookDetail
+		decodeJSON(t, bookResp.Body, &bookDetail)
+		if bookDetail.ReadingProgress == nil || bookDetail.ReadingProgress.ContextSnippet == "" {
+			t.Fatalf("expected canonical context_snippet on book detail, got %+v", bookDetail.ReadingProgress)
+		}
+
+		// B. CrossPoint PUT /api/v1/clippings/{piccoHash} -> KOReader POST /api/v1/koreader/sync/{stdHash} gets crengine pos0/pos1!
+		clipPut := doJSON(t, http.DefaultClient, http.MethodPut, ts.URL+"/api/v1/clippings/"+piccoPartialMD5, map[string]any{
+			"items": []map[string]any{
+				{
+					"id":               "cp-clip-1",
+					"deleted":          0,
+					"spine":            1,
+					"start_page":       0,
+					"end_page":         0,
+					"pages":            1,
+					"start_word":       0,
+					"end_word":         4,
+					"words":            8,
+					"chapter":          "Chapter Two",
+					"text":             "XPointer verification across devices",
+					"created_at":       1700000100,
+					"layout_signature": 42,
+				},
+			},
+		}, adminHeaders)
+		defer clipPut.Body.Close()
+		assertStatus(t, clipPut, http.StatusOK)
+
+		// KOReader pulls via POST /api/v1/koreader/sync/{stdHash} and simultaneously pushes its own highlight + bookmark.
+		koSyncResp := doJSON(t, http.DefaultClient, http.MethodPost, ts.URL+"/api/v1/koreader/sync/"+stdPartialMD5, map[string]any{
+			"device_id":             "kobo-libra-colour",
+			"known_annotation_keys": []string{},
+			"annotations": []map[string]any{
+				{
+					"key":      "ko-hl-key-1",
+					"datetime": "2026-12-09 14:00:00",
+					"pos0":     "/body/DocFragment[1]/body/p/text().0",
+					"pos1":     "/body/DocFragment[1]/body/p/text().23",
+					"text":     "First chapter paragraph",
+					"note":     "Great opener",
+					"color":    "green",
+					"drawer":   "lighten",
+					"chapter":  "Chapter One",
+					"pageno":   1,
+				},
+			},
+			"known_bookmark_keys": []string{},
+			"bookmarks": []map[string]any{
+				{
+					"key":      "ko-bm-key-1",
+					"datetime": "2026-12-09 14:05:00",
+					"pos":      "/body/DocFragment[2]/body/p/text().0",
+					"note":     "Key scene",
+					"chapter":  "Chapter Two",
+					"pageno":   2,
+				},
+			},
+		}, adminHeaders)
+		defer koSyncResp.Body.Close()
+		assertStatus(t, koSyncResp, http.StatusOK)
+
+		var koOut struct {
+			Matched     bool `json:"matched"`
+			Annotations struct {
+				Upsert []struct {
+					Pos0 string `json:"pos0"`
+					Pos1 string `json:"pos1"`
+					Text string `json:"text"`
+				} `json:"upsert"`
+			} `json:"annotations"`
+		}
+		decodeJSON(t, koSyncResp.Body, &koOut)
+		if !koOut.Matched {
+			t.Fatalf("expected KOReader sync matched=true")
+		}
+		foundCPInKO := false
+		for _, a := range koOut.Annotations.Upsert {
+			if strings.Contains(a.Text, "XPointer verification") && strings.HasPrefix(a.Pos0, "/body/DocFragment[2]/") && a.Pos1 != "" {
+				foundCPInKO = true
+			}
+		}
+		if !foundCPInKO {
+			t.Fatalf("expected CrossPoint clipping converted to crengine pos0/pos1 in KOReader sync, got %+v", koOut.Annotations.Upsert)
+		}
+
+		// CrossPoint pulls clippings & bookmarks via v2 cursor pagination and receives the KOReader highlight with computed offsets!
+		clipGet := doReq(t, http.DefaultClient, http.MethodGet, ts.URL+"/api/v1/clippings/"+piccoPartialMD5+"?cursor=0&limit=50", nil, adminHeaders)
+		defer clipGet.Body.Close()
+		assertStatus(t, clipGet, http.StatusOK)
+		var clipPage struct {
+			SyncVersion int `json:"sync_version"`
+			Items       []struct {
+				ID          string `json:"id"`
+				Text        string `json:"text"`
+				StartOffset *int64 `json:"start_offset"`
+				EndOffset   *int64 `json:"end_offset"`
+			} `json:"items"`
+		}
+		decodeJSON(t, clipGet.Body, &clipPage)
+		if clipPage.SyncVersion != 2 {
+			t.Fatalf("expected sync_version=2, got %d", clipPage.SyncVersion)
+		}
+		foundKOInCP := false
+		for _, it := range clipPage.Items {
+			if strings.Contains(it.Text, "First chapter paragraph") && it.StartOffset != nil && it.EndOffset != nil && *it.EndOffset > *it.StartOffset {
+				foundKOInCP = true
+			}
+		}
+		if !foundKOInCP {
+			t.Fatalf("expected KOReader highlight converted to CrossPoint offsets, got %+v", clipPage.Items)
+		}
+
+		bmGet := doReq(t, http.DefaultClient, http.MethodGet, ts.URL+"/api/v1/bookmarks/"+piccoPartialMD5+"?cursor=0&limit=50", nil, adminHeaders)
+		defer bmGet.Body.Close()
+		assertStatus(t, bmGet, http.StatusOK)
+		var bmPage struct {
+			SyncVersion int `json:"sync_version"`
+			Items       []struct {
+				ID    string `json:"id"`
+				XPath string `json:"xpath"`
+				Name  string `json:"name"`
+			} `json:"items"`
+		}
+		decodeJSON(t, bmGet.Body, &bmPage)
+		if len(bmPage.Items) == 0 || bmPage.Items[0].XPath != "/body/DocFragment[2]/body/p/text().0" {
+			t.Fatalf("expected KOReader bookmark in CrossPoint bookmarks page, got %+v", bmPage.Items)
+		}
+
+		// C. Reading Sessions (CrossPoint & KOReader shared endpoint) + Reading Log (#6).
+		nowUnix := time.Now().UTC().Unix()
+		sessPut := doJSON(t, http.DefaultClient, http.MethodPut, ts.URL+"/api/v1/stats/sessions", map[string]any{
+			"device_id": "picco-nightly-1",
+			"items": []map[string]any{
+				{
+					"session_id":         "cp-sess-001",
+					"document":           piccoPartialMD5,
+					"started_at":         nowUnix - 600,
+					"ended_at":           nowUnix,
+					"seconds":            600,
+					"utc_offset_minutes": -480,
+				},
+			},
+		}, adminHeaders)
+		defer sessPut.Body.Close()
+		assertStatus(t, sessPut, http.StatusOK)
+
+		sessGet := doReq(t, adminClient, http.MethodGet, ts.URL+"/api/v1/books/"+uploadedDetail.Book.ID.String()+"/sessions", nil, nil)
+		defer sessGet.Body.Close()
+		assertStatus(t, sessGet, http.StatusOK)
+		var sessOut struct {
+			Summary model.ReadingStatsSummary `json:"summary"`
+		}
+		decodeJSON(t, sessGet.Body, &sessOut)
+		if sessOut.Summary.TotalSeconds != 600 || sessOut.Summary.SessionCount != 1 {
+			t.Fatalf("unexpected sessions summary: %+v", sessOut.Summary)
+		}
+
+		// Mark book finished and verify Reading Log (#6).
+		finResp := doJSON(t, adminClient, http.MethodPost, ts.URL+"/api/v1/books/"+uploadedDetail.Book.ID.String()+"/progress", map[string]any{
+			"percentage": 1.0,
+			"status":     "finished",
+		}, nil)
+		defer finResp.Body.Close()
+		assertStatus(t, finResp, http.StatusOK)
+
+		logResp := doReq(t, adminClient, http.MethodGet, fmt.Sprintf("%s/api/v1/reading-log?year=%d", ts.URL, time.Now().UTC().Year()), nil, nil)
+		defer logResp.Body.Close()
+		assertStatus(t, logResp, http.StatusOK)
+		var rlog model.ReadingLog
+		decodeJSON(t, logResp.Body, &rlog)
+		if rlog.FinishedCount != 1 || rlog.TotalSeconds != 600 {
+			t.Fatalf("unexpected reading log: %+v", rlog)
+		}
+
+		// D. Pre-configured spine.koplugin.zip download.
+		zipResp := doReq(t, adminClient, http.MethodGet, ts.URL+"/api/v1/me/koplugin.zip", nil, nil)
+		defer zipResp.Body.Close()
+		assertStatus(t, zipResp, http.StatusOK)
+		zipBytes, err := io.ReadAll(zipResp.Body)
+		if err != nil {
+			t.Fatalf("read koplugin.zip: %v", err)
+		}
+		zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+		if err != nil || len(zr.File) < 3 {
+			t.Fatalf("expected valid koplugin.zip with >=3 entries, err=%v count=%d", err, len(zr.File))
+		}
+
+		// E. Unmatched filter (#3) + Metadata Field Locks (#5).
+		unmResp := doReq(t, adminClient, http.MethodGet, ts.URL+"/api/v1/books?unmatched=true", nil, nil)
+		defer unmResp.Body.Close()
+		assertStatus(t, unmResp, http.StatusOK)
+		var unmList struct {
+			Total int `json:"total"`
+		}
+		decodeJSON(t, unmResp.Body, &unmList)
+		if unmList.Total != 1 {
+			t.Fatalf("expected 1 unmatched book, got %d", unmList.Total)
+		}
+
+		lockResp := doJSON(t, adminClient, http.MethodPatch, ts.URL+"/api/v1/books/"+uploadedDetail.Book.ID.String(), map[string]any{
+			"locked_fields": []string{"title", "cover"},
+		}, nil)
+		defer lockResp.Body.Close()
+		assertStatus(t, lockResp, http.StatusOK)
+		var lockedDetail model.BookDetail
+		decodeJSON(t, lockResp.Body, &lockedDetail)
+		if len(lockedDetail.Book.LockedFields) != 2 {
+			t.Fatalf("expected 2 locked_fields, got %+v", lockedDetail.Book.LockedFields)
+		}
+
+		// F. Replace EPUB (#2) with shifted paragraphs and verify automatic annotation re-anchoring!
+		shiftedEPUB := filepath.Join(t.TempDir(), "left-hand-of-spine-v2.epub")
+		buildSyntheticEPUB(t, shiftedEPUB, "The Left Hand of Spine", "Ursula K. Tester", makeColorPNG(t, 600, 600), map[string][]byte{
+			"text/ch1.xhtml": []byte(`<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Chapter One</h1><p>Added epigraph shifting paragraphs down.</p><p>First chapter paragraph with a reference to the cover.</p></body></html>`),
+			"text/ch2.xhtml": []byte(`<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Chapter Two</h1><p>New intro sentence.</p><p>Second chapter paragraph for XPointer verification across devices.</p></body></html>`),
+		})
+		repResp := uploadEPUB(t, adminClient, ts.URL+"/api/v1/books/"+uploadedDetail.Book.ID.String()+"/replace", shiftedEPUB, "left-hand-of-spine-v2.epub")
+		defer repResp.Body.Close()
+		assertStatus(t, repResp, http.StatusOK)
+		var repOut struct {
+			ReanchoredAnnotations int `json:"reanchored_annotations"`
+			UnanchoredAnnotations int `json:"unanchored_annotations"`
+		}
+		decodeJSON(t, repResp.Body, &repOut)
+		if repOut.ReanchoredAnnotations < 2 || repOut.UnanchoredAnnotations != 0 {
+			t.Fatalf("expected >=2 reanchored annotations and 0 unanchored after EPUB replacement, got %+v", repOut)
+		}
+	})
 }
 
 // --- Database isolation helper ---

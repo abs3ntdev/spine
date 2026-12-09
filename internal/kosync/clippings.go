@@ -1,0 +1,608 @@
+package kosync
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/nullism/bqb"
+
+	"github.com/abs3ntdev/spine/internal/auth"
+	"github.com/abs3ntdev/spine/internal/db"
+	"github.com/abs3ntdev/spine/internal/epub"
+	"github.com/abs3ntdev/spine/internal/model"
+)
+
+const annotationSelectCols = `
+	id, user_id, book_id, document_hash, clipping_id, revision, version, deleted,
+	spine, start_page, end_page, pages, start_word, end_word, words, para,
+	chapter, text, created_at_unix, layout_signature, start_offset, end_offset,
+	ko_key, ko_datetime, ko_datetime_updated, pos0, pos1, drawer, color, note,
+	pageno, unanchored, created_at, updated_at`
+
+func scanAnnotation(row pgx.Row) (model.Annotation, error) {
+	var a model.Annotation
+	err := row.Scan(
+		&a.ID, &a.UserID, &a.BookID, &a.DocumentHash, &a.ClippingID, &a.Revision, &a.Version, &a.Deleted,
+		&a.Spine, &a.StartPage, &a.EndPage, &a.Pages, &a.StartWord, &a.EndWord, &a.Words, &a.Para,
+		&a.Chapter, &a.Text, &a.CreatedAtUnix, &a.LayoutSignature, &a.StartOffset, &a.EndOffset,
+		&a.KOKey, &a.KODatetime, &a.KODatetimeUpdated, &a.Pos0, &a.Pos1, &a.Drawer, &a.Color, &a.Note,
+		&a.PageNo, &a.Unanchored, &a.CreatedAt, &a.UpdatedAt,
+	)
+	return a, err
+}
+
+func (h *Handler) handleGetClippings(w http.ResponseWriter, r *http.Request) {
+	user := auth.UserFromContext(r.Context())
+	if user == nil {
+		writeErrorEnvelope(w, http.StatusUnauthorized, CodeUnauthorized, "Unauthorized")
+		return
+	}
+
+	doc := strings.TrimSpace(chi.URLParam(r, "document"))
+	if err := ValidateDocument(doc); err != nil {
+		writeErrorEnvelope(w, http.StatusForbidden, CodeDocumentError, err.Error())
+		return
+	}
+
+	pq, err := ParsePageQuery(r.URL.Query().Get("cursor"), r.URL.Query().Get("limit"))
+	if err != nil {
+		writeErrorEnvelope(w, http.StatusForbidden, CodeProtocolError, err.Error())
+		return
+	}
+
+	ctx := r.Context()
+	bookID, found, err := h.resolveBookID(ctx, doc)
+	if err != nil {
+		h.log.Error("resolve book for get clippings", "document", doc, "error", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+		return
+	}
+
+	var q *bqb.Query
+	if found {
+		q = bqb.New(
+			`SELECT `+annotationSelectCols+`
+			 FROM annotations
+			 WHERE user_id = ? AND book_id = ? AND revision > ?
+			 ORDER BY revision ASC
+			 LIMIT ?`,
+			user.ID, bookID, pq.Cursor, pq.Limit+1,
+		)
+	} else {
+		q = bqb.New(
+			`SELECT `+annotationSelectCols+`
+			 FROM annotations
+			 WHERE user_id = ? AND LOWER(document_hash) = LOWER(?) AND revision > ?
+			 ORDER BY revision ASC
+			 LIMIT ?`,
+			user.ID, doc, pq.Cursor, pq.Limit+1,
+		)
+	}
+
+	sqlStr, args, err := q.ToPgsql()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+		return
+	}
+
+	rows, err := h.pool.Query(ctx, sqlStr, args...)
+	if err != nil {
+		h.log.Error("query clippings", "document", doc, "user_id", user.ID, "error", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+		return
+	}
+	defer rows.Close()
+
+	anns := make([]model.Annotation, 0)
+	for rows.Next() {
+		a, err := scanAnnotation(rows)
+		if err != nil {
+			h.log.Error("scan clipping row", "error", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+			return
+		}
+		anns = append(anns, a)
+	}
+	if err := rows.Err(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+		return
+	}
+
+	more := len(anns) > pq.Limit
+	if more {
+		anns = anns[:pq.Limit]
+	}
+
+	// Lazily resolve CrossPoint chapter offsets for any KOReader-created live annotations
+	// missing start_offset/end_offset.
+	if found {
+		var dom *epub.BookDOM
+		domLoaded := false
+		for i := range anns {
+			a := &anns[i]
+			if a.Deleted || (a.StartOffset != nil && a.EndOffset != nil) || a.Pos0 == "" {
+				continue
+			}
+			if !domLoaded {
+				dom = h.loadBookDOM(ctx, bookID)
+				domLoaded = true
+			}
+			if dom == nil {
+				break
+			}
+			offsets := epub.XPointersToOffsets(dom, a.Pos0, a.Pos1, a.Text)
+			if offsets == nil {
+				continue
+			}
+			so := int64(offsets.Start)
+			eo := int64(offsets.End)
+			a.Spine = offsets.Spine
+			a.StartOffset = &so
+			a.EndOffset = &eo
+			if a.Para == nil && offsets.Para != nil {
+				p := *offsets.Para
+				a.Para = &p
+			}
+			if a.Chapter == "" && offsets.Chapter != "" {
+				a.Chapter = TruncateUTF8(offsets.Chapter, ChapterMax)
+			}
+			if a.Text == "" && offsets.Text != "" {
+				a.Text = TruncateUTF8(offsets.Text, TextMaxBytes)
+			}
+			a.Unanchored = false
+
+			updQ, updArgs, qErr := bqb.New(
+				`UPDATE annotations
+				 SET spine = ?, start_offset = ?, end_offset = ?,
+				     para = COALESCE(para, ?),
+				     chapter = CASE WHEN chapter = '' THEN ? ELSE chapter END,
+				     text = CASE WHEN text = '' THEN ? ELSE text END,
+				     unanchored = FALSE,
+				     updated_at = NOW()
+				 WHERE id = ?`,
+				a.Spine, a.StartOffset, a.EndOffset, a.Para, a.Chapter, a.Text, a.ID,
+			).ToPgsql()
+			if qErr == nil {
+				if _, execErr := h.pool.Exec(ctx, updQ, updArgs...); execErr != nil {
+					h.log.Warn("persist lazy clipping offsets failed", "annotation_id", a.ID, "error", execErr)
+				}
+			}
+		}
+	}
+
+	nextCursor := pq.Cursor
+	if len(anns) > 0 {
+		nextCursor = anns[len(anns)-1].Revision
+	}
+
+	items := make([]map[string]any, 0, len(anns))
+	for _, a := range anns {
+		items = append(items, EncodeClipping(a))
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"document":     doc,
+		"sync_version": SyncVersion,
+		"cursor":       nextCursor,
+		"until":        time.Now().UTC().Unix(),
+		"more":         more,
+		"items":        items,
+	})
+}
+
+func (h *Handler) handlePutClippings(w http.ResponseWriter, r *http.Request) {
+	user := auth.UserFromContext(r.Context())
+	if user == nil {
+		writeErrorEnvelope(w, http.StatusUnauthorized, CodeUnauthorized, "Unauthorized")
+		return
+	}
+
+	doc := strings.TrimSpace(chi.URLParam(r, "document"))
+	if err := ValidateDocument(doc); err != nil {
+		writeErrorEnvelope(w, http.StatusForbidden, CodeDocumentError, err.Error())
+		return
+	}
+
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<20))
+	if err != nil {
+		writeErrorEnvelope(w, http.StatusForbidden, CodeProtocolError, "Invalid items")
+		return
+	}
+
+	items, err := DecodeClippingBatch(body)
+	if err != nil {
+		writeErrorEnvelope(w, http.StatusForbidden, CodeProtocolError, err.Error())
+		return
+	}
+
+	ctx := r.Context()
+	bookID, found, err := h.resolveBookID(ctx, doc)
+	if err != nil {
+		h.log.Error("resolve book for put clippings", "document", doc, "error", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+		return
+	}
+
+	var bookIDPtr *uuid.UUID
+	var dom *epub.BookDOM
+	if found {
+		idCopy := bookID
+		bookIDPtr = &idCopy
+		dom = h.loadBookDOM(ctx, bookID)
+	}
+
+	docLower := strings.ToLower(doc)
+	now := time.Now().UTC()
+
+	tx, err := h.pool.Begin(ctx)
+	if err != nil {
+		h.log.Error("begin put clippings tx", "error", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+		return
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+
+	usedDT, err := collectUsedAnnotationDatetimes(ctx, tx, user.ID, bookIDPtr, docLower)
+	if err != nil {
+		h.log.Error("load used annotation datetimes", "error", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+		return
+	}
+
+	for _, item := range items {
+		existing, err := findExistingAnnotationTx(ctx, tx, user.ID, bookIDPtr, docLower, item.ID)
+		if err != nil {
+			h.log.Error("lookup existing annotation", "clipping_id", item.ID, "error", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+			return
+		}
+
+		if item.Deleted {
+			if existing != nil && existing.Deleted {
+				continue
+			}
+			if existing != nil {
+				updQ, updArgs, err := bqb.New(
+					`UPDATE annotations
+					 SET deleted = TRUE, text = '', chapter = '', note = '',
+					     version = version + 1,
+					     revision = nextval('sync_revision_seq'),
+					     updated_at = NOW()
+					 WHERE id = ?`,
+					existing.ID,
+				).ToPgsql()
+				if err != nil {
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+					return
+				}
+				if _, err := tx.Exec(ctx, updQ, updArgs...); err != nil {
+					h.log.Error("soft-delete annotation", "clipping_id", item.ID, "error", err)
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+					return
+				}
+			} else {
+				insQ, insArgs, err := bqb.New(
+					`INSERT INTO annotations (user_id, book_id, document_hash, clipping_id, deleted, revision)
+					 VALUES (?, ?, ?, ?, TRUE, nextval('sync_revision_seq'))
+					 ON CONFLICT (user_id, document_hash, clipping_id) DO UPDATE SET
+					     book_id = COALESCE(annotations.book_id, EXCLUDED.book_id),
+					     deleted = TRUE,
+					     text = '',
+					     chapter = '',
+					     note = '',
+					     version = annotations.version + 1,
+					     revision = nextval('sync_revision_seq'),
+					     updated_at = NOW()`,
+					user.ID, db.NullUUID(bookIDPtr), docLower, item.ID,
+				).ToPgsql()
+				if err != nil {
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+					return
+				}
+				if _, err := tx.Exec(ctx, insQ, insArgs...); err != nil {
+					h.log.Error("insert deleted annotation tombstone", "clipping_id", item.ID, "error", err)
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+					return
+				}
+			}
+			continue
+		}
+
+		// Live item: tombstones win over stale device replays.
+		if existing != nil && existing.Deleted {
+			continue
+		}
+
+		createdAtUnix := item.CreatedAt
+		if createdAtUnix == 0 && existing != nil && existing.CreatedAtUnix > 0 {
+			createdAtUnix = existing.CreatedAtUnix
+		}
+		if createdAtUnix == 0 {
+			createdAtUnix = now.Unix()
+		}
+
+		contentChanged := existing == nil ||
+			existing.Text != item.Text ||
+			existing.Spine != item.Spine ||
+			!int64PtrEq(existing.StartOffset, item.StartOffset) ||
+			!int64PtrEq(existing.EndOffset, item.EndOffset) ||
+			existing.Chapter != item.Chapter ||
+			existing.StartPage != item.StartPage ||
+			existing.EndPage != item.EndPage ||
+			existing.Pages != item.Pages ||
+			existing.StartWord != item.StartWord ||
+			existing.EndWord != item.EndWord ||
+			existing.Words != item.Words ||
+			!intPtrEq(existing.Para, item.Para) ||
+			existing.LayoutSignature != item.LayoutSignature
+
+		var (
+			pos0       string
+			pos1       string
+			koKey      *string
+			koDT       *string
+			unanchored bool
+		)
+		if existing != nil {
+			pos0 = existing.Pos0
+			pos1 = existing.Pos1
+			koKey = existing.KOKey
+			koDT = existing.KODatetime
+			unanchored = existing.Unanchored
+		}
+
+		needsAnchor := existing == nil || contentChanged || pos0 == ""
+		if needsAnchor {
+			if dom != nil {
+				var startInt, endInt *int
+				if item.StartOffset != nil && item.EndOffset != nil {
+					s := int(*item.StartOffset)
+					e := int(*item.EndOffset)
+					startInt = &s
+					endInt = &e
+				}
+				xpRange := epub.ClippingToXPointers(dom, item.Spine, item.Text, startInt, endInt)
+				if xpRange != nil && xpRange.Pos0 != "" {
+					pos0 = xpRange.Pos0
+					pos1 = xpRange.Pos1
+					unanchored = false
+					dt := ""
+					if koDT != nil && *koDT != "" {
+						dt = *koDT
+					} else {
+						dt = allocateUniqueKODatetime(createdAtUnix, usedDT)
+					}
+					k := KOKey(dt, pos0)
+					koDT = &dt
+					koKey = &k
+				} else if pos0 == "" {
+					unanchored = true
+				}
+			} else if pos0 == "" {
+				unanchored = true
+			}
+		}
+
+		// If nothing changed (including anchor), skip revision bump.
+		if existing != nil && !contentChanged && existing.Pos0 == pos0 && existing.Pos1 == pos1 && existing.Unanchored == unanchored {
+			continue
+		}
+
+		if existing != nil {
+			updQ, updArgs, err := bqb.New(
+				`UPDATE annotations
+				 SET book_id = COALESCE(book_id, ?),
+				     spine = ?, start_page = ?, end_page = ?, pages = ?,
+				     start_word = ?, end_word = ?, words = ?, para = ?,
+				     chapter = ?, text = ?, created_at_unix = ?, layout_signature = ?,
+				     start_offset = ?, end_offset = ?,
+				     pos0 = ?, pos1 = ?, ko_key = ?, ko_datetime = ?, unanchored = ?,
+				     version = version + 1,
+				     revision = nextval('sync_revision_seq'),
+				     updated_at = NOW()
+				 WHERE id = ?`,
+				db.NullUUID(bookIDPtr),
+				item.Spine, item.StartPage, item.EndPage, item.Pages,
+				item.StartWord, item.EndWord, item.Words, item.Para,
+				item.Chapter, item.Text, createdAtUnix, item.LayoutSignature,
+				item.StartOffset, item.EndOffset,
+				pos0, pos1, koKey, koDT, unanchored,
+				existing.ID,
+			).ToPgsql()
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+				return
+			}
+			if _, err := tx.Exec(ctx, updQ, updArgs...); err != nil {
+				h.log.Error("update annotation from clipping", "clipping_id", item.ID, "error", err)
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+				return
+			}
+		} else {
+			insQ, insArgs, err := bqb.New(
+				`INSERT INTO annotations (
+					user_id, book_id, document_hash, clipping_id, revision, version, deleted,
+					spine, start_page, end_page, pages, start_word, end_word, words, para,
+					chapter, text, created_at_unix, layout_signature, start_offset, end_offset,
+					ko_key, ko_datetime, pos0, pos1, unanchored
+				 ) VALUES (
+					?, ?, ?, ?, nextval('sync_revision_seq'), 1, FALSE,
+					?, ?, ?, ?, ?, ?, ?, ?,
+					?, ?, ?, ?, ?, ?,
+					?, ?, ?, ?, ?
+				 )
+				 ON CONFLICT (user_id, document_hash, clipping_id) DO UPDATE SET
+					book_id = COALESCE(annotations.book_id, EXCLUDED.book_id),
+					spine = EXCLUDED.spine,
+					start_page = EXCLUDED.start_page,
+					end_page = EXCLUDED.end_page,
+					pages = EXCLUDED.pages,
+					start_word = EXCLUDED.start_word,
+					end_word = EXCLUDED.end_word,
+					words = EXCLUDED.words,
+					para = EXCLUDED.para,
+					chapter = EXCLUDED.chapter,
+					text = EXCLUDED.text,
+					created_at_unix = EXCLUDED.created_at_unix,
+					layout_signature = EXCLUDED.layout_signature,
+					start_offset = EXCLUDED.start_offset,
+					end_offset = EXCLUDED.end_offset,
+					ko_key = EXCLUDED.ko_key,
+					ko_datetime = EXCLUDED.ko_datetime,
+					pos0 = EXCLUDED.pos0,
+					pos1 = EXCLUDED.pos1,
+					unanchored = EXCLUDED.unanchored,
+					version = annotations.version + 1,
+					revision = nextval('sync_revision_seq'),
+					updated_at = NOW()
+				 WHERE annotations.deleted = FALSE`,
+				user.ID, db.NullUUID(bookIDPtr), docLower, item.ID,
+				item.Spine, item.StartPage, item.EndPage, item.Pages,
+				item.StartWord, item.EndWord, item.Words, item.Para,
+				item.Chapter, item.Text, createdAtUnix, item.LayoutSignature,
+				item.StartOffset, item.EndOffset,
+				koKey, koDT, pos0, pos1, unanchored,
+			).ToPgsql()
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+				return
+			}
+			if _, err := tx.Exec(ctx, insQ, insArgs...); err != nil {
+				h.log.Error("insert annotation from clipping", "clipping_id", item.ID, "error", err)
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+				return
+			}
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		h.log.Error("commit put clippings tx", "error", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"until":    time.Now().UTC().Unix(),
+		"accepted": len(items),
+	})
+}
+
+func findExistingAnnotationTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	userID uuid.UUID,
+	bookID *uuid.UUID,
+	docLower, clippingID string,
+) (*model.Annotation, error) {
+	var q *bqb.Query
+	if bookID != nil {
+		q = bqb.New(
+			`SELECT `+annotationSelectCols+`
+			 FROM annotations
+			 WHERE user_id = ? AND book_id = ? AND clipping_id = ?
+			 LIMIT 1`,
+			userID, *bookID, clippingID,
+		)
+	} else {
+		q = bqb.New(
+			`SELECT `+annotationSelectCols+`
+			 FROM annotations
+			 WHERE user_id = ? AND LOWER(document_hash) = ? AND clipping_id = ?
+			 LIMIT 1`,
+			userID, docLower, clippingID,
+		)
+	}
+	sqlStr, args, err := q.ToPgsql()
+	if err != nil {
+		return nil, err
+	}
+	a, err := scanAnnotation(tx.QueryRow(ctx, sqlStr, args...))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &a, nil
+}
+
+func collectUsedAnnotationDatetimes(
+	ctx context.Context,
+	tx pgx.Tx,
+	userID uuid.UUID,
+	bookID *uuid.UUID,
+	docLower string,
+) (map[string]struct{}, error) {
+	var q *bqb.Query
+	if bookID != nil {
+		q = bqb.New(
+			`SELECT ko_datetime FROM annotations WHERE user_id = ? AND book_id = ? AND ko_datetime IS NOT NULL`,
+			userID, *bookID,
+		)
+	} else {
+		q = bqb.New(
+			`SELECT ko_datetime FROM annotations WHERE user_id = ? AND LOWER(document_hash) = ? AND ko_datetime IS NOT NULL`,
+			userID, docLower,
+		)
+	}
+	sqlStr, args, err := q.ToPgsql()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query(ctx, sqlStr, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	used := make(map[string]struct{})
+	for rows.Next() {
+		var dt string
+		if err := rows.Scan(&dt); err == nil && dt != "" {
+			used[dt] = struct{}{}
+		}
+	}
+	return used, rows.Err()
+}
+
+func allocateUniqueKODatetime(baseUnix int64, used map[string]struct{}) string {
+	sec := baseUnix
+	if sec <= 0 {
+		sec = time.Now().UTC().Unix()
+	}
+	for {
+		dt := KODatetime(sec)
+		if _, exists := used[dt]; !exists {
+			used[dt] = struct{}{}
+			return dt
+		}
+		sec++
+	}
+}
+
+func int64PtrEq(a, b *int64) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+func intPtrEq(a, b *int) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}

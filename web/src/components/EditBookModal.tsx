@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { Check, CheckCircle2, ImageUp, Loader2, Sparkles } from 'lucide-react'
+import { Check, CheckCircle2, ImageUp, Loader2, Lock, Sparkles, Unlock } from 'lucide-react'
 import { api } from '../lib/api'
 import { coverUrl as buildCoverUrl } from '../lib/format'
 import type { Book, UpdateBookInput } from '../lib/types'
@@ -44,6 +44,15 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
     book.hardcover_edition_id ?? null,
   )
   const [hcSelection, setHcSelection] = useState<HardcoverSelection | null>(null)
+  const [lockedFields, setLockedFields] = useState<string[]>(book.locked_fields ?? [])
+
+  const isLocked = (field: string) => lockedFields.includes(field)
+
+  const toggleLock = (field: string) => {
+    setLockedFields((prev) =>
+      prev.includes(field) ? prev.filter((f) => f !== field) : [...prev, field],
+    )
+  }
 
   useEffect(() => {
     if (!open) return
@@ -65,6 +74,7 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
     setHardcoverId(book.hardcover_id ?? null)
     setHardcoverEditionId(book.hardcover_edition_id ?? null)
     setHcSelection(null)
+    setLockedFields(book.locked_fields ?? [])
     // Only reset form fields when modal opens or switches to a different book
     // so live cover uploads do not wipe unsaved metadata edits.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -76,25 +86,29 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
     const { book: hc, edition } = sel
     setHardcoverId(hc.id)
     setHardcoverEditionId(edition?.id ?? hc.default_edition_id ?? null)
-    setTitle(edition?.title || hc.title)
-    if (hc.authors && hc.authors.length > 0) {
+    if (!lockedFields.includes('title')) {
+      setTitle(edition?.title || hc.title)
+    }
+    if (!lockedFields.includes('authors') && hc.authors && hc.authors.length > 0) {
       setAuthorsStr(hc.authors.map((a) => a.name).join(', '))
     }
-    setSeriesName(hc.series_name ?? '')
-    setSeriesIndex(hc.series_index != null ? String(hc.series_index) : '')
+    if (!lockedFields.includes('series')) {
+      setSeriesName(hc.series_name ?? '')
+      setSeriesIndex(hc.series_index != null ? String(hc.series_index) : '')
+    }
     const year = edition?.release_year ?? hc.published_year
     setPublishedYear(year != null ? String(year) : '')
     const pages = edition?.pages ?? hc.page_count
     setPageCount(pages != null ? String(pages) : '')
     setIsbn13(edition?.isbn13 || hc.isbn13 || '')
-    if (hc.tags && hc.tags.length > 0) {
+    if (!lockedFields.includes('tags') && hc.tags && hc.tags.length > 0) {
       setTagsStr(hc.tags.join(', '))
     }
-    if (hc.description) {
+    if (!lockedFields.includes('description') && hc.description) {
       setDescription(hc.description)
     }
     const chosenCover = edition?.cover_url || hc.cover_url
-    if (chosenCover) {
+    if (!lockedFields.includes('cover') && chosenCover) {
       setCoverUrl(chosenCover)
     }
     setTab('fields')
@@ -176,6 +190,7 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
       description,
       hardcover_id: hardcoverId,
       hardcover_edition_id: hardcoverEditionId,
+      locked_fields: lockedFields,
       ...(hcSelection ? { refresh_from_hardcover: true } : {}),
       ...(coverUrl ? { cover_url: coverUrl } : {}),
     }
@@ -292,11 +307,25 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
             </div>
           )}
 
+          <div className="flex items-center gap-2 rounded-md border border-rule bg-surface/50 px-3 py-2 text-xs text-ink-muted">
+            <Lock className="h-3.5 w-3.5 text-gilt shrink-0" />
+            <span>
+              Lock any field below to protect your edits when refreshing metadata from Hardcover.
+            </span>
+          </div>
+
           <div className="grid gap-4 sm:grid-cols-2">
             <div className="sm:col-span-2">
-              <label className="block text-xs font-medium text-ink-muted mb-1" htmlFor="edit-title">
-                Title
-              </label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-xs font-medium text-ink-muted" htmlFor="edit-title">
+                  Title
+                </label>
+                <FieldLockButton
+                  fieldLabel="title"
+                  locked={isLocked('title')}
+                  onToggle={() => toggleLock('title')}
+                />
+              </div>
               <input
                 id="edit-title"
                 type="text"
@@ -308,12 +337,16 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
             </div>
 
             <div className="sm:col-span-2">
-              <label
-                className="block text-xs font-medium text-ink-muted mb-1"
-                htmlFor="edit-authors"
-              >
-                Authors (comma-separated)
-              </label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-xs font-medium text-ink-muted" htmlFor="edit-authors">
+                  Authors (comma-separated)
+                </label>
+                <FieldLockButton
+                  fieldLabel="authors"
+                  locked={isLocked('authors')}
+                  onToggle={() => toggleLock('authors')}
+                />
+              </div>
               <input
                 id="edit-authors"
                 type="text"
@@ -324,12 +357,16 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
             </div>
 
             <div>
-              <label
-                className="block text-xs font-medium text-ink-muted mb-1"
-                htmlFor="edit-series"
-              >
-                Series
-              </label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-xs font-medium text-ink-muted" htmlFor="edit-series">
+                  Series
+                </label>
+                <FieldLockButton
+                  fieldLabel="series"
+                  locked={isLocked('series')}
+                  onToggle={() => toggleLock('series')}
+                />
+              </div>
               <input
                 id="edit-series"
                 type="text"
@@ -405,9 +442,16 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
             </div>
 
             <div className="sm:col-span-2">
-              <label className="block text-xs font-medium text-ink-muted mb-1" htmlFor="edit-tags">
-                Tags (comma-separated)
-              </label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-xs font-medium text-ink-muted" htmlFor="edit-tags">
+                  Tags (comma-separated)
+                </label>
+                <FieldLockButton
+                  fieldLabel="tags"
+                  locked={isLocked('tags')}
+                  onToggle={() => toggleLock('tags')}
+                />
+              </div>
               <input
                 id="edit-tags"
                 type="text"
@@ -426,11 +470,18 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
                   size="sm"
                 />
                 <div className="flex-1 min-w-0 space-y-2">
-                  <div>
-                    <p className="text-xs font-medium text-ink">Cover artwork</p>
-                    <p className="text-[11px] text-ink-muted">
-                      Upload a custom cover image directly or paste an image URL below.
-                    </p>
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <p className="text-xs font-medium text-ink">Cover artwork</p>
+                      <p className="text-[11px] text-ink-muted">
+                        Upload a custom cover image directly or paste an image URL below.
+                      </p>
+                    </div>
+                    <FieldLockButton
+                      fieldLabel="cover"
+                      locked={isLocked('cover')}
+                      onToggle={() => toggleLock('cover')}
+                    />
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
                     <input
@@ -495,9 +546,16 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
             </div>
 
             <div className="sm:col-span-2">
-              <label className="block text-xs font-medium text-ink-muted mb-1" htmlFor="edit-desc">
-                Description
-              </label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-xs font-medium text-ink-muted" htmlFor="edit-desc">
+                  Description
+                </label>
+                <FieldLockButton
+                  fieldLabel="description"
+                  locked={isLocked('description')}
+                  onToggle={() => toggleLock('description')}
+                />
+              </div>
               <textarea
                 id="edit-desc"
                 rows={4}
@@ -510,5 +568,37 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
         </form>
       )}
     </Modal>
+  )
+}
+
+function FieldLockButton({
+  fieldLabel,
+  locked,
+  onToggle,
+}: {
+  fieldLabel: string
+  locked: boolean
+  onToggle: () => void
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onToggle}
+      aria-pressed={locked}
+      aria-label={locked ? `Unlock ${fieldLabel}` : `Lock ${fieldLabel}`}
+      title={
+        locked
+          ? `Locked — ${fieldLabel} will not be overwritten by Hardcover refreshes`
+          : `Lock ${fieldLabel} against Hardcover refreshes`
+      }
+      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer shrink-0 ${
+        locked
+          ? 'border-gilt/35 bg-gilt-soft text-gilt'
+          : 'border-transparent text-ink-faint hover:border-rule hover:bg-surface hover:text-ink-muted'
+      }`}
+    >
+      {locked ? <Lock className="h-3 w-3" /> : <Unlock className="h-3 w-3" />}
+      {locked ? 'Locked' : 'Lock'}
+    </button>
   )
 }

@@ -7,6 +7,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/abs3ntdev/spine/internal/epub"
 	"github.com/abs3ntdev/spine/internal/model"
 )
 
@@ -150,5 +151,74 @@ func TestEvaluateProgressUpdate_StatusAndTimestamps(t *testing.T) {
 		require.NotNil(t, dec.FinishedAt)
 		require.Equal(t, t1, *dec.FinishedAt)
 		require.Equal(t, t2, dec.Timestamp)
+	})
+}
+
+func TestEvaluateProgressWithCanonical(t *testing.T) {
+	t0 := time.Date(2026, 7, 1, 8, 0, 0, 0, time.UTC)
+	t1 := time.Date(2026, 7, 1, 9, 0, 0, 0, time.UTC)
+
+	t.Run("zero regression guard checks true_percentage", func(t *testing.T) {
+		truePct := 0.35
+		existing := &ExistingProgress{
+			Percentage:     0.04,
+			TruePercentage: &truePct,
+			Status:         model.ProgressStatusReading,
+			StartedAt:      &t0,
+			UpdatedAt:      t0,
+		}
+		dec := EvaluateProgressWithCanonical(existing, 0.0, nil, false, t1)
+		require.False(t, dec.Accepted)
+		require.Equal(t, RejectReasonZeroRegression, dec.RejectReason)
+		require.False(t, dec.TriggerHardcover)
+	})
+
+	t.Run("anti-ping-pong smooths same-spine CrossPoint update within 150 chars", func(t *testing.T) {
+		spine := 3
+		charOff := 1000
+		truePct := 0.42
+		existing := &ExistingProgress{
+			Percentage:     0.42,
+			TruePercentage: &truePct,
+			SpineIndex:     &spine,
+			CharOffset:     &charOff,
+			Status:         model.ProgressStatusReading,
+			StartedAt:      &t0,
+			UpdatedAt:      t0,
+		}
+		incoming := &epub.CanonicalPosition{
+			Spine:          3,
+			CharOffset:     920,
+			TruePercentage: 0.41,
+		}
+		dec := EvaluateProgressWithCanonical(existing, 0.41, incoming, true, t1)
+		require.True(t, dec.Accepted)
+		require.True(t, dec.PingPongSmoothed)
+		require.False(t, dec.TriggerHardcover)
+		require.Equal(t, t0, dec.Timestamp)
+	})
+
+	t.Run("does not smooth when delta exceeds 150 chars or without CrossPoint position", func(t *testing.T) {
+		spine := 3
+		charOff := 1000
+		existing := &ExistingProgress{
+			Percentage: 0.42,
+			SpineIndex: &spine,
+			CharOffset: &charOff,
+			Status:     model.ProgressStatusReading,
+			StartedAt:  &t0,
+			UpdatedAt:  t0,
+		}
+		far := &epub.CanonicalPosition{Spine: 3, CharOffset: 1200, TruePercentage: 0.44}
+		decFar := EvaluateProgressWithCanonical(existing, 0.44, far, true, t1)
+		require.True(t, decFar.Accepted)
+		require.False(t, decFar.PingPongSmoothed)
+		require.True(t, decFar.TriggerHardcover)
+
+		near := &epub.CanonicalPosition{Spine: 3, CharOffset: 980, TruePercentage: 0.419}
+		decKO := EvaluateProgressWithCanonical(existing, 0.419, near, false, t1)
+		require.True(t, decKO.Accepted)
+		require.False(t, decKO.PingPongSmoothed)
+		require.True(t, decKO.TriggerHardcover)
 	})
 }
