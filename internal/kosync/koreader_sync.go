@@ -11,6 +11,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/nullism/bqb"
 
 	"github.com/abs3ntdev/spine/internal/auth"
@@ -916,4 +917,345 @@ func koClippingID(key string) string {
 		k = k[:32]
 	}
 	return "ko-" + k
+}
+
+const koSyncBatchMax = 100
+
+type koSyncBatchRequest struct {
+	Documents []string `json:"documents"`
+}
+
+type koSyncBatchBook struct {
+	Matched        bool     `json:"matched"`
+	Progress       string   `json:"progress,omitempty"`
+	Percentage     *float64 `json:"percentage,omitempty"`
+	Device         string   `json:"device,omitempty"`
+	DeviceID       string   `json:"device_id,omitempty"`
+	Timestamp      int64    `json:"timestamp,omitempty"`
+	LatestRevision int64    `json:"latest_revision"`
+}
+
+type koSyncBatchResponse struct {
+	Books map[string]koSyncBatchBook `json:"books"`
+}
+
+type batchProgressRow struct {
+	locator   string
+	pct       float64
+	device    string
+	deviceID  string
+	updatedAt time.Time
+}
+
+func (h *Handler) handleKOReaderSyncBatch(w http.ResponseWriter, r *http.Request) {
+	user := auth.UserFromContext(r.Context())
+	if user == nil {
+		writeErrorEnvelope(w, http.StatusUnauthorized, CodeUnauthorized, "Unauthorized")
+		return
+	}
+
+	var req koSyncBatchRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeErrorEnvelope(w, http.StatusForbidden, CodeProtocolError, "Invalid batch sync payload")
+		return
+	}
+	if req.Documents == nil {
+		writeErrorEnvelope(w, http.StatusForbidden, CodeProtocolError, "Field 'documents' must be an array")
+		return
+	}
+	if len(req.Documents) > koSyncBatchMax {
+		writeErrorEnvelope(w, http.StatusForbidden, CodeProtocolError, "Too many documents (max 100)")
+		return
+	}
+
+	uniqueDocs := make([]string, 0, len(req.Documents))
+	seenDocs := make(map[string]struct{}, len(req.Documents))
+	lowerDocs := make([]string, 0, len(req.Documents))
+	seenLower := make(map[string]struct{}, len(req.Documents))
+	for _, raw := range req.Documents {
+		doc := strings.TrimSpace(raw)
+		if doc == "" {
+			continue
+		}
+		if _, exists := seenDocs[doc]; !exists {
+			seenDocs[doc] = struct{}{}
+			uniqueDocs = append(uniqueDocs, doc)
+		}
+		lower := strings.ToLower(doc)
+		if _, exists := seenLower[lower]; !exists {
+			seenLower[lower] = struct{}{}
+			lowerDocs = append(lowerDocs, lower)
+		}
+	}
+
+	books := make(map[string]koSyncBatchBook, len(uniqueDocs))
+	if len(uniqueDocs) == 0 {
+		writeJSON(w, http.StatusOK, koSyncBatchResponse{Books: books})
+		return
+	}
+
+	ctx := r.Context()
+
+	// 1. Resolve all hashes against book_hashes (case-insensitive).
+	hashQ, hashArgs, err := bqb.New(
+		`SELECT LOWER(kosync_hash), book_id
+		 FROM book_hashes
+		 WHERE LOWER(kosync_hash) = ANY(?)`,
+		pgtype.FlatArray[string](lowerDocs),
+	).ToPgsql()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+		return
+	}
+	hashRows, err := h.pool.Query(ctx, hashQ, hashArgs...)
+	if err != nil {
+		h.log.Error("resolve book hashes for koreader batch sync", "error", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+		return
+	}
+	bookByHashLower := make(map[string]uuid.UUID, len(lowerDocs))
+	for hashRows.Next() {
+		var hLower string
+		var bookID uuid.UUID
+		if err := hashRows.Scan(&hLower, &bookID); err != nil {
+			hashRows.Close()
+			h.log.Error("scan book hash for koreader batch sync", "error", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+			return
+		}
+		if _, exists := bookByHashLower[hLower]; !exists {
+			bookByHashLower[hLower] = bookID
+		}
+	}
+	if err := hashRows.Err(); err != nil {
+		hashRows.Close()
+		h.log.Error("iterate book hashes for koreader batch sync", "error", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+		return
+	}
+	hashRows.Close()
+
+	matchedBookIDs := make([]uuid.UUID, 0, len(bookByHashLower))
+	seenBookIDs := make(map[uuid.UUID]struct{}, len(bookByHashLower))
+	unmatchedLower := make([]string, 0, len(lowerDocs))
+	for _, lower := range lowerDocs {
+		if bookID, ok := bookByHashLower[lower]; ok {
+			if _, exists := seenBookIDs[bookID]; !exists {
+				seenBookIDs[bookID] = struct{}{}
+				matchedBookIDs = append(matchedBookIDs, bookID)
+			}
+		} else {
+			unmatchedLower = append(unmatchedLower, lower)
+		}
+	}
+
+	// 2. Load reading_progress and latest annotation/bookmark revision for matched books.
+	matchedProg := make(map[uuid.UUID]batchProgressRow, len(matchedBookIDs))
+	matchedRev := make(map[uuid.UUID]int64, len(matchedBookIDs))
+	if len(matchedBookIDs) > 0 {
+		progQ, progArgs, err := bqb.New(
+			`SELECT book_id, progress_locator, percentage, device, device_id, updated_at
+			 FROM reading_progress
+			 WHERE user_id = ? AND book_id = ANY(?)`,
+			user.ID, pgtype.FlatArray[uuid.UUID](matchedBookIDs),
+		).ToPgsql()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+			return
+		}
+		progRows, err := h.pool.Query(ctx, progQ, progArgs...)
+		if err != nil {
+			h.log.Error("query reading progress for koreader batch sync", "error", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+			return
+		}
+		for progRows.Next() {
+			var bookID uuid.UUID
+			var row batchProgressRow
+			if err := progRows.Scan(&bookID, &row.locator, &row.pct, &row.device, &row.deviceID, &row.updatedAt); err != nil {
+				progRows.Close()
+				h.log.Error("scan reading progress for koreader batch sync", "error", err)
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+				return
+			}
+			matchedProg[bookID] = row
+		}
+		if err := progRows.Err(); err != nil {
+			progRows.Close()
+			h.log.Error("iterate reading progress for koreader batch sync", "error", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+			return
+		}
+		progRows.Close()
+
+		revQ, revArgs, err := bqb.New(
+			`SELECT book_id, MAX(rev)
+			 FROM (
+				SELECT book_id, MAX(revision) AS rev
+				FROM annotations
+				WHERE user_id = ? AND book_id = ANY(?)
+				GROUP BY book_id
+				UNION ALL
+				SELECT book_id, MAX(revision) AS rev
+				FROM bookmarks
+				WHERE user_id = ? AND book_id = ANY(?)
+				GROUP BY book_id
+			 ) revs
+			 GROUP BY book_id`,
+			user.ID, pgtype.FlatArray[uuid.UUID](matchedBookIDs),
+			user.ID, pgtype.FlatArray[uuid.UUID](matchedBookIDs),
+		).ToPgsql()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+			return
+		}
+		revRows, err := h.pool.Query(ctx, revQ, revArgs...)
+		if err != nil {
+			h.log.Error("query revisions for koreader batch sync", "error", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+			return
+		}
+		for revRows.Next() {
+			var bookID uuid.UUID
+			var rev int64
+			if err := revRows.Scan(&bookID, &rev); err != nil {
+				revRows.Close()
+				h.log.Error("scan revision for koreader batch sync", "error", err)
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+				return
+			}
+			matchedRev[bookID] = rev
+		}
+		if err := revRows.Err(); err != nil {
+			revRows.Close()
+			h.log.Error("iterate revisions for koreader batch sync", "error", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+			return
+		}
+		revRows.Close()
+	}
+
+	// 3. Load unlinked progress and latest revision for unmatched hashes.
+	unlinkedProg := make(map[string]batchProgressRow, len(unmatchedLower))
+	unlinkedRev := make(map[string]int64, len(unmatchedLower))
+	if len(unmatchedLower) > 0 {
+		uProgQ, uProgArgs, err := bqb.New(
+			`SELECT DISTINCT ON (LOWER(document_hash))
+			        LOWER(document_hash), progress_locator, percentage, device, device_id, updated_at
+			 FROM unlinked_kosync_progress
+			 WHERE user_id = ? AND LOWER(document_hash) = ANY(?)
+			 ORDER BY LOWER(document_hash), updated_at DESC`,
+			user.ID, pgtype.FlatArray[string](unmatchedLower),
+		).ToPgsql()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+			return
+		}
+		uProgRows, err := h.pool.Query(ctx, uProgQ, uProgArgs...)
+		if err != nil {
+			h.log.Error("query unlinked progress for koreader batch sync", "error", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+			return
+		}
+		for uProgRows.Next() {
+			var hLower string
+			var row batchProgressRow
+			if err := uProgRows.Scan(&hLower, &row.locator, &row.pct, &row.device, &row.deviceID, &row.updatedAt); err != nil {
+				uProgRows.Close()
+				h.log.Error("scan unlinked progress for koreader batch sync", "error", err)
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+				return
+			}
+			unlinkedProg[hLower] = row
+		}
+		if err := uProgRows.Err(); err != nil {
+			uProgRows.Close()
+			h.log.Error("iterate unlinked progress for koreader batch sync", "error", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+			return
+		}
+		uProgRows.Close()
+
+		uRevQ, uRevArgs, err := bqb.New(
+			`SELECT doc_hash, MAX(rev)
+			 FROM (
+				SELECT LOWER(document_hash) AS doc_hash, MAX(revision) AS rev
+				FROM annotations
+				WHERE user_id = ? AND LOWER(document_hash) = ANY(?)
+				GROUP BY LOWER(document_hash)
+				UNION ALL
+				SELECT LOWER(document_hash) AS doc_hash, MAX(revision) AS rev
+				FROM bookmarks
+				WHERE user_id = ? AND LOWER(document_hash) = ANY(?)
+				GROUP BY LOWER(document_hash)
+			 ) revs
+			 GROUP BY doc_hash`,
+			user.ID, pgtype.FlatArray[string](unmatchedLower),
+			user.ID, pgtype.FlatArray[string](unmatchedLower),
+		).ToPgsql()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+			return
+		}
+		uRevRows, err := h.pool.Query(ctx, uRevQ, uRevArgs...)
+		if err != nil {
+			h.log.Error("query unlinked revisions for koreader batch sync", "error", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+			return
+		}
+		for uRevRows.Next() {
+			var hLower string
+			var rev int64
+			if err := uRevRows.Scan(&hLower, &rev); err != nil {
+				uRevRows.Close()
+				h.log.Error("scan unlinked revision for koreader batch sync", "error", err)
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+				return
+			}
+			unlinkedRev[hLower] = rev
+		}
+		if err := uRevRows.Err(); err != nil {
+			uRevRows.Close()
+			h.log.Error("iterate unlinked revisions for koreader batch sync", "error", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+			return
+		}
+		uRevRows.Close()
+	}
+
+	for _, doc := range uniqueDocs {
+		lower := strings.ToLower(doc)
+		if bookID, ok := bookByHashLower[lower]; ok {
+			entry := koSyncBatchBook{
+				Matched:        true,
+				LatestRevision: matchedRev[bookID],
+			}
+			if prog, hasProg := matchedProg[bookID]; hasProg {
+				pct := prog.pct
+				entry.Progress = prog.locator
+				entry.Percentage = &pct
+				entry.Device = prog.device
+				entry.DeviceID = prog.deviceID
+				entry.Timestamp = prog.updatedAt.UTC().Unix()
+			}
+			books[doc] = entry
+			continue
+		}
+
+		entry := koSyncBatchBook{
+			Matched:        false,
+			LatestRevision: unlinkedRev[lower],
+		}
+		if prog, hasProg := unlinkedProg[lower]; hasProg {
+			pct := prog.pct
+			entry.Progress = prog.locator
+			entry.Percentage = &pct
+			entry.Device = prog.device
+			entry.DeviceID = prog.deviceID
+			entry.Timestamp = prog.updatedAt.UTC().Unix()
+		}
+		books[doc] = entry
+	}
+
+	writeJSON(w, http.StatusOK, koSyncBatchResponse{Books: books})
 }

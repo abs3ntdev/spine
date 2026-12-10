@@ -768,6 +768,40 @@ func TestEndToEndPostgres18(t *testing.T) {
 			t.Fatalf("expected KOReader bookmark in CrossPoint bookmarks page, got %+v", bmPage.Items)
 		}
 
+		// Batch sync-check across both standard and Picco hashes resolves matched progress + latest_revision > 0.
+		batchResp := doJSON(t, http.DefaultClient, http.MethodPost, ts.URL+"/api/v1/koreader/sync/batch", map[string]any{
+			"documents": []string{stdPartialMD5, piccoPartialMD5},
+		}, adminHeaders)
+		defer batchResp.Body.Close()
+		assertStatus(t, batchResp, http.StatusOK)
+		var batchOut struct {
+			Books map[string]struct {
+				Matched        bool    `json:"matched"`
+				Progress       string  `json:"progress"`
+				Percentage     float64 `json:"percentage"`
+				Device         string  `json:"device"`
+				DeviceID       string  `json:"device_id"`
+				Timestamp      int64   `json:"timestamp"`
+				LatestRevision int64   `json:"latest_revision"`
+			} `json:"books"`
+		}
+		decodeJSON(t, batchResp.Body, &batchOut)
+		for _, hash := range []string{stdPartialMD5, piccoPartialMD5} {
+			entry, ok := batchOut.Books[hash]
+			if !ok {
+				t.Fatalf("expected hash %q in batch sync response, got %+v", hash, batchOut.Books)
+			}
+			if !entry.Matched {
+				t.Fatalf("expected hash %q matched=true, got %+v", hash, entry)
+			}
+			if entry.Progress != cpProg.Progress || math.Abs(entry.Percentage-cpProg.Percentage) > 1e-6 {
+				t.Fatalf("unexpected batch progress for %q: got (%q, %v), want (%q, %v)", hash, entry.Progress, entry.Percentage, cpProg.Progress, cpProg.Percentage)
+			}
+			if entry.LatestRevision <= 0 {
+				t.Fatalf("expected latest_revision > 0 for %q, got %d", hash, entry.LatestRevision)
+			}
+		}
+
 		// C. Reading Sessions (CrossPoint & KOReader shared endpoint) + Reading Log (#6).
 		nowUnix := time.Now().UTC().Unix()
 		sessPut := doJSON(t, http.DefaultClient, http.MethodPut, ts.URL+"/api/v1/stats/sessions", map[string]any{
@@ -867,6 +901,247 @@ func TestEndToEndPostgres18(t *testing.T) {
 		if repOut.ReanchoredAnnotations < 2 || repOut.UnanchoredAnnotations != 0 {
 			t.Fatalf("expected >=2 reanchored annotations and 0 unanchored after EPUB replacement, got %+v", repOut)
 		}
+	})
+
+	// 10. Device-authenticated KOReader plugin library, shelves, search, and EPUB download endpoints.
+	t.Run("koreader_plugin_library_shelves_and_download", func(t *testing.T) {
+		aliceHeaders := map[string]string{
+			"x-auth-user": "alice",
+			"x-auth-key":  aliceKOSyncKey,
+		}
+		bobHeaders := map[string]string{
+			"x-auth-user": "bob",
+			"x-auth-key":  bobKOSyncKey,
+		}
+
+		// Set alice's book back to reading (preserves crengine XPointer in progress_locator).
+		progResp := doJSON(t, adminClient, http.MethodPost, ts.URL+"/api/v1/books/"+uploadedDetail.Book.ID.String()+"/progress", map[string]any{
+			"percentage": 0.65,
+			"status":     "reading",
+		}, nil)
+		defer progResp.Body.Close()
+		assertStatus(t, progResp, http.StatusOK)
+
+		// Compute expected bytes and partial_md5 of the current (post-replace) standard EPUB on disk.
+		currentStdFile, err := libSvc.GetBookFile(ctx, uploadedDetail.Book.ID, model.VariantStandard)
+		if err != nil {
+			t.Fatalf("GetBookFile(standard) failed: %v", err)
+		}
+		expectedEPUBBytes, err := os.ReadFile(currentStdFile.FilePath)
+		if err != nil {
+			t.Fatalf("read current standard EPUB: %v", err)
+		}
+		currentStdPartialMD5, err := epub.PartialMD5(currentStdFile.FilePath)
+		if err != nil {
+			t.Fatalf("PartialMD5(current standard) failed: %v", err)
+		}
+
+		// Unauthorized requests must return 401.
+		for _, unauthPath := range []string{
+			"/api/v1/koreader/shelves",
+			"/api/v1/koreader/shelves/kobo",
+			"/api/v1/koreader/books",
+			"/api/v1/koreader/books/" + uploadedDetail.Book.ID.String() + "/download",
+		} {
+			uResp := doReq(t, http.DefaultClient, http.MethodGet, ts.URL+unauthPath, nil, nil)
+			uResp.Body.Close()
+			assertStatus(t, uResp, http.StatusUnauthorized)
+		}
+
+		type koShelf struct {
+			ID        uuid.UUID `json:"id"`
+			Name      string    `json:"name"`
+			Slug      string    `json:"slug"`
+			IsShared  bool      `json:"is_shared"`
+			BookCount int       `json:"book_count"`
+		}
+		type koBook struct {
+			ID             uuid.UUID `json:"id"`
+			Title          string    `json:"title"`
+			AuthorsText    string    `json:"authors_text"`
+			SeriesName     string    `json:"series_name"`
+			SeriesIndex    *float64  `json:"series_index,omitempty"`
+			FileName       string    `json:"file_name"`
+			SizeBytes      int64     `json:"size_bytes"`
+			PartialMD5     string    `json:"partial_md5"`
+			Status         string    `json:"status"`
+			Progress       string    `json:"progress"`
+			Percentage     float64   `json:"percentage"`
+			Device         string    `json:"device"`
+			Timestamp      int64     `json:"timestamp"`
+			LatestRevision int64     `json:"latest_revision"`
+		}
+
+		// List shelves via device-authenticated endpoint and locate (or create) Kobo shelf.
+		shelvesResp := doReq(t, http.DefaultClient, http.MethodGet, ts.URL+"/api/v1/koreader/shelves", nil, aliceHeaders)
+		defer shelvesResp.Body.Close()
+		assertStatus(t, shelvesResp, http.StatusOK)
+		var shelvesOut struct {
+			Shelves []koShelf `json:"shelves"`
+		}
+		decodeJSON(t, shelvesResp.Body, &shelvesOut)
+
+		var koboShelfID uuid.UUID
+		for _, sh := range shelvesOut.Shelves {
+			if sh.Slug == "kobo" {
+				koboShelfID = sh.ID
+				break
+			}
+		}
+		if koboShelfID == uuid.Nil {
+			createShelfResp := doJSON(t, adminClient, http.MethodPost, ts.URL+"/api/v1/shelves", map[string]any{
+				"name":      "Kobo",
+				"is_shared": false,
+			}, nil)
+			defer createShelfResp.Body.Close()
+			assertStatus(t, createShelfResp, http.StatusCreated)
+			var created koShelf
+			decodeJSON(t, createShelfResp.Body, &created)
+			koboShelfID = created.ID
+		}
+
+		// Add imported test book to the Kobo shelf.
+		addResp := doReq(t, adminClient, http.MethodPut, ts.URL+"/api/v1/shelves/"+koboShelfID.String()+"/books/"+uploadedDetail.Book.ID.String(), nil, nil)
+		defer addResp.Body.Close()
+		assertStatus(t, addResp, http.StatusNoContent)
+
+		// Verify GET /api/v1/koreader/shelves reflects book_count=1 on Kobo shelf.
+		shelvesResp2 := doReq(t, http.DefaultClient, http.MethodGet, ts.URL+"/api/v1/koreader/shelves", nil, aliceHeaders)
+		defer shelvesResp2.Body.Close()
+		assertStatus(t, shelvesResp2, http.StatusOK)
+		var shelvesOut2 struct {
+			Shelves []koShelf `json:"shelves"`
+		}
+		decodeJSON(t, shelvesResp2.Body, &shelvesOut2)
+		foundKoboWithBook := false
+		for _, sh := range shelvesOut2.Shelves {
+			if sh.Slug == "kobo" && sh.BookCount == 1 {
+				foundKoboWithBook = true
+				break
+			}
+		}
+		if !foundKoboWithBook {
+			t.Fatalf("expected kobo shelf with book_count=1 in /api/v1/koreader/shelves, got %+v", shelvesOut2.Shelves)
+		}
+
+		// GET /api/v1/koreader/shelves/kobo returns shelf + enriched book metadata.
+		koboResp := doReq(t, http.DefaultClient, http.MethodGet, ts.URL+"/api/v1/koreader/shelves/kobo", nil, aliceHeaders)
+		defer koboResp.Body.Close()
+		assertStatus(t, koboResp, http.StatusOK)
+		var koboOut struct {
+			Shelf koShelf  `json:"shelf"`
+			Books []koBook `json:"books"`
+		}
+		decodeJSON(t, koboResp.Body, &koboOut)
+		if koboOut.Shelf.Slug != "kobo" || koboOut.Shelf.BookCount != 1 {
+			t.Fatalf("unexpected kobo shelf header: %+v", koboOut.Shelf)
+		}
+		if len(koboOut.Books) != 1 {
+			t.Fatalf("expected 1 book on kobo shelf, got %d", len(koboOut.Books))
+		}
+		gotBook := koboOut.Books[0]
+		if gotBook.ID != uploadedDetail.Book.ID {
+			t.Fatalf("expected book id %s, got %s", uploadedDetail.Book.ID, gotBook.ID)
+		}
+		if gotBook.PartialMD5 != currentStdPartialMD5 {
+			t.Fatalf("expected partial_md5 %q, got %q", currentStdPartialMD5, gotBook.PartialMD5)
+		}
+		wantFileName := "Ursula K. Tester - The Left Hand of Spine.epub"
+		if gotBook.FileName != wantFileName {
+			t.Fatalf("expected file_name %q, got %q", wantFileName, gotBook.FileName)
+		}
+		if gotBook.SizeBytes != int64(len(expectedEPUBBytes)) {
+			t.Fatalf("expected size_bytes %d, got %d", len(expectedEPUBBytes), gotBook.SizeBytes)
+		}
+		if gotBook.Status != model.ProgressStatusReading {
+			t.Fatalf("expected status reading, got %q", gotBook.Status)
+		}
+		if !strings.HasPrefix(gotBook.Progress, "/body/DocFragment[") {
+			t.Fatalf("expected crengine XPointer progress, got %q", gotBook.Progress)
+		}
+		if math.Abs(gotBook.Percentage-0.65) > 1e-6 {
+			t.Fatalf("expected percentage 0.65, got %v", gotBook.Percentage)
+		}
+		if gotBook.Timestamp <= 0 {
+			t.Fatalf("expected positive timestamp, got %d", gotBook.Timestamp)
+		}
+		if gotBook.LatestRevision <= 0 {
+			t.Fatalf("expected latest_revision > 0, got %d", gotBook.LatestRevision)
+		}
+
+		// Unknown shelf slug returns 404.
+		missingShelfResp := doReq(t, http.DefaultClient, http.MethodGet, ts.URL+"/api/v1/koreader/shelves/does-not-exist", nil, aliceHeaders)
+		missingShelfResp.Body.Close()
+		assertStatus(t, missingShelfResp, http.StatusNotFound)
+
+		// GET /api/v1/koreader/books?q=...
+		searchResp := doReq(t, http.DefaultClient, http.MethodGet, ts.URL+"/api/v1/koreader/books?q="+url.QueryEscape("Left Hand"), nil, aliceHeaders)
+		defer searchResp.Body.Close()
+		assertStatus(t, searchResp, http.StatusOK)
+		var searchOut struct {
+			Books []koBook `json:"books"`
+			Total int      `json:"total"`
+		}
+		decodeJSON(t, searchResp.Body, &searchOut)
+		if searchOut.Total != 1 || len(searchOut.Books) != 1 || searchOut.Books[0].ID != uploadedDetail.Book.ID {
+			t.Fatalf("unexpected /koreader/books?q= result: %+v", searchOut)
+		}
+
+		// GET /api/v1/koreader/books?status=reading
+		readingResp := doReq(t, http.DefaultClient, http.MethodGet, ts.URL+"/api/v1/koreader/books?status=reading", nil, aliceHeaders)
+		defer readingResp.Body.Close()
+		assertStatus(t, readingResp, http.StatusOK)
+		var readingOut struct {
+			Books []koBook `json:"books"`
+			Total int      `json:"total"`
+		}
+		decodeJSON(t, readingResp.Body, &readingOut)
+		if readingOut.Total != 1 || len(readingOut.Books) != 1 || readingOut.Books[0].Status != model.ProgressStatusReading {
+			t.Fatalf("unexpected /koreader/books?status=reading result for alice: %+v", readingOut)
+		}
+
+		// Bob has no reading progress on this book -> status=reading returns 0 books.
+		bobReadingResp := doReq(t, http.DefaultClient, http.MethodGet, ts.URL+"/api/v1/koreader/books?status=reading", nil, bobHeaders)
+		defer bobReadingResp.Body.Close()
+		assertStatus(t, bobReadingResp, http.StatusOK)
+		var bobReadingOut struct {
+			Books []koBook `json:"books"`
+			Total int      `json:"total"`
+		}
+		decodeJSON(t, bobReadingResp.Body, &bobReadingOut)
+		if bobReadingOut.Total != 0 || len(bobReadingOut.Books) != 0 {
+			t.Fatalf("expected 0 reading books for bob, got %+v", bobReadingOut)
+		}
+
+		// GET /api/v1/koreader/books/{id}/download returns exact EPUB bytes + headers.
+		dlResp := doReq(t, http.DefaultClient, http.MethodGet, ts.URL+"/api/v1/koreader/books/"+uploadedDetail.Book.ID.String()+"/download", nil, aliceHeaders)
+		defer dlResp.Body.Close()
+		assertStatus(t, dlResp, http.StatusOK)
+		if ct := dlResp.Header.Get("Content-Type"); !strings.Contains(ct, "application/epub+zip") {
+			t.Fatalf("expected Content-Type application/epub+zip, got %q", ct)
+		}
+		if cd := dlResp.Header.Get("Content-Disposition"); !strings.Contains(cd, "attachment;") || !strings.Contains(cd, wantFileName) {
+			t.Fatalf("expected Content-Disposition attachment with %q, got %q", wantFileName, cd)
+		}
+		if etag := dlResp.Header.Get("ETag"); etag != fmt.Sprintf("%q", currentStdPartialMD5) {
+			t.Fatalf("expected ETag %q, got %q", fmt.Sprintf("%q", currentStdPartialMD5), etag)
+		}
+		dlBytes, err := io.ReadAll(dlResp.Body)
+		if err != nil {
+			t.Fatalf("read downloaded EPUB bytes: %v", err)
+		}
+		if !bytes.Equal(dlBytes, expectedEPUBBytes) {
+			t.Fatalf("downloaded EPUB bytes (%d) do not match standard EPUB on disk (%d)", len(dlBytes), len(expectedEPUBBytes))
+		}
+
+		// Invalid UUID -> 400; missing book -> 404.
+		badIDResp := doReq(t, http.DefaultClient, http.MethodGet, ts.URL+"/api/v1/koreader/books/not-a-uuid/download", nil, aliceHeaders)
+		badIDResp.Body.Close()
+		assertStatus(t, badIDResp, http.StatusBadRequest)
+
+		missingBookResp := doReq(t, http.DefaultClient, http.MethodGet, ts.URL+"/api/v1/koreader/books/"+uuid.NewString()+"/download", nil, aliceHeaders)
+		missingBookResp.Body.Close()
+		assertStatus(t, missingBookResp, http.StatusNotFound)
 	})
 }
 

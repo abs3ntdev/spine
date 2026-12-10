@@ -73,6 +73,7 @@ func (h *Handler) Routes() chi.Router {
 		r.Get("/api/v1/bookmarks/{document}", h.handleGetBookmarks)
 		r.Put("/api/v1/bookmarks/{document}", h.handlePutBookmarks)
 		r.Put("/api/v1/stats/sessions", h.handlePutSessions)
+		r.Post("/api/v1/koreader/sync/batch", h.handleKOReaderSyncBatch)
 		r.Post("/api/v1/koreader/sync/{document}", h.handleKOReaderSync)
 	})
 	return r
@@ -100,6 +101,7 @@ func (h *Handler) MountAPIV1(r chi.Router) {
 		r.Put("/bookmarks/{document}", h.handlePutBookmarks)
 		r.Put("/stats/sessions", h.handlePutSessions)
 
+		r.Post("/koreader/sync/batch", h.handleKOReaderSyncBatch)
 		r.Post("/koreader/sync/{document}", h.handleKOReaderSync)
 		r.Get("/koreader/users/auth", h.handleAuth)
 		r.Put("/koreader/syncs/progress", h.handlePutProgress)
@@ -107,8 +109,18 @@ func (h *Handler) MountAPIV1(r chi.Router) {
 	})
 }
 
+// RequireAuth enforces KOSync x-auth-user / x-auth-key device authentication
+// and stores the authenticated *model.User in the request context.
+func (h *Handler) RequireAuth(next http.Handler) http.Handler {
+	return h.requireKOSyncAuth(next)
+}
+
 func (h *Handler) requireKOSyncAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if h.auth == nil {
+			writeErrorEnvelope(w, http.StatusUnauthorized, CodeUnauthorized, "Unauthorized")
+			return
+		}
 		username := r.Header.Get("x-auth-user")
 		key := r.Header.Get("x-auth-key")
 		user, err := h.auth.AuthenticateKOSync(r.Context(), username, key)

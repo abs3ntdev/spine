@@ -33,7 +33,7 @@ func readZipEntries(t *testing.T, data []byte) map[string]string {
 }
 
 func TestBuildZip_ExpectedEntriesAndConfig(t *testing.T) {
-	archive, err := BuildZip("https://spine.example.com", "alice", "s3cr3t")
+	archive, err := BuildZip("https://spine.example.com", "https://spine.example.com/opds", "alice", "s3cr3t")
 	if err != nil {
 		t.Fatalf("BuildZip failed: %v", err)
 	}
@@ -59,6 +59,7 @@ func TestBuildZip_ExpectedEntriesAndConfig(t *testing.T) {
 	cfg := entries["spine.koplugin/spine_config.lua"]
 	for _, want := range []string{
 		`server_url = "https://spine.example.com",`,
+		`opds_url = "https://spine.example.com/opds",`,
 		`username = "alice",`,
 		`password = "s3cr3t",`,
 	} {
@@ -68,8 +69,8 @@ func TestBuildZip_ExpectedEntriesAndConfig(t *testing.T) {
 	}
 }
 
-func TestBuildZip_EmptyPasswordOmitsPassword(t *testing.T) {
-	archive, err := BuildZip("https://spine.example.com", "alice", "")
+func TestBuildZip_EmptyOptionalFieldsOmitted(t *testing.T) {
+	archive, err := BuildZip("https://spine.example.com", "", "alice", "")
 	if err != nil {
 		t.Fatalf("BuildZip failed: %v", err)
 	}
@@ -77,6 +78,9 @@ func TestBuildZip_EmptyPasswordOmitsPassword(t *testing.T) {
 	entries := readZipEntries(t, archive)
 	cfg := entries["spine.koplugin/spine_config.lua"]
 
+	if strings.Contains(cfg, "opds_url =") {
+		t.Errorf("expected empty opds_url to be omitted from spine_config.lua, got:\n%s", cfg)
+	}
 	if strings.Contains(cfg, "password =") {
 		t.Errorf("expected empty password to be omitted from spine_config.lua, got:\n%s", cfg)
 	}
@@ -88,12 +92,30 @@ func TestBuildZip_EmptyPasswordOmitsPassword(t *testing.T) {
 	}
 }
 
+func TestBuildZip_EmptyPasswordPreservesOPDSURL(t *testing.T) {
+	archive, err := BuildZip("https://spine.example.com", "https://spine.example.com/opds", "alice", "")
+	if err != nil {
+		t.Fatalf("BuildZip failed: %v", err)
+	}
+
+	entries := readZipEntries(t, archive)
+	cfg := entries["spine.koplugin/spine_config.lua"]
+
+	if strings.Contains(cfg, "password =") {
+		t.Errorf("expected empty password to be omitted from spine_config.lua, got:\n%s", cfg)
+	}
+	if !strings.Contains(cfg, `opds_url = "https://spine.example.com/opds",`) {
+		t.Errorf("expected opds_url in spine_config.lua, got:\n%s", cfg)
+	}
+}
+
 func TestBuildZip_LuaEscaping(t *testing.T) {
 	weirdURL := "https://spine.example.com/\"quoted\"\\path\nline2"
+	weirdOPDS := "https://spine.example.com/opds?q=\"a\\b\"\r\n\t\x01"
 	weirdUser := "bob\\admin\"1\r\n\t"
 	weirdPass := "p\"a\\s\ns\x001"
 
-	archive, err := BuildZip(weirdURL, weirdUser, weirdPass)
+	archive, err := BuildZip(weirdURL, weirdOPDS, weirdUser, weirdPass)
 	if err != nil {
 		t.Fatalf("BuildZip failed: %v", err)
 	}
@@ -102,10 +124,11 @@ func TestBuildZip_LuaEscaping(t *testing.T) {
 	cfg := entries["spine.koplugin/spine_config.lua"]
 
 	wantURL := `server_url = "https://spine.example.com/\"quoted\"\\path\nline2",`
+	wantOPDS := `opds_url = "https://spine.example.com/opds?q=\"a\\b\"\r\n\t\001",`
 	wantUser := `username = "bob\\admin\"1\r\n\t",`
 	wantPass := `password = "p\"a\\s\ns\0001",`
 
-	for _, want := range []string{wantURL, wantUser, wantPass} {
+	for _, want := range []string{wantURL, wantOPDS, wantUser, wantPass} {
 		if !strings.Contains(cfg, want) {
 			t.Errorf("spine_config.lua missing escaped line %s\ngot:\n%s", want, cfg)
 		}
@@ -113,8 +136,8 @@ func TestBuildZip_LuaEscaping(t *testing.T) {
 
 	// Ensure no unescaped raw newlines leaked inside string literals.
 	lines := strings.Split(strings.TrimSpace(cfg), "\n")
-	if len(lines) != 6 {
-		t.Errorf("expected exactly 6 lines in spine_config.lua (no raw newlines in values), got %d:\n%s", len(lines), cfg)
+	if len(lines) != 7 {
+		t.Errorf("expected exactly 7 lines in spine_config.lua (no raw newlines in values), got %d:\n%s", len(lines), cfg)
 	}
 }
 

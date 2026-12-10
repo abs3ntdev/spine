@@ -967,9 +967,9 @@ func (s *Server) handleLinkUnlinkedKOSync(w http.ResponseWriter, r *http.Request
 
 	hashQ, hashArgs, err := bqb.New(
 		`INSERT INTO book_hashes (kosync_hash, book_id, kind, variant, metadata_rev)
-		 VALUES (?, ?, ?, ?, ?)
+		 VALUES (?, ?, ?, ?, 0)
 		 ON CONFLICT (kosync_hash) DO NOTHING`,
-		hash, book.ID, model.HashKindPartialMD5, model.VariantStandard, book.MetadataRev,
+		hash, book.ID, model.HashKindPartialMD5, model.VariantStandard,
 	).ToPgsql()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to build book_hashes insert query")

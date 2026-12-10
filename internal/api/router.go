@@ -103,6 +103,13 @@ func (s *Server) Router() chi.Router {
 		// CrossPoint Sync v2 & KOReader plugin device-authenticated endpoints
 		if s.kosync != nil {
 			s.kosync.MountAPIV1(r)
+			r.Group(func(r chi.Router) {
+				r.Use(s.kosync.RequireAuth)
+				r.Get("/koreader/shelves", s.handleKOReaderListShelves)
+				r.Get("/koreader/shelves/{slug}", s.handleKOReaderGetShelf)
+				r.Get("/koreader/books", s.handleKOReaderListBooks)
+				r.Get("/koreader/books/{id}/download", s.handleKOReaderDownloadBook)
+			})
 		}
 
 		// Auth endpoints

@@ -1,5 +1,7 @@
 -- Spine Sync plugin for KOReader
--- Bidirectional highlights & bookmarks sync + reading session upload to Spine.
+-- All-in-one sync: reading progress, bidirectional highlights & bookmarks,
+-- reading sessions, shelf auto-sync, direct library browser, OPDS catalog
+-- auto-registration, and background sweep.
 
 local DataStorage = require("datastorage")
 local InfoMessage = require("ui/widget/infomessage")
@@ -11,9 +13,34 @@ local logger = require("logger")
 local util = require("util")
 local _ = require("gettext")
 
+local ok_confirm, ConfirmBox = pcall(require, "ui/widget/confirmbox")
+if not ok_confirm then
+    ConfirmBox = nil
+end
+
+local ok_event, Event = pcall(require, "ui/event")
+if not ok_event then
+    Event = nil
+end
+
+local ok_device, Device = pcall(require, "device")
+if not ok_device then
+    Device = nil
+end
+
+local ok_docsettings, DocSettings = pcall(require, "docsettings")
+if not ok_docsettings then
+    DocSettings = nil
+end
+
 local ok_net, NetworkMgr = pcall(require, "ui/network/manager")
 if not ok_net then
     NetworkMgr = nil
+end
+
+local ok_socket, socket = pcall(require, "socket")
+if not ok_socket then
+    socket = nil
 end
 
 local ok_http, http = pcall(require, "socket.http")
@@ -34,6 +61,14 @@ end
 local ok_socketutil, socketutil = pcall(require, "socketutil")
 if not ok_socketutil then
     socketutil = nil
+end
+
+local ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs")
+if not ok_lfs then
+    ok_lfs, lfs = pcall(require, "lfs")
+end
+if not ok_lfs then
+    lfs = nil
 end
 
 local ok_json, json = pcall(require, "json")
@@ -60,7 +95,7 @@ if not ok_md5 then
     md5_mod = nil
 end
 
-local PLUGIN_VERSION = "0.1.0"
+local PLUGIN_VERSION = "0.3.0"
 local SESSION_GAP_SECONDS = 300 -- 5 minutes between consecutive page turns
 local MAX_SESSIONS_PER_BATCH = 20
 local MAX_SENT_SESSION_ENTRIES = 5000
@@ -68,6 +103,17 @@ local SESSION_LOOKBACK_DAYS = 90
 local AUTO_SYNC_DEBOUNCE_SECONDS = 15
 local CLOSE_SYNC_DEBOUNCE_SECONDS = 5
 local NETWORK_SETTLE_DELAY_SECONDS = 2
+local WIFI_WAKE_WAIT_SECONDS = 8
+local WIFI_WAKE_POLL_INTERVAL = 0.5
+local SUSPEND_HTTP_TIMEOUT = 5
+local MAX_IN_PROGRESS_BOOKS = 20
+local MAX_HASH_CACHE_ENTRIES = 500
+local PROGRESS_DIFF_THRESHOLD = 0.002
+local DEFAULT_SYNC_SHELF_SLUG = "kobo"
+local SHELF_SYNC_CONNECT_DEBOUNCE_SECONDS = 60
+local SHELF_SYNC_RESUME_DEBOUNCE_SECONDS = 300
+local DOWNLOAD_HTTP_TIMEOUT = 60
+local BROWSER_PAGE_LIMIT = 50
 
 local SpineSync = WidgetContainer:extend{
     name = "spine",
@@ -92,6 +138,27 @@ local function isValidHTTPURL(url)
         return false
     end
     return url:match("^https?://[^%s/]+") ~= nil
+end
+
+local function clampPercentage(v)
+    local n = tonumber(v)
+    if not n or n ~= n then
+        return 0
+    end
+    if n > 1 and n <= 100 then
+        n = n / 100
+    end
+    if n < 0 then
+        return 0
+    end
+    if n > 1 then
+        return 1
+    end
+    return n
+end
+
+local function isRegressionGuardTriggered(local_pct, remote_pct)
+    return (remote_pct < 0.01) and (local_pct > 0.05)
 end
 
 local function md5Hex(str)
@@ -166,6 +233,175 @@ local function getUtcOffsetMinutes(ts)
         return math.floor((diff / 60) + 0.5)
     end
     return 0
+end
+
+local function getFileStat(filepath)
+    if type(filepath) ~= "string" or filepath == "" then
+        return nil, nil
+    end
+    if lfs and type(lfs.attributes) == "function" then
+        local ok, attr = pcall(lfs.attributes, filepath)
+        if ok and type(attr) == "table" and attr.mode == "file" then
+            return tonumber(attr.size) or 0, tonumber(attr.modification) or 0
+        end
+        return nil, nil
+    end
+    local f = io.open(filepath, "rb")
+    if not f then
+        return nil, nil
+    end
+    local size = f:seek("end") or 0
+    f:close()
+    return size, 0
+end
+
+local function loadOptionalModule(name)
+    local ok, mod = pcall(require, name)
+    if ok and mod then
+        return mod
+    end
+    return nil
+end
+
+local function urlEncode(str)
+    str = tostring(str or "")
+    return (str:gsub("([^%w%-%._~])", function(c)
+        return string.format("%%%02X", string.byte(c))
+    end))
+end
+
+local function normalizeDirPath(path)
+    local cleaned = trim(path)
+    if cleaned == "" then
+        return ""
+    end
+    cleaned = cleaned:gsub("\\", "/")
+    if cleaned ~= "/" then
+        cleaned = cleaned:gsub("/+$", "")
+    end
+    return cleaned
+end
+
+local function ensureDir(path)
+    local dir = normalizeDirPath(path)
+    if dir == "" then
+        return false, "empty directory path"
+    end
+    if not lfs or type(lfs.attributes) ~= "function" or type(lfs.mkdir) ~= "function" then
+        return false, "filesystem module unavailable"
+    end
+    local ok_attr, mode = pcall(lfs.attributes, dir, "mode")
+    if ok_attr and mode == "directory" then
+        return true, nil
+    end
+
+    local is_abs = dir:sub(1, 1) == "/"
+    local current = is_abs and "" or nil
+    for part in dir:gmatch("[^/]+") do
+        if current == nil then
+            current = part
+        elseif current == "" then
+            current = "/" .. part
+        else
+            current = current .. "/" .. part
+        end
+
+        local ok_m, cur_mode = pcall(lfs.attributes, current, "mode")
+        if not ok_m or cur_mode == nil then
+            local ok_mk, mk_res, mk_err = pcall(lfs.mkdir, current)
+            if not ok_mk then
+                return false, tostring(mk_res)
+            end
+            if not mk_res then
+                local ok_re, re_mode = pcall(lfs.attributes, current, "mode")
+                if not ok_re or re_mode ~= "directory" then
+                    return false, tostring(mk_err or ("failed to create directory: " .. current))
+                end
+            end
+        elseif cur_mode ~= "directory" then
+            return false, "path exists and is not a directory: " .. current
+        end
+    end
+
+    return true, nil
+end
+
+local function getBasename(filepath)
+    if type(filepath) ~= "string" or filepath == "" then
+        return ""
+    end
+    return (filepath:match("([^/\\]+)$") or filepath)
+end
+
+local function sanitizeFilename(name, fallback_id)
+    local s = type(name) == "string" and name or ""
+    -- Strip ASCII control characters and null bytes, and replace path separators
+    -- and FAT32-invalid characters so server filenames cannot escape download_dir.
+    s = s:gsub("[%z\001-\031\127]", "")
+    s = s:gsub("%.%.", "")
+    s = s:gsub("[/\\:%*%?\"<>|]", "_")
+    s = s:gsub("_+", "_")
+    s = s:gsub("%s+", " ")
+    s = trim(s)
+    s = s:gsub("^[%.%s_]+", "")
+    s = s:gsub("[%.%s]+$", "")
+
+    if s == "" or s:lower() == ".epub" or s:lower() == "epub" then
+        local fb = type(fallback_id) == "string" and fallback_id or tostring(fallback_id or "")
+        fb = fb:gsub("[^%w%-%._]", "_")
+        fb = fb:gsub("^[%.%s_]+", "")
+        fb = fb:gsub("[%.%s_]+$", "")
+        if fb == "" then
+            fb = "book"
+        end
+        s = fb
+    end
+
+    if not s:lower():match("%.epub$") then
+        s = s .. ".epub"
+    end
+
+    local max_len = 180
+    if #s > max_len then
+        local stem = s:sub(1, #s - 5)
+        stem = stem:sub(1, max_len - 5)
+        stem = stem:gsub("[%.%s]+$", "")
+        if stem == "" then
+            stem = "book"
+        end
+        s = stem .. ".epub"
+    end
+
+    return s
+end
+
+local function formatFileSize(bytes)
+    local n = tonumber(bytes)
+    if not n or n <= 0 then
+        return ""
+    end
+    if n >= 1048576 then
+        return string.format("%.1f MB", n / 1048576)
+    elseif n >= 1024 then
+        return string.format("%.0f KB", n / 1024)
+    end
+    return string.format("%d B", math.floor(n))
+end
+
+local function getDefaultDownloadDir()
+    if lfs and type(lfs.attributes) == "function" then
+        local ok, mode = pcall(lfs.attributes, "/mnt/onboard", "mode")
+        if ok and mode == "directory" then
+            return "/mnt/onboard/Books/Spine"
+        end
+    end
+    if DataStorage and type(DataStorage.getFullDataDir) == "function" then
+        local ok, data_dir = pcall(DataStorage.getFullDataDir, DataStorage)
+        if ok and type(data_dir) == "string" and data_dir ~= "" then
+            return normalizeDirPath(data_dir) .. "/spine_books"
+        end
+    end
+    return normalizeDirPath(DataStorage:getSettingsDir()) .. "/spine_books"
 end
 
 local function getPluginDir(self)
@@ -283,11 +519,18 @@ end
 
 function SpineSync:init()
     self._sync_in_progress = false
+    self._shelf_sync_in_progress = false
     self._last_auto_sync_ts = 0
+    self._last_sweep_ts = 0
+    self._last_shelf_sync_ts = 0
     self._last_sync_by_doc = {}
+    self._last_pull_by_doc = {}
     self._pending_net_task = nil
+    self._pending_resume_task = nil
+    self._browser_menus = {}
 
     self:loadSettings()
+    self:registerOpdsCatalog(false)
 
     if self.ui and self.ui.menu then
         self.ui.menu:registerToMainMenu(self)
@@ -307,6 +550,20 @@ function SpineSync:loadSettings()
         if current_url == "" and type(bundled.server_url) == "string" and trim(bundled.server_url) ~= "" then
             self.settings:saveSetting("server_url", normalizeServerURL(bundled.server_url))
             dirty = true
+        end
+
+        if type(bundled.opds_url) == "string" and trim(bundled.opds_url) ~= "" then
+            local bundled_opds = trim(bundled.opds_url)
+            local current_opds = trim(self.settings:readSetting("opds_url"))
+            local prev_bundled_opds = trim(self.settings:readSetting("bundled_opds_url"))
+            if current_opds == "" or (prev_bundled_opds ~= "" and prev_bundled_opds ~= bundled_opds) then
+                self.settings:saveSetting("opds_url", bundled_opds)
+                dirty = true
+            end
+            if prev_bundled_opds ~= bundled_opds then
+                self.settings:saveSetting("bundled_opds_url", bundled_opds)
+                dirty = true
+            end
         end
 
         local current_user = trim(self.settings:readSetting("username"))
@@ -330,6 +587,31 @@ function SpineSync:loadSettings()
         dirty = true
     end
 
+    if self.settings:readSetting("enable_wifi_on_sleep") == nil then
+        self.settings:saveSetting("enable_wifi_on_sleep", false)
+        dirty = true
+    end
+
+    if self.settings:readSetting("auto_apply_progress") == nil then
+        self.settings:saveSetting("auto_apply_progress", true)
+        dirty = true
+    end
+
+    if trim(self.settings:readSetting("download_dir") or "") == "" then
+        self.settings:saveSetting("download_dir", getDefaultDownloadDir())
+        dirty = true
+    end
+
+    if self.settings:readSetting("sync_shelf_slug") == nil then
+        self.settings:saveSetting("sync_shelf_slug", DEFAULT_SYNC_SHELF_SLUG)
+        dirty = true
+    end
+
+    if self.settings:readSetting("auto_sync_shelf") == nil then
+        self.settings:saveSetting("auto_sync_shelf", true)
+        dirty = true
+    end
+
     if dirty then
         self.settings:flush()
     end
@@ -337,6 +619,10 @@ end
 
 function SpineSync:getServerURL()
     return normalizeServerURL(self.settings and self.settings:readSetting("server_url") or "")
+end
+
+function SpineSync:getOpdsURL()
+    return trim(self.settings and self.settings:readSetting("opds_url") or "")
 end
 
 function SpineSync:getUsername()
@@ -355,22 +641,80 @@ function SpineSync:isAutoSyncEnabled()
     return val == nil or val == true
 end
 
+function SpineSync:isEnableWifiOnSleepEnabled()
+    if not self.settings then
+        return false
+    end
+    return self.settings:readSetting("enable_wifi_on_sleep") == true
+end
+
+function SpineSync:isAutoApplyProgressEnabled()
+    if not self.settings then
+        return true
+    end
+    local val = self.settings:readSetting("auto_apply_progress")
+    return val == nil or val == true
+end
+
+function SpineSync:getDownloadDir()
+    local configured = normalizeDirPath(self.settings and self.settings:readSetting("download_dir") or "")
+    if configured ~= "" then
+        return configured
+    end
+    return getDefaultDownloadDir()
+end
+
+function SpineSync:getSyncShelfSlug()
+    local slug = trim(self.settings and self.settings:readSetting("sync_shelf_slug") or "")
+    if slug ~= "" then
+        return slug
+    end
+    return DEFAULT_SYNC_SHELF_SLUG
+end
+
+function SpineSync:getSyncShelfDisplayLabel()
+    local label = trim(self.settings and self.settings:readSetting("sync_shelf_label") or "")
+    if label ~= "" then
+        return label
+    end
+    return self:getSyncShelfSlug()
+end
+
+function SpineSync:isAutoSyncShelfEnabled()
+    if not self.settings then
+        return true
+    end
+    local val = self.settings:readSetting("auto_sync_shelf")
+    return val == nil or val == true
+end
+
 function SpineSync:isConfigured()
     return isValidHTTPURL(self:getServerURL())
         and self:getUsername() ~= ""
         and self:getAuthKey() ~= ""
 end
 
-function SpineSync:getDeviceID()
-    if G_reader_settings and type(G_reader_settings.readSetting) == "function" then
-        local global_id = G_reader_settings:readSetting("device_id")
-        if type(global_id) == "string" and global_id ~= "" then
-            return global_id
-        end
+function SpineSync:getDeviceModel()
+    if Device and type(Device.model) == "string" and Device.model ~= "" then
+        return Device.model
     end
+    return "KOReader"
+end
+
+function SpineSync:getDeviceID()
     local local_id = self.settings and self.settings:readSetting("device_id")
     if type(local_id) == "string" and local_id ~= "" then
         return local_id
+    end
+    if G_reader_settings and type(G_reader_settings.readSetting) == "function" then
+        local global_id = G_reader_settings:readSetting("device_id")
+        if type(global_id) == "string" and global_id ~= "" then
+            if self.settings then
+                self.settings:saveSetting("device_id", global_id)
+                self.settings:flush()
+            end
+            return global_id
+        end
     end
     local seed = string.format("%d:%f:%s", os.time(), math.random(), tostring({}))
     local ok_hash, generated = pcall(md5Hex, seed)
@@ -380,6 +724,91 @@ function SpineSync:getDeviceID()
         self.settings:flush()
     end
     return device_id
+end
+
+-- Auto-registers or updates the "Spine" OPDS catalog in KOReader's settings.
+-- Never touches KOReader's built-in kosync settings.
+function SpineSync:registerOpdsCatalog(force)
+    local opds_url = self:getOpdsURL()
+    if opds_url == "" and force then
+        local srv = self:getServerURL()
+        if isValidHTTPURL(srv) then
+            opds_url = srv .. "/opds"
+        end
+    end
+    if not isValidHTTPURL(opds_url) then
+        return false, "no_opds_url"
+    end
+
+    if not force and self.settings then
+        local last_registered = trim(self.settings:readSetting("opds_registered_url") or "")
+        if last_registered == opds_url then
+            return false, "already_registered"
+        end
+    end
+
+    if not G_reader_settings
+        or type(G_reader_settings.readSetting) ~= "function"
+        or type(G_reader_settings.saveSetting) ~= "function"
+    then
+        return false, "no_reader_settings"
+    end
+
+    local servers = G_reader_settings:readSetting("opds_servers")
+    if type(servers) ~= "table" then
+        servers = {}
+    end
+
+    local updated = false
+    for _, entry in ipairs(servers) do
+        if type(entry) == "table" and entry.title == "Spine" then
+            entry.url = opds_url
+            updated = true
+            break
+        end
+    end
+    if not updated then
+        table.insert(servers, {
+            title = "Spine",
+            url = opds_url,
+        })
+    end
+
+    G_reader_settings:saveSetting("opds_servers", servers)
+    if type(G_reader_settings.flush) == "function" then
+        pcall(G_reader_settings.flush, G_reader_settings)
+    end
+
+    if self.settings then
+        self.settings:saveSetting("opds_url", opds_url)
+        self.settings:saveSetting("opds_registered_url", opds_url)
+        self.settings:flush()
+    end
+
+    return true, updated and "updated" or "added"
+end
+
+function SpineSync:manualRegisterOpdsCatalog()
+    local ok, status = self:registerOpdsCatalog(true)
+    if ok then
+        local msg = status == "updated"
+            and _("Updated Spine OPDS catalog in KOReader.")
+            or _("Added Spine OPDS catalog to KOReader.")
+        UIManager:show(InfoMessage:new{
+            text = msg,
+            timeout = 3,
+        })
+    elseif status == "no_opds_url" then
+        UIManager:show(InfoMessage:new{
+            text = _("Configure your Spine Server URL or OPDS URL first."),
+            timeout = 4,
+        })
+    else
+        UIManager:show(InfoMessage:new{
+            text = _("Could not update KOReader OPDS settings."),
+            timeout = 4,
+        })
+    end
 end
 
 function SpineSync:hasActiveDocument()
@@ -405,6 +834,123 @@ function SpineSync:getDocumentHash()
     return nil
 end
 
+function SpineSync:getDocumentMetadata()
+    if not self:hasActiveDocument() then
+        return nil
+    end
+    local props = nil
+    if type(self.ui.doc_props) == "table" then
+        props = self.ui.doc_props
+    elseif type(self.ui.document.getProps) == "function" then
+        local ok, p = pcall(self.ui.document.getProps, self.ui.document)
+        if ok and type(p) == "table" then
+            props = p
+        end
+    end
+    if not props and self.ui.doc_settings and type(self.ui.doc_settings.readSetting) == "function" then
+        local saved = self.ui.doc_settings:readSetting("doc_props")
+        if type(saved) == "table" then
+            props = saved
+        end
+    end
+    if type(props) ~= "table" then
+        return nil
+    end
+    local title = trim(props.title or "")
+    local authors = trim(props.authors or "")
+    if title == "" and authors == "" then
+        return nil
+    end
+    local meta = {}
+    if title ~= "" then
+        meta.title = title
+    end
+    if authors ~= "" then
+        meta.authors = authors
+    end
+    return meta
+end
+
+function SpineSync:getCurrentProgress()
+    if not self:hasActiveDocument() then
+        return nil, 0
+    end
+    local doc = self.ui.document
+    local has_pages = type(doc.info) == "table" and doc.info.has_pages == true
+    local progress = nil
+    local pct = nil
+
+    if not has_pages and type(doc.getXPointer) == "function" then
+        local ok_xp, xp = pcall(doc.getXPointer, doc)
+        if ok_xp and type(xp) == "string" and xp ~= "" then
+            progress = xp
+        end
+    end
+
+    if not progress then
+        if self.ui.view and type(self.ui.view.state) == "table" and self.ui.view.state.page ~= nil then
+            progress = tostring(self.ui.view.state.page)
+        elseif type(self.ui.getCurrentPage) == "function" then
+            local ok_pg, pg = pcall(self.ui.getCurrentPage, self.ui)
+            if ok_pg and pg ~= nil then
+                progress = tostring(pg)
+            end
+        elseif self.ui.doc_settings and type(self.ui.doc_settings.readSetting) == "function" then
+            local last_xp = self.ui.doc_settings:readSetting("last_xpointer")
+            if type(last_xp) == "string" and last_xp ~= "" then
+                progress = last_xp
+            else
+                local last_pg = self.ui.doc_settings:readSetting("last_page")
+                if last_pg ~= nil then
+                    progress = tostring(last_pg)
+                end
+            end
+        end
+    end
+
+    local total_pages = nil
+    if type(doc.getPageCount) == "function" then
+        local ok_pc, pc = pcall(doc.getPageCount, doc)
+        if ok_pc and tonumber(pc) and tonumber(pc) > 0 then
+            total_pages = tonumber(pc)
+        end
+    end
+
+    if total_pages then
+        if not has_pages and type(progress) == "string" and type(doc.getPageFromXPointer) == "function" then
+            local ok_p, p = pcall(doc.getPageFromXPointer, doc, progress)
+            if ok_p and tonumber(p) then
+                pct = tonumber(p) / total_pages
+            end
+        end
+        if pct == nil and type(self.ui.getCurrentPage) == "function" then
+            local ok_p, p = pcall(self.ui.getCurrentPage, self.ui)
+            if ok_p and tonumber(p) then
+                pct = tonumber(p) / total_pages
+            end
+        end
+        if pct == nil and self.ui.view and type(self.ui.view.state) == "table" and tonumber(self.ui.view.state.page) then
+            pct = tonumber(self.ui.view.state.page) / total_pages
+        end
+    end
+
+    if pct == nil and type(doc.getCurrentPercent) == "function" then
+        local ok_cp, cp = pcall(doc.getCurrentPercent, doc)
+        if ok_cp and tonumber(cp) then
+            pct = tonumber(cp)
+        end
+    end
+
+    if pct == nil and self.ui.doc_settings and type(self.ui.doc_settings.readSetting) == "function" then
+        local saved_pct = self.ui.doc_settings:readSetting("percent_finished")
+        if tonumber(saved_pct) then
+            pct = tonumber(saved_pct)
+        end
+    end
+
+    return progress, clampPercentage(pct or 0)
+end
+
 function SpineSync:isOnline()
     if NetworkMgr and type(NetworkMgr.isOnline) == "function" then
         local ok, online = pcall(NetworkMgr.isOnline, NetworkMgr)
@@ -413,6 +959,32 @@ function SpineSync:isOnline()
         end
     end
     return true
+end
+
+function SpineSync:sleepSeconds(secs)
+    if type(secs) ~= "number" or secs <= 0 then
+        return
+    end
+    if socket and type(socket.sleep) == "function" then
+        pcall(socket.sleep, secs)
+    end
+end
+
+function SpineSync:waitForOnline(max_seconds)
+    max_seconds = max_seconds or WIFI_WAKE_WAIT_SECONDS
+    local interval = WIFI_WAKE_POLL_INTERVAL
+    local max_iters = math.max(1, math.ceil(max_seconds / interval))
+    local deadline = os.time() + max_seconds
+    for _ = 1, max_iters do
+        if self:isOnline() then
+            return true
+        end
+        if os.time() >= deadline then
+            break
+        end
+        self:sleepSeconds(interval)
+    end
+    return self:isOnline()
 end
 
 function SpineSync:httpRequest(method, url, payload, timeout_secs)
@@ -488,6 +1060,77 @@ function SpineSync:httpRequest(method, url, payload, timeout_secs)
     return status_code, decoded, nil
 end
 
+function SpineSync:httpDownloadFile(url, dest_part_path, timeout_secs)
+    if not ltn12 or type(ltn12.sink) ~= "table" or type(ltn12.sink.file) ~= "function" then
+        return nil, "HTTP streaming module unavailable"
+    end
+    local is_https = url:match("^https://") ~= nil
+    local transport = is_https and https or http
+    if not transport or type(transport.request) ~= "function" then
+        return nil, is_https and "HTTPS module unavailable" or "HTTP module unavailable"
+    end
+
+    local fh, open_err = io.open(dest_part_path, "wb")
+    if not fh then
+        return nil, "Failed to open download file: " .. tostring(open_err)
+    end
+
+    local headers = {
+        ["Accept"] = "application/epub+zip, application/octet-stream, */*",
+        ["x-auth-user"] = self:getUsername(),
+        ["x-auth-key"] = self:getAuthKey(),
+        ["User-Agent"] = "SpineSync-KOReader/" .. PLUGIN_VERSION,
+    }
+
+    local timeout = timeout_secs or DOWNLOAD_HTTP_TIMEOUT
+    local prev_timeout = transport.TIMEOUT
+    transport.TIMEOUT = timeout
+
+    if socketutil then
+        if timeout_secs == nil and type(socketutil.set_large_timeout) == "function" then
+            pcall(socketutil.set_large_timeout, socketutil)
+        elseif type(socketutil.set_timeout) == "function" then
+            pcall(socketutil.set_timeout, socketutil, timeout, timeout + 10)
+        end
+    end
+
+    local ok_req, result, status_code = pcall(transport.request, {
+        url = url,
+        method = "GET",
+        headers = headers,
+        sink = ltn12.sink.file(fh),
+    })
+
+    -- ltn12.sink.file closes fh on normal completion; close defensively on error paths.
+    pcall(fh.close, fh)
+
+    if socketutil and type(socketutil.reset_timeout) == "function" then
+        pcall(socketutil.reset_timeout, socketutil)
+    end
+    transport.TIMEOUT = prev_timeout
+
+    if not ok_req then
+        pcall(os.remove, dest_part_path)
+        return nil, tostring(result)
+    end
+    if not result or type(status_code) ~= "number" then
+        pcall(os.remove, dest_part_path)
+        return nil, tostring(status_code or "network error")
+    end
+    if status_code ~= 200 then
+        pcall(os.remove, dest_part_path)
+        return status_code, "Download failed (HTTP " .. tostring(status_code) .. ")"
+    end
+
+    local size = getFileStat(dest_part_path)
+    if not size or size <= 0 then
+        pcall(os.remove, dest_part_path)
+        return status_code, "Downloaded file is empty"
+    end
+
+    return status_code, nil
+end
+
 function SpineSync:addToMainMenu(menu_items)
     menu_items.spine_sync = {
         text = _("Spine Sync"),
@@ -499,16 +1142,65 @@ function SpineSync:addToMainMenu(menu_items)
 end
 
 function SpineSync:buildMenuItems()
+    local shelf_label = self:getSyncShelfDisplayLabel()
     return {
         {
-            text = _("Configure server & credentials"),
-            keep_menu_open = true,
+            text = _("Browse Spine Library"),
             callback = function()
-                self:showConfigDialog()
+                self:showLibraryBrowser()
             end,
         },
         {
-            text = _("Auto-sync on close & suspend"),
+            text = string.format(_("Sync shelf to Kobo now (%s)"), shelf_label),
+            text_func = function()
+                return string.format(_("Sync shelf to Kobo now (%s)"), self:getSyncShelfDisplayLabel())
+            end,
+            callback = function()
+                self:syncShelfToDevice({ interactive = true })
+            end,
+        },
+        {
+            text = _("Sync current book now"),
+            callback = function()
+                self:manualSync()
+            end,
+        },
+        {
+            text = _("Sync all in-progress books now"),
+            callback = function()
+                self:manualSyncInProgressBooks()
+            end,
+        },
+        {
+            text = string.format(_("Choose sync shelf (%s)"), shelf_label),
+            text_func = function()
+                return string.format(_("Choose sync shelf (%s)"), self:getSyncShelfDisplayLabel())
+            end,
+            keep_menu_open = true,
+            callback = function()
+                self:showChooseSyncShelfDialog()
+            end,
+        },
+        {
+            text = _("Auto-sync shelf when Wi-Fi is on"),
+            checked_func = function()
+                return self:isAutoSyncShelfEnabled()
+            end,
+            callback = function()
+                local next_val = not self:isAutoSyncShelfEnabled()
+                self.settings:saveSetting("auto_sync_shelf", next_val)
+                self.settings:flush()
+            end,
+        },
+        {
+            text = _("Set download folder"),
+            keep_menu_open = true,
+            callback = function()
+                self:showDownloadDirDialog()
+            end,
+        },
+        {
+            text = _("Auto-sync when Wi-Fi is on"),
             checked_func = function()
                 return self:isAutoSyncEnabled()
             end,
@@ -519,9 +1211,39 @@ function SpineSync:buildMenuItems()
             end,
         },
         {
-            text = _("Sync current book now"),
+            text = _("Enable Wi-Fi to sync before sleep"),
+            checked_func = function()
+                return self:isEnableWifiOnSleepEnabled()
+            end,
             callback = function()
-                self:manualSync()
+                local next_val = not self:isEnableWifiOnSleepEnabled()
+                self.settings:saveSetting("enable_wifi_on_sleep", next_val)
+                self.settings:flush()
+            end,
+        },
+        {
+            text = _("Auto-apply remote progress"),
+            checked_func = function()
+                return self:isAutoApplyProgressEnabled()
+            end,
+            callback = function()
+                local next_val = not self:isAutoApplyProgressEnabled()
+                self.settings:saveSetting("auto_apply_progress", next_val)
+                self.settings:flush()
+            end,
+        },
+        {
+            text = _("Configure Spine account"),
+            keep_menu_open = true,
+            callback = function()
+                self:showConfigDialog()
+            end,
+        },
+        {
+            text = _("Add/update Spine OPDS catalog"),
+            keep_menu_open = true,
+            callback = function()
+                self:manualRegisterOpdsCatalog()
             end,
         },
         {
@@ -531,6 +1253,13 @@ function SpineSync:buildMenuItems()
                 self:testConnection()
             end,
         },
+        {
+            text = _("Status & diagnostics"),
+            keep_menu_open = true,
+            callback = function()
+                self:showDiagnostics()
+            end,
+        },
     }
 end
 
@@ -538,7 +1267,7 @@ function SpineSync:showConfigDialog()
     local has_key = self:getAuthKey() ~= ""
     local dialog
     dialog = MultiInputDialog:new{
-        title = _("Spine Sync Settings"),
+        title = _("Spine Account Settings"),
         fields = {
             {
                 text = self:getServerURL(),
@@ -552,6 +1281,10 @@ function SpineSync:showConfigDialog()
                 text = "",
                 text_type = "password",
                 hint = has_key and _("Sync password (leave blank to keep current)") or _("Sync password"),
+            },
+            {
+                text = self:getOpdsURL(),
+                hint = _("OPDS catalog URL (optional)"),
             },
         },
         buttons = {
@@ -571,6 +1304,7 @@ function SpineSync:showConfigDialog()
                         local new_url = normalizeServerURL(fields[1] or "")
                         local new_user = trim(fields[2] or "")
                         local new_pass = fields[3] or ""
+                        local new_opds = trim(fields[4] or "")
 
                         if new_url ~= "" and not isValidHTTPURL(new_url) then
                             UIManager:show(InfoMessage:new{
@@ -579,9 +1313,17 @@ function SpineSync:showConfigDialog()
                             })
                             return
                         end
+                        if new_opds ~= "" and not isValidHTTPURL(new_opds) then
+                            UIManager:show(InfoMessage:new{
+                                text = _("OPDS URL must start with http:// or https://"),
+                                timeout = 4,
+                            })
+                            return
+                        end
 
                         self.settings:saveSetting("server_url", new_url)
                         self.settings:saveSetting("username", new_user)
+                        self.settings:saveSetting("opds_url", new_opds)
                         if new_pass ~= "" then
                             local ok_hash, hashed = pcall(md5Hex, new_pass)
                             if not ok_hash or not hashed then
@@ -594,6 +1336,9 @@ function SpineSync:showConfigDialog()
                             self.settings:saveSetting("auth_key", hashed)
                         end
                         self.settings:flush()
+                        if new_opds ~= "" then
+                            self:registerOpdsCatalog(false)
+                        end
                         UIManager:close(dialog)
                         UIManager:show(InfoMessage:new{
                             text = _("Spine Sync settings saved."),
@@ -670,6 +1415,79 @@ function SpineSync:testConnection()
     end)
 end
 
+-- State helpers (progress timestamps, annotation revisions, hash cache, doc keys)
+
+function SpineSync:getProgressTimestamp(doc_hash)
+    local map = self.state:readSetting("progress_ts")
+    if type(map) ~= "table" then
+        return 0
+    end
+    return tonumber(map[doc_hash]) or 0
+end
+
+function SpineSync:saveProgressTimestamp(doc_hash, ts)
+    local map = self.state:readSetting("progress_ts")
+    if type(map) ~= "table" then
+        map = {}
+    end
+    map[doc_hash] = tonumber(ts) or os.time()
+    self.state:saveSetting("progress_ts", map)
+    self.state:flush()
+end
+
+function SpineSync:getAnnotationRevision(doc_hash)
+    local map = self.state:readSetting("annotations_rev")
+    if type(map) ~= "table" then
+        return 0
+    end
+    return tonumber(map[doc_hash]) or 0
+end
+
+function SpineSync:saveAnnotationRevision(doc_hash, rev)
+    local map = self.state:readSetting("annotations_rev")
+    if type(map) ~= "table" then
+        map = {}
+    end
+    map[doc_hash] = tonumber(rev) or 0
+    self.state:saveSetting("annotations_rev", map)
+    self.state:flush()
+end
+
+function SpineSync:getHashCache()
+    local cache = self.state:readSetting("hash_cache")
+    if type(cache) ~= "table" then
+        return {}
+    end
+    return cache
+end
+
+function SpineSync:saveHashCache(cache)
+    local count = 0
+    for _ in pairs(cache) do
+        count = count + 1
+    end
+    if count > MAX_HASH_CACHE_ENTRIES then
+        local entries = {}
+        for k, v in pairs(cache) do
+            table.insert(entries, {
+                key = k,
+                val = v,
+                mtime = (type(v) == "table" and tonumber(v.mtime)) or 0,
+            })
+        end
+        table.sort(entries, function(a, b)
+            return a.mtime > b.mtime
+        end)
+        local pruned = {}
+        for i = 1, math.min(#entries, MAX_HASH_CACHE_ENTRIES) do
+            pruned[entries[i].key] = entries[i].val
+        end
+        cache = pruned
+    end
+    self.state:saveSetting("hash_cache", cache)
+    self.state:flush()
+end
+
 function SpineSync:getDocSyncState(doc_hash)
     local docs = self.state:readSetting("docs")
     if type(docs) ~= "table" then
@@ -697,6 +1515,183 @@ function SpineSync:saveDocSyncState(doc_hash, annotation_keys, bookmark_keys)
     self.state:saveSetting("docs", docs)
     self.state:flush()
 end
+
+-- Built-in Reading Progress Sync
+
+function SpineSync:pushCurrentProgress(opts)
+    opts = opts or {}
+    local doc_hash = self:getDocumentHash()
+    if not doc_hash then
+        return false, "no_document"
+    end
+
+    local progress, percentage = self:getCurrentProgress()
+    if type(progress) ~= "string" or progress == "" then
+        return false, "no_progress"
+    end
+
+    local payload = {
+        document = doc_hash,
+        progress = progress,
+        percentage = percentage,
+        device = self:getDeviceModel(),
+        device_id = self:getDeviceID(),
+    }
+    local metadata = self:getDocumentMetadata()
+    if metadata then
+        payload.metadata = metadata
+    end
+
+    local url = self:getServerURL() .. "/syncs/progress"
+    local status, resp, err = self:httpRequest("PUT", url, payload, opts.timeout or 15)
+    if err then
+        return false, err
+    end
+    if status == 401 or status == 403 then
+        return false, "Authentication failed (HTTP " .. tostring(status) .. ")"
+    end
+    if status ~= 200 or type(resp) ~= "table" then
+        return false, "Progress push failed (HTTP " .. tostring(status) .. ")"
+    end
+
+    local ts = tonumber(resp.timestamp) or os.time()
+    self:saveProgressTimestamp(doc_hash, ts)
+    return true, {
+        timestamp = ts,
+        percentage = percentage,
+        progress = progress,
+    }
+end
+
+function SpineSync:jumpToRemoteProgress(progress, percentage)
+    if not self.ui or type(self.ui.handleEvent) ~= "function" or not Event then
+        return false
+    end
+
+    if type(progress) == "string" and progress:match("^/body/") then
+        local ok = pcall(self.ui.handleEvent, self.ui, Event:new("GotoXPointer", progress))
+        if ok then
+            return true
+        end
+    end
+
+    if self.ui.document and type(self.ui.document.info) == "table" and self.ui.document.info.has_pages then
+        local page_num = tonumber(progress)
+        if page_num and page_num >= 1 then
+            local ok = pcall(self.ui.handleEvent, self.ui, Event:new("GotoPage", math.floor(page_num)))
+            if ok then
+                return true
+            end
+        end
+    end
+
+    if type(percentage) == "number" then
+        local ok = pcall(self.ui.handleEvent, self.ui, Event:new("GotoPercent", clampPercentage(percentage) * 100))
+        return ok
+    end
+
+    return false
+end
+
+function SpineSync:pullCurrentProgress(opts)
+    opts = opts or {}
+    local doc_hash = self:getDocumentHash()
+    if not doc_hash then
+        return false, "no_document"
+    end
+
+    local url = self:getServerURL() .. "/syncs/progress/" .. doc_hash
+    local status, resp, err = self:httpRequest("GET", url, nil, opts.timeout or 15)
+    if err then
+        return false, err
+    end
+    if status == 401 or status == 403 then
+        return false, "Authentication failed (HTTP " .. tostring(status) .. ")"
+    end
+    if status ~= 200 or type(resp) ~= "table" then
+        return false, "Progress pull failed (HTTP " .. tostring(status) .. ")"
+    end
+
+    local remote_progress = type(resp.progress) == "string" and resp.progress or ""
+    local remote_ts = tonumber(resp.timestamp) or 0
+    if remote_progress == "" and resp.percentage == nil then
+        return true, { updated = false, reason = "empty" }
+    end
+
+    local last_ts = self:getProgressTimestamp(doc_hash)
+    if remote_ts <= last_ts then
+        return true, { updated = false, reason = "not_newer" }
+    end
+
+    local remote_pct = clampPercentage(resp.percentage or 0)
+    local local_progress, local_pct = self:getCurrentProgress()
+
+    if isRegressionGuardTriggered(local_pct, remote_pct) then
+        logger.dbg("SpineSync: ignoring remote progress regression to <1% while local >5%")
+        return true, { updated = false, reason = "regression_guard" }
+    end
+
+    local differs = (remote_progress ~= "" and remote_progress ~= (local_progress or ""))
+        or (math.abs(remote_pct - local_pct) >= PROGRESS_DIFF_THRESHOLD)
+
+    if not differs then
+        self:saveProgressTimestamp(doc_hash, remote_ts)
+        return true, { updated = false, reason = "same_position" }
+    end
+
+    local remote_device = (type(resp.device) == "string" and resp.device ~= "")
+        and resp.device or _("another device")
+    local pct_display = math.floor(remote_pct * 100 + 0.5)
+
+    local function applyJump()
+        self:jumpToRemoteProgress(remote_progress, remote_pct)
+        self:saveProgressTimestamp(doc_hash, remote_ts)
+    end
+
+    if self:isAutoApplyProgressEnabled() then
+        applyJump()
+        if not opts.quiet then
+            UIManager:show(InfoMessage:new{
+                text = string.format(_("Synced to %d%% from %s"), pct_display, remote_device),
+                timeout = 2,
+            })
+        end
+        return true, {
+            updated = true,
+            percentage = remote_pct,
+            device = remote_device,
+            timestamp = remote_ts,
+        }
+    end
+
+    if ConfirmBox then
+        UIManager:show(ConfirmBox:new{
+            text = string.format(
+                _("Sync reading progress to %d%% from %s?"),
+                pct_display,
+                remote_device
+            ),
+            ok_text = _("Sync"),
+            cancel_text = _("Keep current"),
+            ok_callback = function()
+                applyJump()
+            end,
+            cancel_callback = function()
+                self:saveProgressTimestamp(doc_hash, remote_ts)
+            end,
+        })
+    end
+
+    return true, {
+        updated = false,
+        prompted = true,
+        percentage = remote_pct,
+        device = remote_device,
+        timestamp = remote_ts,
+    }
+end
+
+-- Highlights & Bookmarks Sync
 
 function SpineSync:getLocalAnnotationsList()
     if self.ui and self.ui.annotation and type(self.ui.annotation.annotations) == "table" then
@@ -1018,6 +2013,9 @@ function SpineSync:syncCurrentDocument(opts)
 
     local final_ann_keys, final_bm_keys = self:collectCurrentKeys(annotations)
     self:saveDocSyncState(doc_hash, final_ann_keys, final_bm_keys)
+    if tonumber(resp.latest_revision) then
+        self:saveAnnotationRevision(doc_hash, tonumber(resp.latest_revision))
+    end
     self._last_sync_by_doc[doc_hash] = os.time()
 
     stats.matched = true
@@ -1025,6 +2023,1480 @@ function SpineSync:syncCurrentDocument(opts)
     stats.uploaded_bookmarks = #local_bm
     return true, stats
 end
+
+-- In-Progress Books Background Sweep
+
+function SpineSync:getFilePartialMD5(filepath, doc_settings, hash_cache)
+    local size, mtime = getFileStat(filepath)
+    if not size then
+        return nil, false
+    end
+
+    local cached = hash_cache[filepath]
+    if type(cached) == "table"
+        and type(cached.hash) == "string"
+        and #cached.hash == 32
+        and cached.size == size
+        and cached.mtime == mtime
+    then
+        return cached.hash, false
+    end
+
+    local digest = nil
+    if util and type(util.partialMD5) == "function" then
+        local ok, d = pcall(util.partialMD5, filepath)
+        if ok and type(d) == "string" and #d == 32 and d:match("^[0-9a-fA-F]+$") then
+            digest = d:lower()
+        end
+    end
+    if not digest and doc_settings and type(doc_settings.readSetting) == "function" then
+        local saved = doc_settings:readSetting("partial_md5_checksum")
+        if type(saved) == "string" and #saved == 32 and saved:match("^[0-9a-fA-F]+$") then
+            digest = saved:lower()
+        end
+    end
+    if not digest then
+        return nil, false
+    end
+
+    hash_cache[filepath] = {
+        size = size,
+        mtime = mtime,
+        hash = digest,
+    }
+    return digest, true
+end
+
+function SpineSync:syncClosedBookAnnotations(filepath, doc_hash, doc_settings, opts)
+    opts = opts or {}
+    if not doc_settings then
+        if not DocSettings or type(DocSettings.open) ~= "function" then
+            return false, "no_docsettings"
+        end
+        local ok_ds, ds = pcall(DocSettings.open, DocSettings, filepath)
+        if not ok_ds or not ds then
+            return false, "open_docsettings_failed"
+        end
+        doc_settings = ds
+    end
+
+    local annotations = doc_settings:readSetting("annotations")
+    if type(annotations) ~= "table" then
+        annotations = {}
+    end
+
+    local doc_state = self:getDocSyncState(doc_hash)
+    local local_ann, local_bm = self:extractLocalPayload(annotations)
+
+    local payload = {
+        device_id = self:getDeviceID(),
+        known_annotation_keys = jsonArrayOrNil(doc_state.annotation_keys),
+        annotations = jsonArrayOrNil(local_ann),
+        known_bookmark_keys = jsonArrayOrNil(doc_state.bookmark_keys),
+        bookmarks = jsonArrayOrNil(local_bm),
+    }
+
+    local url = self:getServerURL() .. "/api/v1/koreader/sync/" .. doc_hash
+    local status, resp, err = self:httpRequest("POST", url, payload, opts.timeout or 10)
+    if err then
+        return false, err
+    end
+    if status == 401 or status == 403 then
+        return false, "Authentication failed (HTTP " .. tostring(status) .. ")"
+    end
+    if status ~= 200 or type(resp) ~= "table" then
+        return false, "Sync failed (HTTP " .. tostring(status) .. ")"
+    end
+
+    if resp.matched == false then
+        return true, { matched = false }
+    end
+
+    local changed, stats = self:applyRemoteChanges(annotations, resp)
+    if changed then
+        doc_settings:saveSetting("annotations", annotations)
+        if type(doc_settings.flush) == "function" then
+            pcall(doc_settings.flush, doc_settings)
+        end
+    end
+
+    local final_ann_keys, final_bm_keys = self:collectCurrentKeys(annotations)
+    self:saveDocSyncState(doc_hash, final_ann_keys, final_bm_keys)
+    if tonumber(resp.latest_revision) then
+        self:saveAnnotationRevision(doc_hash, tonumber(resp.latest_revision))
+    end
+
+    stats.matched = true
+    return true, stats
+end
+
+function SpineSync:syncInProgressBooks(opts)
+    opts = opts or {}
+    if not DocSettings or type(DocSettings.open) ~= "function" then
+        return true, { checked = 0, updated_progress = 0, updated_annotations = 0 }
+    end
+
+    local ok_rh, ReadHistory = pcall(require, "readhistory")
+    if not ok_rh or type(ReadHistory) ~= "table" or type(ReadHistory.hist) ~= "table" then
+        return true, { checked = 0, updated_progress = 0, updated_annotations = 0 }
+    end
+
+    local active_file = self:hasActiveDocument() and self.ui.document.file or nil
+    local hash_cache = self:getHashCache()
+    local hash_cache_dirty = false
+    local seen_files = {}
+    local candidates = {}
+    local doc_hashes = {}
+    local seen_hashes = {}
+
+    for _, entry in ipairs(ReadHistory.hist) do
+        if #candidates >= MAX_IN_PROGRESS_BOOKS then
+            break
+        end
+        local filepath = type(entry) == "table" and entry.file or nil
+        if type(filepath) == "string"
+            and filepath ~= ""
+            and filepath ~= active_file
+            and not seen_files[filepath]
+            and filepath:lower():match("%.epub$")
+        then
+            seen_files[filepath] = true
+            local size = getFileStat(filepath)
+            if size then
+                local ok_ds, ds = pcall(DocSettings.open, DocSettings, filepath)
+                if ok_ds and ds then
+                    local summary = ds:readSetting("summary")
+                    local is_complete = type(summary) == "table" and summary.status == "complete"
+                    if not is_complete then
+                        local hash, cache_updated = self:getFilePartialMD5(filepath, ds, hash_cache)
+                        if cache_updated then
+                            hash_cache_dirty = true
+                        end
+                        if hash and not seen_hashes[hash] then
+                            seen_hashes[hash] = true
+                            table.insert(candidates, {
+                                filepath = filepath,
+                                hash = hash,
+                                doc_settings = ds,
+                            })
+                            table.insert(doc_hashes, hash)
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if hash_cache_dirty then
+        self:saveHashCache(hash_cache)
+    end
+
+    if #candidates == 0 then
+        return true, { checked = 0, updated_progress = 0, updated_annotations = 0 }
+    end
+
+    local url = self:getServerURL() .. "/api/v1/koreader/sync/batch"
+    local payload = {
+        documents = jsonArrayOrNil(doc_hashes),
+    }
+    local status, resp, err = self:httpRequest("POST", url, payload, opts.timeout or 10)
+    if err then
+        return false, err
+    end
+    if status == 401 or status == 403 then
+        return false, "Authentication failed (HTTP " .. tostring(status) .. ")"
+    end
+    if status ~= 200 or type(resp) ~= "table" then
+        return false, "Batch sync failed (HTTP " .. tostring(status) .. ")"
+    end
+
+    local books_by_hash = {}
+    if type(resp.books) == "table" then
+        if #resp.books > 0 then
+            for _, item in ipairs(resp.books) do
+                if type(item) == "table" and type(item.document) == "string" then
+                    books_by_hash[item.document:lower()] = item
+                end
+            end
+        else
+            for k, item in pairs(resp.books) do
+                if type(k) == "string" and type(item) == "table" then
+                    books_by_hash[k:lower()] = item
+                end
+            end
+        end
+    end
+
+    local updated_progress = 0
+    local updated_annotations = 0
+
+    for _, cand in ipairs(candidates) do
+        local remote = books_by_hash[cand.hash]
+        if type(remote) == "table" then
+            local remote_ts = tonumber(remote.timestamp) or 0
+            local remote_progress = type(remote.progress) == "string" and remote.progress or ""
+            local last_ts = self:getProgressTimestamp(cand.hash)
+
+            if remote_ts > last_ts and remote_progress ~= "" then
+                local ds = cand.doc_settings
+                local local_xp = ds:readSetting("last_xpointer")
+                if type(local_xp) ~= "string" then
+                    local_xp = ""
+                end
+                local local_pct = clampPercentage(ds:readSetting("percent_finished") or 0)
+                local has_remote_pct = tonumber(remote.percentage) ~= nil
+                local remote_pct = has_remote_pct and clampPercentage(remote.percentage) or local_pct
+
+                if not (has_remote_pct and isRegressionGuardTriggered(local_pct, remote_pct)) then
+                    local differs = (remote_progress ~= local_xp)
+                        or (has_remote_pct and math.abs(remote_pct - local_pct) >= PROGRESS_DIFF_THRESHOLD)
+                    if differs then
+                        ds:saveSetting("last_xpointer", remote_progress)
+                        if has_remote_pct then
+                            ds:saveSetting("percent_finished", remote_pct)
+                        end
+                        if type(ds.flush) == "function" then
+                            pcall(ds.flush, ds)
+                        end
+                        updated_progress = updated_progress + 1
+                    end
+                    self:saveProgressTimestamp(cand.hash, remote_ts)
+                end
+            end
+
+            local remote_rev = tonumber(remote.latest_revision) or 0
+            local last_rev = self:getAnnotationRevision(cand.hash)
+            if remote_rev > last_rev then
+                local ok_ann, ann_err = self:syncClosedBookAnnotations(
+                    cand.filepath,
+                    cand.hash,
+                    cand.doc_settings,
+                    { timeout = opts.timeout or 10 }
+                )
+                if ok_ann then
+                    self:saveAnnotationRevision(cand.hash, remote_rev)
+                    updated_annotations = updated_annotations + 1
+                else
+                    logger.warn("SpineSync: closed book annotation sync failed:", cand.filepath, ann_err)
+                end
+            end
+        end
+    end
+
+    return true, {
+        checked = #candidates,
+        updated_progress = updated_progress,
+        updated_annotations = updated_annotations,
+    }
+end
+
+-- Local Book Index, Safe Download & Shelf Auto-Sync
+
+function SpineSync:buildLocalBookIndex()
+    local download_dir = self:getDownloadDir()
+    local hash_cache = self:getHashCache()
+    local hash_cache_dirty = false
+    local by_hash = {}
+    local by_filename = {}
+    local indexed_files = {}
+
+    if lfs and type(lfs.dir) == "function" and type(lfs.attributes) == "function" then
+        local ok_attr, mode = pcall(lfs.attributes, download_dir, "mode")
+        if ok_attr and mode == "directory" then
+            local ok_iter, iter, dir_obj, init_var = pcall(lfs.dir, download_dir)
+            if ok_iter and iter then
+                for entry in iter, dir_obj, init_var do
+                    if entry ~= "." and entry ~= ".." and entry:lower():match("%.epub$") then
+                        local filepath = download_dir .. "/" .. entry
+                        local size = getFileStat(filepath)
+                        if size then
+                            indexed_files[filepath] = true
+                            by_filename[entry:lower()] = filepath
+                            local hash, cache_updated = self:getFilePartialMD5(filepath, nil, hash_cache)
+                            if cache_updated then
+                                hash_cache_dirty = true
+                            end
+                            if hash then
+                                by_hash[hash] = filepath
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    local ReadHistory = loadOptionalModule("readhistory")
+    if type(ReadHistory) == "table" and type(ReadHistory.hist) == "table" then
+        for idx, entry in ipairs(ReadHistory.hist) do
+            local filepath = type(entry) == "table" and entry.file or nil
+            if type(filepath) == "string"
+                and filepath ~= ""
+                and not indexed_files[filepath]
+                and filepath:lower():match("%.epub$")
+            then
+                local size = getFileStat(filepath)
+                if size then
+                    indexed_files[filepath] = true
+                    local hash, cache_updated = self:getFilePartialMD5(filepath, nil, hash_cache)
+                    if not hash and DocSettings and type(DocSettings.open) == "function" then
+                        local ok_ds, ds = pcall(DocSettings.open, DocSettings, filepath)
+                        if ok_ds and ds then
+                            hash, cache_updated = self:getFilePartialMD5(filepath, ds, hash_cache)
+                        end
+                    end
+                    if cache_updated then
+                        hash_cache_dirty = true
+                    end
+                    if hash and not by_hash[hash] then
+                        by_hash[hash] = filepath
+                    end
+                end
+            end
+        end
+    end
+
+    if hash_cache_dirty then
+        self:saveHashCache(hash_cache)
+    end
+
+    return {
+        by_hash = by_hash,
+        by_filename = by_filename,
+        download_dir = download_dir,
+    }
+end
+
+function SpineSync:findLocalBook(book, local_index)
+    if type(book) ~= "table" then
+        return nil
+    end
+    local idx = local_index or self:buildLocalBookIndex()
+
+    if type(book.partial_md5) == "string" and book.partial_md5 ~= "" then
+        local md5 = book.partial_md5:lower()
+        local by_h = idx.by_hash and idx.by_hash[md5]
+        if by_h and getFileStat(by_h) then
+            return by_h
+        end
+    end
+
+    local fname = sanitizeFilename(book.file_name, book.id)
+    local by_f = idx.by_filename and idx.by_filename[fname:lower()]
+    if by_f and getFileStat(by_f) then
+        return by_f
+    end
+
+    local download_dir = (idx and idx.download_dir) or self:getDownloadDir()
+    local direct_path = download_dir .. "/" .. fname
+    if getFileStat(direct_path) then
+        if idx and idx.by_filename then
+            idx.by_filename[fname:lower()] = direct_path
+        end
+        return direct_path
+    end
+
+    return nil
+end
+
+function SpineSync:seedDownloadedBookState(dest_path, book, opts)
+    opts = opts or {}
+    if type(dest_path) ~= "string" or dest_path == "" or type(book) ~= "table" then
+        return
+    end
+
+    local ds = nil
+    local has_progress = type(book.progress) == "string" and book.progress ~= ""
+    local pct = tonumber(book.percentage)
+    local has_pct = pct ~= nil and pct > 0
+
+    if (has_progress or has_pct) and DocSettings and type(DocSettings.open) == "function" then
+        local ok_ds, opened = pcall(DocSettings.open, DocSettings, dest_path)
+        if ok_ds and opened then
+            ds = opened
+            local modified = false
+            if has_progress and (book.progress:sub(1, 1) == "/" or book.progress:sub(1, 1) == "#") then
+                ds:saveSetting("last_xpointer", book.progress)
+                modified = true
+            end
+            if has_pct then
+                ds:saveSetting("percent_finished", clampPercentage(pct))
+                modified = true
+            end
+            if modified and type(ds.flush) == "function" then
+                pcall(ds.flush, ds)
+            end
+            if modified
+                and type(book.partial_md5) == "string"
+                and #book.partial_md5 == 32
+                and book.partial_md5:match("^[0-9a-fA-F]+$")
+                and tonumber(book.timestamp)
+                and tonumber(book.timestamp) > 0
+            then
+                self:saveProgressTimestamp(book.partial_md5:lower(), tonumber(book.timestamp))
+            end
+        else
+            logger.warn("SpineSync: could not open DocSettings to seed book:", dest_path, opened)
+        end
+    end
+
+    local latest_rev = tonumber(book.latest_revision) or 0
+    if latest_rev > 0 and type(book.partial_md5) == "string" and book.partial_md5 ~= "" then
+        local ok_ann, ann_err = self:syncClosedBookAnnotations(
+            dest_path,
+            book.partial_md5:lower(),
+            ds,
+            { timeout = opts.ann_timeout or 10 }
+        )
+        if not ok_ann then
+            logger.warn("SpineSync: pre-seed annotation sync failed:", dest_path, ann_err)
+        end
+    end
+end
+
+function SpineSync:downloadBookToDevice(book, local_index, opts)
+    opts = opts or {}
+    if type(book) ~= "table" or type(book.id) ~= "string" or book.id == "" then
+        return nil, false, "Invalid book metadata"
+    end
+
+    local idx = local_index or self:buildLocalBookIndex()
+    local existing = self:findLocalBook(book, idx)
+    if existing then
+        return existing, false, nil
+    end
+
+    local download_dir = (idx and idx.download_dir) or self:getDownloadDir()
+    local ok_dir, dir_err = ensureDir(download_dir)
+    if not ok_dir then
+        return nil, false, "Could not create download folder: " .. tostring(dir_err)
+    end
+
+    local filename = sanitizeFilename(book.file_name, book.id)
+    local dest_path = download_dir .. "/" .. filename
+    if getFileStat(dest_path) then
+        if idx and idx.by_filename then
+            idx.by_filename[filename:lower()] = dest_path
+        end
+        return dest_path, false, nil
+    end
+
+    local part_path = dest_path .. ".part"
+    local url = self:getServerURL() .. "/api/v1/koreader/books/" .. urlEncode(book.id) .. "/download"
+    local dl_status, dl_err = self:httpDownloadFile(url, part_path, opts.timeout)
+    if dl_err or not dl_status then
+        pcall(os.remove, part_path)
+        return nil, false, dl_err or "Download failed"
+    end
+
+    local ok_ren, ren_err = os.rename(part_path, dest_path)
+    if not ok_ren then
+        pcall(os.remove, part_path)
+        return nil, false, "Failed to finalize downloaded file: " .. tostring(ren_err)
+    end
+
+    local hash_cache = self:getHashCache()
+    local computed_hash, cache_updated = self:getFilePartialMD5(dest_path, nil, hash_cache)
+    local server_md5 = (type(book.partial_md5) == "string"
+        and #book.partial_md5 == 32
+        and book.partial_md5:match("^[0-9a-fA-F]+$"))
+        and book.partial_md5:lower() or nil
+
+    if not computed_hash and server_md5 then
+        local size, mtime = getFileStat(dest_path)
+        if size then
+            hash_cache[dest_path] = {
+                size = size,
+                mtime = mtime or 0,
+                hash = server_md5,
+            }
+            cache_updated = true
+            computed_hash = server_md5
+        end
+    end
+    if cache_updated then
+        self:saveHashCache(hash_cache)
+    end
+
+    if idx then
+        idx.by_filename = idx.by_filename or {}
+        idx.by_hash = idx.by_hash or {}
+        idx.by_filename[filename:lower()] = dest_path
+        if computed_hash then
+            idx.by_hash[computed_hash] = dest_path
+        end
+        if server_md5 then
+            idx.by_hash[server_md5] = dest_path
+        end
+    end
+
+    self:seedDownloadedBookState(dest_path, book, opts)
+
+    return dest_path, true, nil
+end
+
+function SpineSync:syncShelfToDevice(opts)
+    opts = opts or {}
+    local interactive = opts.interactive == true
+
+    if self._shelf_sync_in_progress then
+        if interactive then
+            UIManager:show(InfoMessage:new{
+                text = _("Spine shelf sync is already in progress."),
+                timeout = 2,
+            })
+        end
+        return false, "in_progress"
+    end
+
+    if not self:isConfigured() then
+        if interactive then
+            UIManager:show(InfoMessage:new{
+                text = _("Please configure Server URL, Username, and Sync Password first."),
+                timeout = 4,
+            })
+        end
+        return false, "not_configured"
+    end
+
+    -- Strictly never enable Wi-Fi for shelf sync.
+    if not self:isOnline() then
+        if interactive then
+            UIManager:show(InfoMessage:new{
+                text = _("Wi-Fi is off. Connect to Wi-Fi to sync your Spine shelf."),
+                timeout = 3,
+            })
+        end
+        return false, "offline"
+    end
+
+    if not interactive and opts.debounce and opts.debounce > 0 then
+        local now = os.time()
+        if (now - (self._last_shelf_sync_ts or 0)) < opts.debounce then
+            return true, { skipped = true, reason = "debounced" }
+        end
+    end
+
+    self._shelf_sync_in_progress = true
+    local ret_ok, ret_val = false, nil
+
+    local ok_run, run_err = pcall(function()
+        local slug = self:getSyncShelfSlug()
+        local url = self:getServerURL() .. "/api/v1/koreader/shelves/" .. urlEncode(slug)
+        local status, resp, err = self:httpRequest("GET", url, nil, opts.timeout or 15)
+
+        if err then
+            if interactive then
+                UIManager:show(InfoMessage:new{
+                    text = _("Spine shelf sync failed: ") .. tostring(err),
+                    timeout = 4,
+                })
+            else
+                logger.warn("SpineSync: shelf sync failed:", slug, err)
+            end
+            ret_ok, ret_val = false, err
+            return
+        end
+
+        if status == 404 then
+            self._last_shelf_sync_ts = os.time()
+            if interactive then
+                UIManager:show(InfoMessage:new{
+                    text = "Shelf '" .. slug .. "' not found in Spine.\n"
+                        .. "Create a shelf named 'Kobo' in the Spine web UI, or tap 'Choose sync shelf' in the menu.",
+                    timeout = 6,
+                })
+            else
+                logger.info("SpineSync: sync shelf not found in Spine:", slug)
+            end
+            ret_ok, ret_val = false, "not_found"
+            return
+        end
+
+        if status == 401 or status == 403 then
+            if interactive then
+                UIManager:show(InfoMessage:new{
+                    text = _("Authentication failed. Check your username and sync password."),
+                    timeout = 4,
+                })
+            else
+                logger.warn("SpineSync: shelf sync auth failed (HTTP " .. tostring(status) .. ")")
+            end
+            ret_ok, ret_val = false, "Authentication failed (HTTP " .. tostring(status) .. ")"
+            return
+        end
+
+        if status ~= 200 or type(resp) ~= "table" then
+            if interactive then
+                UIManager:show(InfoMessage:new{
+                    text = string.format(_("Spine shelf sync failed (HTTP %s)."), tostring(status)),
+                    timeout = 4,
+                })
+            else
+                logger.warn("SpineSync: shelf sync unexpected status:", status)
+            end
+            ret_ok, ret_val = false, "Shelf sync failed (HTTP " .. tostring(status) .. ")"
+            return
+        end
+
+        local shelf_name = (type(resp.shelf) == "table" and type(resp.shelf.name) == "string" and resp.shelf.name ~= "")
+            and resp.shelf.name or slug
+        local books = type(resp.books) == "table" and resp.books or {}
+        local local_index = self:buildLocalBookIndex()
+
+        local downloaded = 0
+        local already_present = 0
+        local failed = 0
+        local last_err = nil
+
+        for idx, book in ipairs(books) do
+            if not self:isOnline() then
+                failed = failed + 1
+                last_err = "Wi-Fi disconnected"
+                break
+            end
+            local dl_path, did_download, dl_err = self:downloadBookToDevice(book, local_index, {
+                timeout = opts.download_timeout or DOWNLOAD_HTTP_TIMEOUT,
+            })
+            if dl_err or not dl_path then
+                failed = failed + 1
+                last_err = dl_err
+                logger.warn("SpineSync: shelf book download failed:", book.title or book.id, dl_err)
+            elseif did_download then
+                downloaded = downloaded + 1
+            else
+                already_present = already_present + 1
+            end
+        end
+
+        self._last_shelf_sync_ts = os.time()
+
+        local summary = {
+            shelf_name = shelf_name,
+            downloaded = downloaded,
+            already_present = already_present,
+            failed = failed,
+        }
+
+        if interactive then
+            local msg = string.format(
+                _("Spine shelf '%s': downloaded %d new book(s), %d already on device."),
+                shelf_name,
+                downloaded,
+                already_present
+            )
+            if failed > 0 then
+                msg = msg .. string.format(_("\n%d failed (%s)."), failed, tostring(last_err or "error"))
+            end
+            UIManager:show(InfoMessage:new{
+                text = msg,
+                timeout = failed > 0 and 5 or 3,
+            })
+        elseif downloaded > 0 then
+            UIManager:show(InfoMessage:new{
+                text = string.format(_("Spine: downloaded %d new book(s) from '%s'."), downloaded, shelf_name),
+                timeout = 2,
+            })
+        end
+
+        ret_ok, ret_val = true, summary
+    end)
+
+    self._shelf_sync_in_progress = false
+
+    if not ok_run then
+        logger.warn("SpineSync: unexpected error during shelf sync:", run_err)
+        if interactive then
+            UIManager:show(InfoMessage:new{
+                text = _("Spine shelf sync error: ") .. tostring(run_err),
+                timeout = 4,
+            })
+        end
+        return false, run_err
+    end
+
+    return ret_ok, ret_val
+end
+
+function SpineSync:showManualSyncShelfDialog()
+    local InputDialog = loadOptionalModule("ui/widget/inputdialog")
+    if not InputDialog then
+        UIManager:show(InfoMessage:new{
+            text = _("Input dialog is unavailable."),
+            timeout = 3,
+        })
+        return
+    end
+    local dialog
+    dialog = InputDialog:new{
+        title = _("Sync Shelf Slug or ID"),
+        input = self:getSyncShelfSlug(),
+        input_hint = _("e.g. kobo"),
+        buttons = {
+            {
+                {
+                    text = _("Cancel"),
+                    id = "close",
+                    callback = function()
+                        UIManager:close(dialog)
+                    end,
+                },
+                {
+                    text = _("Save"),
+                    is_enter_default = true,
+                    callback = function()
+                        local val = trim(dialog:getInputText() or "")
+                        if val == "" then
+                            val = DEFAULT_SYNC_SHELF_SLUG
+                        end
+                        self.settings:saveSetting("sync_shelf_slug", val)
+                        self.settings:saveSetting("sync_shelf_label", val)
+                        self.settings:flush()
+                        UIManager:close(dialog)
+                        UIManager:show(InfoMessage:new{
+                            text = string.format(_("Sync shelf set to '%s'."), val),
+                            timeout = 2,
+                        })
+                    end,
+                },
+            },
+        },
+    }
+    UIManager:show(dialog)
+    if type(dialog.onShowKeyboard) == "function" then
+        dialog:onShowKeyboard()
+    end
+end
+
+function SpineSync:showChooseSyncShelfDialog()
+    if not self:isConfigured() or not self:isOnline() then
+        self:showManualSyncShelfDialog()
+        return
+    end
+
+    local Menu = loadOptionalModule("ui/widget/menu")
+    if not Menu then
+        self:showManualSyncShelfDialog()
+        return
+    end
+
+    local url = self:getServerURL() .. "/api/v1/koreader/shelves"
+    local status, resp, err = self:httpRequest("GET", url, nil, 15)
+    if err or status ~= 200 or type(resp) ~= "table" or type(resp.shelves) ~= "table" then
+        self:showManualSyncShelfDialog()
+        return
+    end
+
+    local shelves = resp.shelves
+    local slug_counts = {}
+    for idx, sh in ipairs(shelves) do
+        if type(sh) == "table" and type(sh.slug) == "string" and sh.slug ~= "" then
+            slug_counts[sh.slug] = (slug_counts[sh.slug] or 0) + 1
+        end
+    end
+
+    local picker_menu
+    local items = {}
+    for idx, sh in ipairs(shelves) do
+        if type(sh) == "table" then
+            local name = trim(sh.name or sh.slug or sh.id or "")
+            local slug = trim(sh.slug or "")
+            local sh_id = trim(sh.id or "")
+            local is_shared = sh.is_shared == true
+            local label = is_shared and (name .. " (shared)") or name
+            local target = slug
+            if (is_shared and slug ~= "" and (slug_counts[slug] or 0) > 1) or target == "" then
+                target = sh_id
+            end
+            local count = tonumber(sh.book_count) or 0
+            if target ~= "" then
+                table.insert(items, {
+                    text = label,
+                    mandatory = string.format(_("%d book(s)"), count),
+                    callback = function()
+                        self.settings:saveSetting("sync_shelf_slug", target)
+                        self.settings:saveSetting("sync_shelf_label", is_shared and label or (slug ~= "" and slug or label))
+                        self.settings:flush()
+                        if picker_menu then
+                            pcall(UIManager.close, UIManager, picker_menu)
+                        end
+                        UIManager:show(InfoMessage:new{
+                            text = string.format(_("Sync shelf set to '%s'."), label),
+                            timeout = 2,
+                        })
+                    end,
+                })
+            end
+        end
+    end
+
+    table.insert(items, {
+        text = _("Enter shelf slug manually..."),
+        callback = function()
+            if picker_menu then
+                pcall(UIManager.close, UIManager, picker_menu)
+            end
+            self:showManualSyncShelfDialog()
+        end,
+    })
+
+    picker_menu = Menu:new{
+        title = _("Choose Sync Shelf"),
+        item_table = items,
+        is_borderless = true,
+        is_popout = false,
+        covers_fullscreen = true,
+        close_callback = function()
+            UIManager:close(picker_menu)
+        end,
+    }
+    UIManager:show(picker_menu)
+end
+
+function SpineSync:showDownloadDirDialog()
+    local InputDialog = loadOptionalModule("ui/widget/inputdialog")
+    if not InputDialog then
+        UIManager:show(InfoMessage:new{
+            text = _("Input dialog is unavailable."),
+            timeout = 3,
+        })
+        return
+    end
+    local dialog
+    dialog = InputDialog:new{
+        title = _("Spine Download Folder"),
+        input = self:getDownloadDir(),
+        input_hint = getDefaultDownloadDir(),
+        buttons = {
+            {
+                {
+                    text = _("Cancel"),
+                    id = "close",
+                    callback = function()
+                        UIManager:close(dialog)
+                    end,
+                },
+                {
+                    text = _("Save"),
+                    is_enter_default = true,
+                    callback = function()
+                        local dir = normalizeDirPath(dialog:getInputText() or "")
+                        if dir == "" then
+                            dir = getDefaultDownloadDir()
+                        end
+                        self.settings:saveSetting("download_dir", dir)
+                        self.settings:flush()
+                        UIManager:close(dialog)
+                        UIManager:show(InfoMessage:new{
+                            text = string.format(_("Download folder set to:\n%s"), dir),
+                            timeout = 3,
+                        })
+                    end,
+                },
+            },
+        },
+    }
+    UIManager:show(dialog)
+    if type(dialog.onShowKeyboard) == "function" then
+        dialog:onShowKeyboard()
+    end
+end
+
+-- Direct In-Plugin Library Browser
+
+function SpineSync:closeBrowserMenus()
+    if type(self._browser_menus) ~= "table" then
+        self._browser_menus = {}
+        return
+    end
+    for i = #self._browser_menus, 1, -1 do
+        local m = self._browser_menus[i]
+        self._browser_menus[i] = nil
+        if m then
+            pcall(UIManager.close, UIManager, m)
+        end
+    end
+end
+
+function SpineSync:openBookInReader(filepath)
+    if type(filepath) ~= "string" or filepath == "" then
+        return false
+    end
+    self:closeBrowserMenus()
+    local ReaderUI = loadOptionalModule("apps/reader/readerui")
+    if not ReaderUI or type(ReaderUI.showReader) ~= "function" then
+        UIManager:show(InfoMessage:new{
+            text = _("Book downloaded, but ReaderUI is unavailable:\n") .. filepath,
+            timeout = 4,
+        })
+        return false
+    end
+    local ok, err = pcall(ReaderUI.showReader, ReaderUI, filepath)
+    if not ok then
+        logger.warn("SpineSync: ReaderUI:showReader failed:", err)
+        UIManager:show(InfoMessage:new{
+            text = _("Could not open book: ") .. tostring(err),
+            timeout = 4,
+        })
+        return false
+    end
+    return true
+end
+
+function SpineSync:showBrowserMenu(title, items)
+    local Menu = loadOptionalModule("ui/widget/menu")
+    if not Menu then
+        UIManager:show(InfoMessage:new{
+            text = _("KOReader Menu widget is unavailable."),
+            timeout = 3,
+        })
+        return nil
+    end
+
+    self._browser_menus = self._browser_menus or {}
+    local menu
+    menu = Menu:new{
+        title = title,
+        item_table = items,
+        is_borderless = true,
+        is_popout = false,
+        covers_fullscreen = true,
+        close_callback = function()
+            for i = #self._browser_menus, 1, -1 do
+                if self._browser_menus[i] == menu then
+                    table.remove(self._browser_menus, i)
+                    break
+                end
+            end
+            UIManager:close(menu)
+        end,
+    }
+    table.insert(self._browser_menus, menu)
+    UIManager:show(menu)
+    return menu
+end
+
+function SpineSync:formatBookRowText(book)
+    local title = trim(book.title or "")
+    if title == "" then
+        title = trim(book.file_name or book.id or _("Untitled"))
+    end
+    local series = trim(book.series_name or "")
+    local series_part = ""
+    if series ~= "" then
+        local idx = tonumber(book.series_index)
+        if idx then
+            series_part = string.format(" (%s #%s)", series, tostring(book.series_index))
+        else
+            series_part = string.format(" (%s)", series)
+        end
+    end
+    local authors = trim(book.authors_text or "")
+    if authors ~= "" then
+        return title .. series_part .. " — " .. authors
+    end
+    return title .. series_part
+end
+
+function SpineSync:formatBookRowMandatory(book, local_index)
+    local on_device = self:findLocalBook(book, local_index) ~= nil
+    local pct = tonumber(book.percentage)
+    local pct_str = nil
+    if pct and pct > 0 then
+        pct_str = string.format("%d%%", math.floor(clampPercentage(pct) * 100 + 0.5))
+    end
+    if on_device and pct_str then
+        return "[On device] " .. pct_str
+    elseif on_device then
+        return "[On device]"
+    elseif pct_str then
+        return pct_str
+    end
+    return ""
+end
+
+function SpineSync:handleBookTap(book, local_index)
+    local existing = self:findLocalBook(book, local_index)
+    if existing then
+        self:openBookInReader(existing)
+        return
+    end
+    if not self:isOnline() then
+        UIManager:show(InfoMessage:new{
+            text = _("Wi-Fi is off. Connect to Wi-Fi to download this book."),
+            timeout = 3,
+        })
+        return
+    end
+    local dest_path, did_dl, dl_err = self:downloadBookToDevice(book, local_index)
+    if dl_err or not dest_path then
+        UIManager:show(InfoMessage:new{
+            text = _("Download failed: ") .. tostring(dl_err or "unknown error"),
+            timeout = 4,
+        })
+        return
+    end
+    local _unused_dl = did_dl
+    self:openBookInReader(dest_path)
+end
+
+function SpineSync:handleBookHold(book, local_index, row_item, menu_holder)
+    local existing = self:findLocalBook(book, local_index)
+    local lines = { self:formatBookRowText(book) }
+    local size_str = formatFileSize(book.size_bytes)
+    if size_str ~= "" then
+        table.insert(lines, _("Size: ") .. size_str)
+    end
+    if type(book.status) == "string" and book.status ~= "" then
+        local status_line = _("Status: ") .. book.status
+        local pct = tonumber(book.percentage)
+        if pct and pct > 0 then
+            status_line = status_line .. string.format(" (%d%%)", math.floor(clampPercentage(pct) * 100 + 0.5))
+        end
+        table.insert(lines, status_line)
+    end
+    if existing then
+        table.insert(lines, _("Already on device: ") .. getBasename(existing))
+    end
+
+    if not ConfirmBox then
+        UIManager:show(InfoMessage:new{
+            text = table.concat(lines, "\n"),
+            timeout = 4,
+        })
+        return
+    end
+
+    if existing then
+        UIManager:show(ConfirmBox:new{
+            text = table.concat(lines, "\n"),
+            ok_text = _("Open"),
+            cancel_text = _("Close"),
+            ok_callback = function()
+                self:openBookInReader(existing)
+            end,
+        })
+        return
+    end
+
+    UIManager:show(ConfirmBox:new{
+        text = table.concat(lines, "\n"),
+        ok_text = _("Download & Open"),
+        cancel_text = _("Download only"),
+        ok_callback = function()
+            self:handleBookTap(book, local_index)
+        end,
+        cancel_callback = function()
+            if not self:isOnline() then
+                UIManager:show(InfoMessage:new{
+                    text = _("Wi-Fi is off. Connect to Wi-Fi to download this book."),
+                    timeout = 3,
+                })
+                return
+            end
+            local dest_path, did_download, dl_err = self:downloadBookToDevice(book, local_index)
+            if dl_err or not dest_path then
+                UIManager:show(InfoMessage:new{
+                    text = _("Download failed: ") .. tostring(dl_err or "unknown error"),
+                    timeout = 4,
+                })
+                return
+            end
+            if row_item then
+                row_item.mandatory = self:formatBookRowMandatory(book, local_index)
+            end
+            if menu_holder and menu_holder.menu and type(menu_holder.menu.updateItems) == "function" then
+                pcall(menu_holder.menu.updateItems, menu_holder.menu)
+            end
+            UIManager:show(InfoMessage:new{
+                text = did_download and _("Downloaded to device.") or _("Book is already on device."),
+                timeout = 2,
+            })
+        end,
+    })
+end
+
+function SpineSync:buildBookMenuItems(books, total, local_index, opts, menu_holder)
+    opts = opts or {}
+    local items = {}
+    for idx, book in ipairs(books) do
+        if type(book) == "table" then
+            local row_item
+            row_item = {
+                text = self:formatBookRowText(book),
+                mandatory = self:formatBookRowMandatory(book, local_index),
+                callback = function()
+                    self:handleBookTap(book, local_index)
+                end,
+                hold_callback = function()
+                    self:handleBookHold(book, local_index, row_item, menu_holder)
+                end,
+            }
+            table.insert(items, row_item)
+        end
+    end
+
+    local offset = tonumber(opts.offset) or 0
+    local page_count = tonumber(opts.page_count) or #books
+    local limit = tonumber(opts.limit) or BROWSER_PAGE_LIMIT
+    if opts.query_opts and type(total) == "number" and total > (offset + page_count) and page_count > 0 then
+        local loaded = offset + page_count
+        table.insert(items, {
+            text = string.format(_("Load next page... (%d of %d)"), loaded, total),
+            callback = function()
+                local next_query = {
+                    status = opts.query_opts.status,
+                    sort = opts.query_opts.sort,
+                    q = opts.query_opts.q,
+                    limit = limit,
+                    offset = offset + limit,
+                }
+                self:fetchAndShowBooks(opts.title or _("Spine Library"), next_query, menu_holder and menu_holder.menu, books)
+            end,
+        })
+    end
+
+    return items
+end
+
+function SpineSync:fetchAndShowBooks(title, query_opts, existing_menu, prev_books)
+    query_opts = query_opts or {}
+    if not self:isOnline() then
+        UIManager:show(InfoMessage:new{
+            text = _("Wi-Fi is off. Connect to Wi-Fi to browse your Spine library."),
+            timeout = 3,
+        })
+        return nil
+    end
+
+    local limit = tonumber(query_opts.limit) or BROWSER_PAGE_LIMIT
+    local offset = tonumber(query_opts.offset) or 0
+    local params = {}
+    if type(query_opts.q) == "string" and query_opts.q ~= "" then
+        table.insert(params, "q=" .. urlEncode(query_opts.q))
+    end
+    if type(query_opts.status) == "string" and query_opts.status ~= "" then
+        table.insert(params, "status=" .. urlEncode(query_opts.status))
+    end
+    if type(query_opts.sort) == "string" and query_opts.sort ~= "" then
+        table.insert(params, "sort=" .. urlEncode(query_opts.sort))
+    end
+    table.insert(params, "limit=" .. tostring(limit))
+    table.insert(params, "offset=" .. tostring(offset))
+
+    local url = self:getServerURL() .. "/api/v1/koreader/books?" .. table.concat(params, "&")
+    local status, resp, err = self:httpRequest("GET", url, nil, 15)
+    if err then
+        UIManager:show(InfoMessage:new{
+            text = _("Failed to load books: ") .. tostring(err),
+            timeout = 4,
+        })
+        return nil
+    end
+    if status == 401 or status == 403 then
+        UIManager:show(InfoMessage:new{
+            text = _("Authentication failed. Check your username and sync password."),
+            timeout = 4,
+        })
+        return nil
+    end
+    if status ~= 200 or type(resp) ~= "table" then
+        UIManager:show(InfoMessage:new{
+            text = string.format(_("Failed to load books (HTTP %s)."), tostring(status)),
+            timeout = 4,
+        })
+        return nil
+    end
+
+    local page_books = type(resp.books) == "table" and resp.books or {}
+    local total = tonumber(resp.total) or #page_books
+
+    local all_books = {}
+    if type(prev_books) == "table" then
+        for idx, b in ipairs(prev_books) do
+            table.insert(all_books, b)
+        end
+    end
+    local first_new_idx = #all_books + 1
+    for idx, b in ipairs(page_books) do
+        table.insert(all_books, b)
+    end
+
+    if #all_books == 0 then
+        UIManager:show(InfoMessage:new{
+            text = _("No books found."),
+            timeout = 3,
+        })
+        return nil
+    end
+
+    local local_index = self:buildLocalBookIndex()
+    local menu_holder = { menu = existing_menu }
+    local items = self:buildBookMenuItems(all_books, total, local_index, {
+        title = title,
+        offset = offset,
+        page_count = #page_books,
+        limit = limit,
+        query_opts = query_opts,
+    }, menu_holder)
+
+    if existing_menu and type(existing_menu.switchItemTable) == "function" then
+        existing_menu:switchItemTable(title, items, first_new_idx)
+        return existing_menu
+    end
+
+    local menu = self:showBrowserMenu(title, items)
+    menu_holder.menu = menu
+    return menu
+end
+
+function SpineSync:fetchAndShowShelfBooks(shelf)
+    if type(shelf) ~= "table" then
+        return nil
+    end
+    if not self:isOnline() then
+        UIManager:show(InfoMessage:new{
+            text = _("Wi-Fi is off. Connect to Wi-Fi to browse your Spine library."),
+            timeout = 3,
+        })
+        return nil
+    end
+
+    local shelf_key = trim(shelf.id or shelf.slug or "")
+    if shelf_key == "" then
+        return nil
+    end
+
+    local url = self:getServerURL() .. "/api/v1/koreader/shelves/" .. urlEncode(shelf_key)
+    local status, resp, err = self:httpRequest("GET", url, nil, 15)
+    if err then
+        UIManager:show(InfoMessage:new{
+            text = _("Failed to load shelf: ") .. tostring(err),
+            timeout = 4,
+        })
+        return nil
+    end
+    if status ~= 200 or type(resp) ~= "table" then
+        UIManager:show(InfoMessage:new{
+            text = string.format(_("Failed to load shelf (HTTP %s)."), tostring(status)),
+            timeout = 4,
+        })
+        return nil
+    end
+
+    local books = type(resp.books) == "table" and resp.books or {}
+    if #books == 0 then
+        UIManager:show(InfoMessage:new{
+            text = _("This shelf is empty."),
+            timeout = 3,
+        })
+        return nil
+    end
+
+    local title = trim(shelf.name or (type(resp.shelf) == "table" and resp.shelf.name) or shelf_key)
+    local local_index = self:buildLocalBookIndex()
+    local menu_holder = { menu = nil }
+    local items = self:buildBookMenuItems(books, #books, local_index, {
+        title = title,
+        offset = 0,
+        page_count = #books,
+    }, menu_holder)
+
+    local menu = self:showBrowserMenu(title, items)
+    menu_holder.menu = menu
+    return menu
+end
+
+function SpineSync:fetchAndShowShelves()
+    if not self:isOnline() then
+        UIManager:show(InfoMessage:new{
+            text = _("Wi-Fi is off. Connect to Wi-Fi to browse your Spine library."),
+            timeout = 3,
+        })
+        return nil
+    end
+
+    local url = self:getServerURL() .. "/api/v1/koreader/shelves"
+    local status, resp, err = self:httpRequest("GET", url, nil, 15)
+    if err then
+        UIManager:show(InfoMessage:new{
+            text = _("Failed to load shelves: ") .. tostring(err),
+            timeout = 4,
+        })
+        return nil
+    end
+    if status == 401 or status == 403 then
+        UIManager:show(InfoMessage:new{
+            text = _("Authentication failed. Check your username and sync password."),
+            timeout = 4,
+        })
+        return nil
+    end
+    if status ~= 200 or type(resp) ~= "table" then
+        UIManager:show(InfoMessage:new{
+            text = string.format(_("Failed to load shelves (HTTP %s)."), tostring(status)),
+            timeout = 4,
+        })
+        return nil
+    end
+
+    local shelves = type(resp.shelves) == "table" and resp.shelves or {}
+    if #shelves == 0 then
+        UIManager:show(InfoMessage:new{
+            text = _("No shelves found in Spine."),
+            timeout = 3,
+        })
+        return nil
+    end
+
+    local items = {}
+    for idx, sh in ipairs(shelves) do
+        if type(sh) == "table" then
+            local name = trim(sh.name or sh.slug or sh.id or _("Untitled Shelf"))
+            local label = (sh.is_shared == true) and (name .. " (shared)") or name
+            local count = tonumber(sh.book_count) or 0
+            table.insert(items, {
+                text = label,
+                mandatory = string.format(_("%d book(s)"), count),
+                callback = function()
+                    self:fetchAndShowShelfBooks(sh)
+                end,
+            })
+        end
+    end
+
+    return self:showBrowserMenu(_("Spine Shelves"), items)
+end
+
+function SpineSync:showSearchDialog()
+    local InputDialog = loadOptionalModule("ui/widget/inputdialog")
+    if not InputDialog then
+        UIManager:show(InfoMessage:new{
+            text = _("Input dialog is unavailable."),
+            timeout = 3,
+        })
+        return nil
+    end
+    local dialog
+    dialog = InputDialog:new{
+        title = _("Search Spine Library"),
+        input = "",
+        input_hint = _("Title, author, or series"),
+        buttons = {
+            {
+                {
+                    text = _("Cancel"),
+                    id = "close",
+                    callback = function()
+                        UIManager:close(dialog)
+                    end,
+                },
+                {
+                    text = _("Search"),
+                    is_enter_default = true,
+                    callback = function()
+                        local query = trim(dialog:getInputText() or "")
+                        UIManager:close(dialog)
+                        if query == "" then
+                            return
+                        end
+                        self:fetchAndShowBooks(_("Search: ") .. query, {
+                            q = query,
+                            limit = BROWSER_PAGE_LIMIT,
+                            offset = 0,
+                        })
+                    end,
+                },
+            },
+        },
+    }
+    UIManager:show(dialog)
+    if type(dialog.onShowKeyboard) == "function" then
+        dialog:onShowKeyboard()
+    end
+    return dialog
+end
+
+function SpineSync:showLibraryBrowser()
+    if not self:isConfigured() then
+        UIManager:show(InfoMessage:new{
+            text = _("Please configure Server URL, Username, and Sync Password first."),
+            timeout = 4,
+        })
+        return nil
+    end
+    if not self:isOnline() then
+        UIManager:show(InfoMessage:new{
+            text = _("Wi-Fi is off. Connect to Wi-Fi to browse your Spine library."),
+            timeout = 3,
+        })
+        return nil
+    end
+
+    local items = {
+        {
+            text = _("Currently Reading"),
+            callback = function()
+                self:fetchAndShowBooks(_("Currently Reading"), {
+                    status = "reading",
+                    limit = BROWSER_PAGE_LIMIT,
+                    offset = 0,
+                })
+            end,
+        },
+        {
+            text = _("My Shelves"),
+            callback = function()
+                self:fetchAndShowShelves()
+            end,
+        },
+        {
+            text = _("Recently Added"),
+            callback = function()
+                self:fetchAndShowBooks(_("Recently Added"), {
+                    sort = "recent",
+                    limit = BROWSER_PAGE_LIMIT,
+                    offset = 0,
+                })
+            end,
+        },
+        {
+            text = _("Search Spine..."),
+            callback = function()
+                self:showSearchDialog()
+            end,
+        },
+    }
+
+    return self:showBrowserMenu(_("Spine Library"), items)
+end
+
+function SpineSync:showDiagnostics()
+    local local_index = self:buildLocalBookIndex()
+    local local_count = 0
+    for k in pairs(local_index.by_filename or {}) do
+        if k then
+            local_count = local_count + 1
+        end
+    end
+    local lines = {
+        "Spine Sync v" .. PLUGIN_VERSION,
+        "Server: " .. (self:getServerURL() ~= "" and self:getServerURL() or "(not set)"),
+        "User: " .. (self:getUsername() ~= "" and self:getUsername() or "(not set)"),
+        "Online: " .. (self:isOnline() and "yes" or "no"),
+        "Sync shelf: " .. self:getSyncShelfDisplayLabel() .. " (" .. self:getSyncShelfSlug() .. ")",
+        "Auto-sync shelf: " .. (self:isAutoSyncShelfEnabled() and "on" or "off"),
+        "Download folder: " .. self:getDownloadDir(),
+        "Downloaded EPUBs in folder: " .. tostring(local_count),
+        "Wi-Fi on sleep: " .. (self:isEnableWifiOnSleepEnabled() and "on (opt-in)" or "off"),
+    }
+    UIManager:show(InfoMessage:new{
+        text = table.concat(lines, "\n"),
+        timeout = 8,
+    })
+end
+
+-- Reading Sessions Sync
 
 function SpineSync:getSentSessionsMap()
     local sent = self.state:readSetting("sent_sessions")
@@ -1244,6 +3716,8 @@ function SpineSync:pushReadingSessions(opts)
     return true, total_accepted
 end
 
+-- Manual Actions
+
 function SpineSync:manualSync()
     if not self:isConfigured() then
         UIManager:show(InfoMessage:new{
@@ -1267,10 +3741,35 @@ function SpineSync:manualSync()
             local had_error = false
 
             if self:hasActiveDocument() then
+                local ok_pull, pull_res = self:pullCurrentProgress({ timeout = 15, quiet = true })
+                if not ok_pull and pull_res ~= "no_document" then
+                    had_error = true
+                    table.insert(lines, _("Progress pull failed: ") .. tostring(pull_res))
+                elseif type(pull_res) == "table" and pull_res.updated then
+                    table.insert(lines, string.format(
+                        _("Progress synced to %d%% from %s."),
+                        math.floor((pull_res.percentage or 0) * 100 + 0.5),
+                        tostring(pull_res.device or _("another device"))
+                    ))
+                elseif type(pull_res) == "table" and pull_res.prompted then
+                    table.insert(lines, _("Remote progress available (confirm to jump)."))
+                else
+                    local ok_push, push_res = self:pushCurrentProgress({ timeout = 15 })
+                    if not ok_push and push_res ~= "no_document" and push_res ~= "no_progress" then
+                        had_error = true
+                        table.insert(lines, _("Progress push failed: ") .. tostring(push_res))
+                    elseif ok_push and type(push_res) == "table" then
+                        table.insert(lines, string.format(
+                            _("Progress pushed (%d%%)."),
+                            math.floor((push_res.percentage or 0) * 100 + 0.5)
+                        ))
+                    end
+                end
+
                 local ok_doc, doc_res = self:syncCurrentDocument({ timeout = 15, closing = false })
                 if not ok_doc then
                     had_error = true
-                    table.insert(lines, _("Book sync failed: ") .. tostring(doc_res))
+                    table.insert(lines, _("Highlights sync failed: ") .. tostring(doc_res))
                 elseif type(doc_res) == "table" and doc_res.matched == false then
                     table.insert(lines, _("Book not matched in Spine library yet."))
                 elseif type(doc_res) == "table" then
@@ -1313,7 +3812,97 @@ function SpineSync:manualSync()
     end)
 end
 
-function SpineSync:runSilentSync(reason, opts)
+function SpineSync:manualSyncInProgressBooks()
+    if not self:isConfigured() then
+        UIManager:show(InfoMessage:new{
+            text = _("Please configure Server URL, Username, and Sync Password first."),
+            timeout = 4,
+        })
+        return
+    end
+    if self._sync_in_progress then
+        UIManager:show(InfoMessage:new{
+            text = _("Spine sync is already in progress."),
+            timeout = 2,
+        })
+        return
+    end
+
+    self:runWithNetwork(function()
+        self._sync_in_progress = true
+        local ok_all, run_err = pcall(function()
+            local ok_sweep, res = self:syncInProgressBooks({ timeout = 15 })
+            if not ok_sweep then
+                UIManager:show(InfoMessage:new{
+                    text = _("In-progress books sync failed: ") .. tostring(res),
+                    timeout = 4,
+                })
+                return
+            end
+            UIManager:show(InfoMessage:new{
+                text = string.format(
+                    _("Checked %d in-progress book(s): %d progress updated, %d annotations synced."),
+                    res.checked or 0,
+                    res.updated_progress or 0,
+                    res.updated_annotations or 0
+                ),
+                timeout = 3,
+            })
+        end)
+        self._sync_in_progress = false
+
+        if not ok_all then
+            logger.warn("SpineSync: manual in-progress sync error:", run_err)
+            UIManager:show(InfoMessage:new{
+                text = _("Spine sync error: ") .. tostring(run_err),
+                timeout = 4,
+            })
+        end
+    end)
+end
+
+-- Background & Lifecycle Sync Helpers
+
+function SpineSync:cancelScheduledTasks()
+    if self._pending_net_task then
+        pcall(UIManager.unschedule, UIManager, self._pending_net_task)
+        self._pending_net_task = nil
+    end
+    if self._pending_resume_task then
+        pcall(UIManager.unschedule, UIManager, self._pending_resume_task)
+        self._pending_resume_task = nil
+    end
+end
+
+function SpineSync:pushActiveAndSessions(reason, opts)
+    opts = opts or {}
+    local timeout = opts.timeout or SUSPEND_HTTP_TIMEOUT
+
+    if self:hasActiveDocument() then
+        local ok_prog, prog_err = self:pushCurrentProgress({ timeout = timeout })
+        if not ok_prog and prog_err ~= "no_document" and prog_err ~= "no_progress" then
+            logger.warn("SpineSync: progress push failed (" .. tostring(reason) .. "):", prog_err)
+        end
+
+        local ok_doc, doc_err = self:syncCurrentDocument({
+            timeout = timeout,
+            closing = opts.closing == true,
+        })
+        if not ok_doc and doc_err ~= "no_document" then
+            logger.warn("SpineSync: book sync failed (" .. tostring(reason) .. "):", doc_err)
+        end
+    end
+
+    local ok_sess, sess_err = self:pushReadingSessions({
+        timeout = timeout,
+        max_batches = opts.max_batches or 2,
+    })
+    if not ok_sess then
+        logger.warn("SpineSync: session upload failed (" .. tostring(reason) .. "):", sess_err)
+    end
+end
+
+function SpineSync:pullActiveAndSweep(reason, opts)
     opts = opts or {}
     if not self:isAutoSyncEnabled() or not self:isConfigured() then
         return
@@ -1322,76 +3911,98 @@ function SpineSync:runSilentSync(reason, opts)
         return
     end
     if not self:isOnline() then
-        logger.dbg("SpineSync: offline, skipping silent sync:", reason)
+        logger.dbg("SpineSync: offline, skipping pull (" .. tostring(reason) .. ")")
         return
     end
 
     local now = os.time()
     local debounce = opts.debounce or AUTO_SYNC_DEBOUNCE_SECONDS
-    if opts.closing then
-        local doc_hash = self:getDocumentHash()
-        if doc_hash and (now - (self._last_sync_by_doc[doc_hash] or 0)) < debounce then
+    if opts.sweep then
+        if (now - self._last_sweep_ts) < debounce then
             return
         end
-    else
-        if (now - self._last_auto_sync_ts) < debounce then
+    elseif self:hasActiveDocument() then
+        local doc_hash = self:getDocumentHash()
+        if doc_hash and (now - (self._last_pull_by_doc[doc_hash] or 0)) < debounce then
             return
         end
     end
 
     self._sync_in_progress = true
-    self._last_auto_sync_ts = now
+    if opts.sweep then
+        self._last_sweep_ts = now
+    end
 
     local ok, err = pcall(function()
         if self:hasActiveDocument() then
+            local doc_hash = self:getDocumentHash()
+            local ok_pull, pull_err = self:pullCurrentProgress({
+                timeout = opts.timeout or 8,
+            })
+            if not ok_pull and pull_err ~= "no_document" then
+                logger.warn("SpineSync: progress pull failed (" .. tostring(reason) .. "):", pull_err)
+            end
+
             local ok_doc, doc_err = self:syncCurrentDocument({
-                timeout = opts.timeout or 6,
-                closing = opts.closing == true,
+                timeout = opts.timeout or 8,
+                closing = false,
             })
             if not ok_doc and doc_err ~= "no_document" then
-                logger.warn("SpineSync: silent book sync failed (" .. tostring(reason) .. "):", doc_err)
+                logger.warn("SpineSync: book sync failed (" .. tostring(reason) .. "):", doc_err)
+            end
+
+            if doc_hash then
+                self._last_pull_by_doc[doc_hash] = os.time()
             end
         end
 
-        local ok_sess, sess_err = self:pushReadingSessions({
-            timeout = opts.timeout or 6,
-            max_batches = opts.max_batches or 2,
-        })
-        if not ok_sess then
-            logger.warn("SpineSync: silent session upload failed (" .. tostring(reason) .. "):", sess_err)
+        if opts.sweep then
+            local ok_sweep, sweep_err = self:syncInProgressBooks({
+                timeout = opts.timeout or 8,
+            })
+            if not ok_sweep then
+                logger.warn("SpineSync: in-progress sweep failed (" .. tostring(reason) .. "):", sweep_err)
+            end
+        end
+
+        if opts.push_sessions then
+            local ok_sess, sess_err = self:pushReadingSessions({
+                timeout = opts.timeout or 8,
+                max_batches = opts.max_batches or 2,
+            })
+            if not ok_sess then
+                logger.warn("SpineSync: session upload failed (" .. tostring(reason) .. "):", sess_err)
+            end
         end
     end)
 
     self._sync_in_progress = false
     if not ok then
-        logger.warn("SpineSync: unexpected error during silent sync (" .. tostring(reason) .. "):", err)
+        logger.warn("SpineSync: unexpected error during pull (" .. tostring(reason) .. "):", err)
     end
 end
 
-function SpineSync:onCloseDocument()
-    if self._pending_net_task then
-        pcall(UIManager.unschedule, UIManager, self._pending_net_task)
-        self._pending_net_task = nil
-    end
-    self:runSilentSync("close_document", {
-        closing = true,
-        debounce = CLOSE_SYNC_DEBOUNCE_SECONDS,
-        timeout = 5,
-        max_batches = 2,
-    })
-end
+-- KOReader Event Hooks
 
-function SpineSync:onSuspend()
-    self:runSilentSync("suspend", {
-        closing = false,
+function SpineSync:onReaderReady()
+    if not self:isAutoSyncEnabled() or not self:isConfigured() then
+        return
+    end
+    if not self:isOnline() then
+        return
+    end
+    self:pullActiveAndSweep("reader_ready", {
+        sweep = false,
         debounce = AUTO_SYNC_DEBOUNCE_SECONDS,
-        timeout = 5,
-        max_batches = 2,
+        timeout = 8,
     })
 end
 
 function SpineSync:onNetworkConnected()
-    if not self:isAutoSyncEnabled() or not self:isConfigured() then
+    if not self:isConfigured() then
+        return
+    end
+    if not self:isAutoSyncEnabled() and not self:isAutoSyncShelfEnabled() then
         return
     end
     if self._pending_net_task then
@@ -1400,14 +4011,160 @@ function SpineSync:onNetworkConnected()
     end
     self._pending_net_task = function()
         self._pending_net_task = nil
-        self:runSilentSync("network_connected", {
-            closing = false,
-            debounce = AUTO_SYNC_DEBOUNCE_SECONDS,
-            timeout = 8,
-            max_batches = 2,
-        })
+        if not self:isOnline() then
+            return
+        end
+        if self:isAutoSyncEnabled() then
+            self:pullActiveAndSweep("network_connected", {
+                sweep = true,
+                push_sessions = true,
+                debounce = AUTO_SYNC_DEBOUNCE_SECONDS,
+                timeout = 8,
+                max_batches = 2,
+            })
+        end
+        if self:isAutoSyncShelfEnabled() and self:isOnline() then
+            self:syncShelfToDevice({
+                interactive = false,
+                debounce = SHELF_SYNC_CONNECT_DEBOUNCE_SECONDS,
+            })
+        end
     end
     UIManager:scheduleIn(NETWORK_SETTLE_DELAY_SECONDS, self._pending_net_task)
+end
+
+function SpineSync:onResume()
+    if not self:isConfigured() then
+        return
+    end
+    if not self:isAutoSyncEnabled() and not self:isAutoSyncShelfEnabled() then
+        return
+    end
+    -- Strictly passive on wake: never touch Wi-Fi if it is off.
+    if not self:isOnline() then
+        return
+    end
+    if self._pending_resume_task then
+        pcall(UIManager.unschedule, UIManager, self._pending_resume_task)
+        self._pending_resume_task = nil
+    end
+    self._pending_resume_task = function()
+        self._pending_resume_task = nil
+        if not self:isOnline() then
+            return
+        end
+        if self:isAutoSyncEnabled() then
+            self:pullActiveAndSweep("resume", {
+                sweep = true,
+                debounce = AUTO_SYNC_DEBOUNCE_SECONDS,
+                timeout = 8,
+            })
+        end
+        if self:isAutoSyncShelfEnabled() and self:isOnline() then
+            self:syncShelfToDevice({
+                interactive = false,
+                debounce = SHELF_SYNC_RESUME_DEBOUNCE_SECONDS,
+            })
+        end
+    end
+    UIManager:scheduleIn(NETWORK_SETTLE_DELAY_SECONDS, self._pending_resume_task)
+end
+
+function SpineSync:onCloseDocument()
+    self:cancelScheduledTasks()
+    if not self:isAutoSyncEnabled() or not self:isConfigured() then
+        return
+    end
+    if self._sync_in_progress then
+        return
+    end
+    if not self:isOnline() then
+        logger.dbg("SpineSync: offline, skipping close sync")
+        return
+    end
+
+    local now = os.time()
+    local doc_hash = self:getDocumentHash()
+    if doc_hash and (now - (self._last_sync_by_doc[doc_hash] or 0)) < CLOSE_SYNC_DEBOUNCE_SECONDS then
+        return
+    end
+
+    self._sync_in_progress = true
+    self._last_auto_sync_ts = now
+    local ok, err = pcall(function()
+        self:pushActiveAndSessions("close_document", {
+            closing = true,
+            timeout = SUSPEND_HTTP_TIMEOUT,
+            max_batches = 2,
+        })
+    end)
+    self._sync_in_progress = false
+    if not ok then
+        logger.warn("SpineSync: unexpected error during close sync:", err)
+    end
+end
+
+function SpineSync:onSuspend()
+    self:cancelScheduledTasks()
+    if not self:isAutoSyncEnabled() or not self:isConfigured() then
+        return
+    end
+    if self._sync_in_progress then
+        return
+    end
+
+    if self:isOnline() then
+        -- Wi-Fi is already on: push synchronously without changing Wi-Fi state.
+        self._sync_in_progress = true
+        self._last_auto_sync_ts = os.time()
+        local ok, err = pcall(function()
+            self:pushActiveAndSessions("suspend", {
+                closing = false,
+                timeout = SUSPEND_HTTP_TIMEOUT,
+                max_batches = 2,
+            })
+        end)
+        self._sync_in_progress = false
+        if not ok then
+            logger.warn("SpineSync: unexpected error during suspend sync:", err)
+        end
+        return
+    end
+
+    -- Wi-Fi is OFF: strictly respect opt-in enable_wifi_on_sleep (default false).
+    if not self:isEnableWifiOnSleepEnabled() then
+        return
+    end
+
+    if not NetworkMgr or type(NetworkMgr.enableWifi) ~= "function" then
+        return
+    end
+
+    self._sync_in_progress = true
+    self._last_auto_sync_ts = os.time()
+
+    local ok, err = pcall(function()
+        NetworkMgr:enableWifi()
+        if self:waitForOnline(WIFI_WAKE_WAIT_SECONDS) then
+            self:pushActiveAndSessions("suspend_wifi_wake", {
+                closing = false,
+                timeout = SUSPEND_HTTP_TIMEOUT,
+                max_batches = 2,
+            })
+        else
+            logger.dbg("SpineSync: Wi-Fi did not come online before suspend timeout")
+        end
+    end)
+
+    -- Guaranteed cleanup: always turn Wi-Fi back off after waking it for suspend sync.
+    if NetworkMgr and type(NetworkMgr.disableWifi) == "function" then
+        pcall(NetworkMgr.disableWifi, NetworkMgr)
+    end
+    self._sync_in_progress = false
+
+    if not ok then
+        logger.warn("SpineSync: error during suspend Wi-Fi wake sync:", err)
+    end
 end
 
 return SpineSync

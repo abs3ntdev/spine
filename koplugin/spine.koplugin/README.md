@@ -1,13 +1,20 @@
 # Spine Sync for KOReader (`spine.koplugin`)
 
-Bidirectional sync for KOReader highlights, notes, bookmarks, and reading sessions with your [Spine](https://github.com/abs3ntdev/spine) server.
+All-in-one, zero-config KOReader plugin for [Spine](https://github.com/abs3ntdev/spine): reading progress, two-way highlights & bookmarks, reading sessions, automatic shelf downloads, direct in-plugin library browsing, OPDS catalog auto-registration, and background sync for in-progress books.
 
 ## Features
 
+- **Direct Spine Library Browser**: Browse **Currently Reading**, **My Shelves**, **Recently Added**, or **Search Spine...** directly inside KOReader (`Tools → Spine Sync → Browse Spine Library`). Tapping a book downloads it (if not already on device), pre-seeds reading progress and highlights/bookmarks into `.sdr`, and opens it immediately. Long-press to download without opening.
+- **Shelf Auto-Sync**: Automatically downloads books from a configured Spine shelf (default: `kobo`) into your Kobo download folder whenever Wi-Fi is already on (on Wi-Fi connect or wake from sleep), pre-seeding `.sdr` progress and highlights before first open. Never auto-deletes local files and never turns Wi-Fi on.
+- **Reading Progress Sync**: Built-in progress sync (`PUT`/`GET /syncs/progress`) with crengine XPointer precision, regression protection, and configurable auto-apply or confirmation prompt. Does not modify KOReader's built-in `kosync` plugin.
 - **Highlights & Bookmarks Sync**: Two-way sync (including deletions) between KOReader and Spine in a single round-trip per book.
 - **Reading Sessions**: Reads KOReader's `statistics.sqlite3`, groups consecutive page turns within 5 minutes into sessions, and uploads each completed session once to Spine.
-- **Auto-Sync**: Silently syncs when closing a book, suspending the device, or reconnecting to Wi-Fi (no prompts when offline).
-- **Pre-Configured Download**: When downloaded from Spine, `spine_config.lua` is bundled with your server URL and username so setup takes seconds.
+- **OPDS Catalog Auto-Registration**: Automatically registers or updates the `"Spine"` OPDS catalog in KOReader when `opds_url` is provided (or via **Tools → Spine Sync → Add/update Spine OPDS catalog**).
+- **In-Progress Books Background Sweep**: When Wi-Fi is already online (on connect or wake from sleep), checks up to 20 recent in-progress EPUBs in one batch request (`POST /api/v1/koreader/sync/batch`) and updates their `.sdr` progress and annotations automatically.
+- **Battery-Friendly Wi-Fi Behavior**:
+  - Passive pulls and shelf auto-sync only run when Wi-Fi is **already on** (never turns Wi-Fi on, never downloads EPUBs on sleep).
+  - Optional **Enable Wi-Fi to sync before sleep** (off by default, opt-in) briefly turns Wi-Fi on before suspending to push progress, highlights/bookmarks, and reading sessions, then turns Wi-Fi back off.
+- **Pre-Configured Download**: When downloaded from Spine, `spine_config.lua` is bundled with your server URL, OPDS URL, username, and optional sync password so setup takes seconds.
 
 ## Installation
 
@@ -25,15 +32,24 @@ Bidirectional sync for KOReader highlights, notes, bookmarks, and reading sessio
 2. Restart KOReader.
 3. Open **Tools → Spine Sync** to verify settings and tap **Test connection**.
 
-## Configuration
+## Menu Options (`Tools → Spine Sync`)
 
-Open **Tools → Spine Sync → Configure server & credentials** to set:
-
-- **Server URL**: Your Spine base URL (e.g. `https://spine.example.com`)
-- **Username**: Your Spine KOSync username
-- **Sync Password**: Your Spine KOSync password (stored locally as an MD5 hash)
+- **Browse Spine Library**: Browse Currently Reading, My Shelves, Recently Added, or Search your Spine library, download EPUBs on demand, and open them directly in KOReader.
+- **Sync shelf to Kobo now**: Immediately download any missing books from your selected sync shelf into your download folder (when Wi-Fi is on).
+- **Sync current book now**: Pulls/pushes progress, runs 2-way highlights & bookmarks sync, and uploads reading sessions.
+- **Sync all in-progress books now**: Sweeps up to 20 recent in-progress EPUBs in your reading history.
+- **Choose sync shelf**: Pick which Spine shelf to auto-sync (default: `kobo`).
+- **Auto-sync shelf when Wi-Fi is on** *(default: ON)*: Automatically downloads new books from your sync shelf when Wi-Fi connects or on wake when Wi-Fi is already on.
+- **Set download folder**: Configure where downloaded EPUBs are saved (default: `/mnt/onboard/Books/Spine` on Kobo, or `<koreader-data>/spine_books` elsewhere).
+- **Auto-sync when Wi-Fi is on** *(default: ON)*: Automatically pulls on open/connect/resume and pushes on close/suspend when Wi-Fi is already online.
+- **Enable Wi-Fi to sync before sleep** *(default: OFF)*: Opt-in setting to briefly turn on Wi-Fi on suspend, push current progress/highlights/sessions, and turn Wi-Fi back off.
+- **Auto-apply remote progress** *(default: ON)*: Jump silently to newer remote progress (with a brief toast); turn off to prompt with a confirmation dialog instead.
+- **Configure Spine account**: Set Server URL, Username, Sync Password (stored locally as an MD5 hash), and optional OPDS URL.
+- **Add/update Spine OPDS catalog**: Manually add or update the `"Spine"` entry in KOReader's OPDS server list.
+- **Test connection**: Verify server reachability and credentials.
+- **Status & diagnostics**: View plugin version, connection state, sync shelf, download folder, and local book index summary.
 
 ## Privacy & Storage
 
-- Settings are stored in KOReader's settings directory as `spine_sync.lua`.
-- Sync state (last-known synced keys per book and uploaded session IDs) is stored in `spine_sync_state.lua`.
+- Settings (`server_url`, `username`, `auth_key`, `download_dir`, `sync_shelf_slug`, `auto_sync_shelf`, etc.) are stored in KOReader's settings directory as `spine_sync.lua`.
+- Sync state (progress timestamps, annotation keys & revisions, cached file hashes, and uploaded session IDs) is stored in `spine_sync_state.lua`.

@@ -1231,14 +1231,14 @@ func (s *Service) ReplaceBookEPUB(
 		return nil, err
 	}
 	if rawPartialMD5 != "" && rawPartialMD5 != bakedPartialMD5 {
-		if err := insertBookHashTx(ctx, tx, rawPartialMD5, book.ID, model.HashKindPartialMD5, model.VariantStandard, newRev); err != nil {
+		if err := insertBookHashTx(ctx, tx, rawPartialMD5, book.ID, model.HashKindPartialMD5, model.VariantStandard, 0); err != nil {
 			return nil, err
 		}
 	}
 	if origFilename != "" {
 		origMD5 := epub.FilenameMD5(filepath.Base(origFilename))
 		if origMD5 != "" && origMD5 != managedFilenameMD5 {
-			if err := insertBookHashTx(ctx, tx, origMD5, book.ID, model.HashKindFilenameMD5, model.VariantStandard, newRev); err != nil {
+			if err := insertBookHashTx(ctx, tx, origMD5, book.ID, model.HashKindFilenameMD5, model.VariantStandard, 0); err != nil {
 				return nil, err
 			}
 		}
@@ -1991,7 +1991,11 @@ func insertBookHashTx(ctx context.Context, tx pgx.Tx, hash string, bookID uuid.U
 	q, args, err := bqb.New(
 		`INSERT INTO book_hashes (kosync_hash, book_id, kind, variant, metadata_rev)
 		 VALUES (?, ?, ?, ?, ?)
-		 ON CONFLICT (kosync_hash) DO NOTHING`,
+		 ON CONFLICT (kosync_hash) DO UPDATE
+		 SET metadata_rev = GREATEST(book_hashes.metadata_rev, EXCLUDED.metadata_rev)
+		 WHERE book_hashes.book_id = EXCLUDED.book_id
+		   AND book_hashes.kind = EXCLUDED.kind
+		   AND book_hashes.variant = EXCLUDED.variant`,
 		hash, bookID, kind, variant, rev,
 	).ToPgsql()
 	if err != nil {

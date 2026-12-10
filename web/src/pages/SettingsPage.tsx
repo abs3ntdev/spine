@@ -362,63 +362,84 @@ export function SettingsPage({ user }: SettingsPageProps) {
                 <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-cloth-soft text-cloth">
                   <BookOpen className="h-4 w-4" />
                 </div>
-                <div>
-                  <h3 className="font-serif text-lg font-medium text-ink">KOReader</h3>
-                  <p className="text-xs text-ink-muted">Kobo Libra Colour & full-color readers</p>
+                <div className="space-y-1.5 min-w-0">
+                  <div>
+                    <h3 className="font-serif text-lg font-medium text-ink">KOReader</h3>
+                    <p className="text-xs text-ink-muted">Kobo Libra Colour & full-color readers</p>
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {(['Progress', 'Highlights · Bookmarks', 'Sessions'] as const).map((cap) => (
+                      <span
+                        key={cap}
+                        className="rounded-full border border-rule bg-surface px-2 py-0.5 text-[10px] font-medium text-ink-muted"
+                      >
+                        {cap}
+                      </span>
+                    ))}
+                    <span className="rounded-full border border-cloth/30 bg-cloth-soft px-2 py-0.5 text-[10px] font-medium text-cloth">
+                      Shelf Sync · Library
+                    </span>
+                  </div>
                 </div>
               </div>
 
-              <div className="space-y-3">
-                <CopyField label="KOSync Server URL" value={me?.kosync_url ?? ''} />
-                <CopyField
-                  label="Sync Username"
-                  value={me?.user.kosync_username ?? user.kosync_username}
+              {/* Primary all-in-one spine.koplugin Download Box */}
+              <div className="rounded-md border border-cloth/25 bg-paper p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono text-xs font-medium text-ink">spine.koplugin</span>
+                  <span className="rounded-full bg-cloth-soft px-2 py-0.5 text-[10px] font-medium text-cloth">
+                    All-in-one setup
+                  </span>
+                </div>
+                <p className="text-[11px] leading-relaxed text-ink-muted">
+                  Unzip into <code className="font-mono text-ink">koreader/plugins/</code> on your
+                  Kobo and restart KOReader. Handles 2-way progress, highlights/bookmarks, and
+                  reading sessions sync, automatic shelf sync (
+                  <code className="font-mono text-ink">Kobo</code> shelf) to your Kobo, and
+                  in-plugin library browsing &amp; downloading.
+                </p>
+                <input
+                  type="password"
+                  value={kopluginPassword}
+                  onChange={(e) => setKopluginPassword(e.target.value)}
+                  placeholder="Optional sync password to pre-bake credentials"
+                  aria-label="Optional KOSync password for plugin"
+                  className="w-full rounded-md border border-rule bg-card px-2.5 py-1.5 text-xs text-ink placeholder:text-ink-faint focus:border-cloth focus:outline-none"
                 />
-                <CopyField label="OPDS Standard Catalog URL" value={me?.opds_url ?? ''} />
+                <button
+                  type="button"
+                  disabled={downloadPluginMutation.isPending}
+                  onClick={() => downloadPluginMutation.mutate()}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-md bg-cloth px-3 py-2 text-xs font-medium text-white hover:bg-cloth-hover disabled:opacity-50 transition-colors cursor-pointer"
+                >
+                  {downloadPluginMutation.isPending ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      Preparing plugin...
+                    </>
+                  ) : (
+                    <>
+                      <Download className="h-3.5 w-3.5" />
+                      Download spine.koplugin.zip
+                    </>
+                  )}
+                </button>
+                {downloadPluginMutation.isError && (
+                  <p className="text-[11px] text-wax">{downloadPluginMutation.error.message}</p>
+                )}
               </div>
             </div>
 
-            {/* spine.koplugin Download Box */}
-            <div className="border-t border-rule pt-4 space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-mono text-xs font-medium text-ink">spine.koplugin</span>
-                <span className="rounded-full bg-cloth-soft px-2 py-0.5 text-[10px] font-medium text-cloth">
-                  Highlights · Bookmarks
-                </span>
-              </div>
-              <input
-                type="password"
-                value={kopluginPassword}
-                onChange={(e) => setKopluginPassword(e.target.value)}
-                placeholder="Optional sync password to pre-bake credentials"
-                aria-label="Optional KOSync password for plugin"
-                className="w-full rounded-md border border-rule bg-paper px-2.5 py-1.5 text-xs text-ink placeholder:text-ink-faint focus:border-cloth focus:outline-none"
-              />
-              <button
-                type="button"
-                disabled={downloadPluginMutation.isPending}
-                onClick={() => downloadPluginMutation.mutate()}
-                className="flex w-full items-center justify-center gap-1.5 rounded-md bg-cloth px-3 py-2 text-xs font-medium text-white hover:bg-cloth-hover disabled:opacity-50 transition-colors cursor-pointer"
-              >
-                {downloadPluginMutation.isPending ? (
-                  <>
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    Preparing plugin...
-                  </>
-                ) : (
-                  <>
-                    <Download className="h-3.5 w-3.5" />
-                    Download spine.koplugin.zip
-                  </>
-                )}
-              </button>
-              {downloadPluginMutation.isError && (
-                <p className="text-[11px] text-wax">{downloadPluginMutation.error.message}</p>
-              )}
-              <p className="text-[11px] text-ink-faint">
-                Unzip into <code className="font-mono text-ink-muted">koreader/plugins/</code> on
-                your Kobo.
+            <div className="border-t border-rule pt-4 space-y-3">
+              <p className="text-[11px] font-medium uppercase tracking-[0.06em] text-ink-faint">
+                Manual reference
               </p>
+              <CopyField label="KOSync Server URL" value={me?.kosync_url ?? ''} />
+              <CopyField
+                label="Sync Username"
+                value={me?.user.kosync_username ?? user.kosync_username}
+              />
+              <CopyField label="OPDS Standard Catalog URL" value={me?.opds_url ?? ''} />
             </div>
           </div>
 
@@ -481,8 +502,8 @@ export function SettingsPage({ user }: SettingsPageProps) {
             <h3 className="text-sm font-medium text-ink">Device sync password (KOSync)</h3>
           </div>
           <p className="text-xs text-ink-muted">
-            Separate from your web login password. Enter this password alongside your KOSync
-            username in KOReader’s Progress Sync plugin and CrossPoint sync settings.
+            Separate from your web login password. Used by spine.koplugin on KOReader (pre-baked on
+            download or configured in plugin settings) and CrossPoint sync settings.
           </p>
           <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
             <input

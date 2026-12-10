@@ -178,7 +178,9 @@ func (s *Server) handleDownloadKOPlugin(w http.ResponseWriter, r *http.Request) 
 		password = strings.TrimSpace(req.KOSyncPassword)
 	}
 
-	zipBytes, err := koplugin.BuildZip(s.baseURL(r), user.KOSyncUsername, password)
+	base := s.baseURL(r)
+	opdsURL := base + "/opds/t/" + url.PathEscape(user.OPDSToken)
+	zipBytes, err := koplugin.BuildZip(base, opdsURL, user.KOSyncUsername, password)
 	if err != nil {
 		s.log.Error("build spine.koplugin.zip", "user_id", user.ID, "error", err)
 		writeError(w, http.StatusInternalServerError, "failed to build KOReader plugin zip")
