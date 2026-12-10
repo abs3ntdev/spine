@@ -225,7 +225,7 @@ func BakeMetadata(srcPath, dstPath string, meta Metadata) error {
 		}
 
 		// Copy all other entries verbatim without altering bytes or recompressing.
-		if err := zw.Copy(f); err != nil {
+		if err := copyZipEntry(zw, f); err != nil {
 			return fmt.Errorf("copy zip entry %q: %w", f.Name, err)
 		}
 	}
@@ -1153,4 +1153,25 @@ func writeDeflatedBytes(zw *zip.Writer, name string, data []byte, modified time.
 		return fmt.Errorf("write deflated entry %q: %w", name, err)
 	}
 	return nil
+}
+
+// copyZipEntry copies a ZIP entry verbatim, handling explicit directory entries
+// (e.g. "META-INF/") that may carry non-zero deflated empty payloads which cause
+// Go's archive/zip Writer.Copy to fail with "zip: write to directory".
+func copyZipEntry(zw *zip.Writer, f *zip.File) error {
+	if strings.HasSuffix(f.Name, "/") || f.FileInfo().IsDir() {
+		hdr := f.FileHeader
+		hdr.Method = zip.Store
+		hdr.CompressedSize = 0
+		hdr.CompressedSize64 = 0
+		hdr.UncompressedSize = 0
+		hdr.UncompressedSize64 = 0
+		hdr.CRC32 = 0
+		if !strings.HasSuffix(hdr.Name, "/") {
+			hdr.Name += "/"
+		}
+		_, err := zw.CreateHeader(&hdr)
+		return err
+	}
+	return zw.Copy(f)
 }

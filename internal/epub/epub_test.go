@@ -415,6 +415,67 @@ func TestOptimizeForPiccoPreservesXHTMLAndSpine(t *testing.T) {
 	}
 }
 
+func TestBakeAndPiccoHandleDeflatedDirectoryEntries(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "with-dir-entry.epub")
+	base := filepath.Join(dir, "base.epub")
+
+	buildSyntheticEPUB(t, base, syntheticEPUBSpec{
+		title:   "Sunrise on the Reaping",
+		authors: []string{"Suzanne Collins"},
+	})
+
+	// Repack base EPUB with an explicit deflated "META-INF/" directory entry
+	// (2 raw deflate bytes for empty stream: 0x03 0x00), matching retail/Java/zip
+	// packers that cause stdlib zip.Writer.Copy to fail with "zip: write to directory".
+	zr, err := zip.OpenReader(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for _, f := range zr.File {
+		if f.Name == "META-INF/container.xml" {
+			rawDir, err := zw.CreateRaw(&zip.FileHeader{
+				Name:               "META-INF_",
+				Method:             zip.Deflate,
+				CompressedSize64:   2,
+				UncompressedSize64: 0,
+			})
+			if err != nil {
+				t.Fatalf("create raw deflated dir entry: %v", err)
+			}
+			if _, err := rawDir.Write([]byte{0x03, 0x00}); err != nil {
+				t.Fatalf("write raw deflated dir entry: %v", err)
+			}
+		}
+		if err := zw.Copy(f); err != nil {
+			t.Fatalf("copy %q: %v", f.Name, err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	zr.Close()
+	patched := bytes.ReplaceAll(buf.Bytes(), []byte("META-INF_"), []byte("META-INF/"))
+	if err := os.WriteFile(src, patched, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	baked := filepath.Join(dir, "baked.epub")
+	if err := BakeMetadata(src, baked, Metadata{
+		Title:   "Sunrise on the Reaping",
+		Authors: []string{"Suzanne Collins"},
+	}); err != nil {
+		t.Fatalf("BakeMetadata failed on EPUB with deflated directory entry: %v", err)
+	}
+
+	picco := filepath.Join(dir, "picco.epub")
+	if err := OptimizeForPicco(baked, picco, 800); err != nil {
+		t.Fatalf("OptimizeForPicco failed on EPUB with directory entry: %v", err)
+	}
+}
+
 type syntheticEPUBSpec struct {
 	title       string
 	authors     []string

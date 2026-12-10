@@ -62,7 +62,7 @@ func OptimizeForPicco(srcPath, dstPath string, maxDim int) error {
 		ext := strings.ToLower(path.Ext(f.Name))
 		if ext != ".jpg" && ext != ".jpeg" && ext != ".png" {
 			// Preserve every non-image entry byte-for-byte with identical name and order.
-			if err := zw.Copy(f); err != nil {
+			if err := copyZipEntry(zw, f); err != nil {
 				return fmt.Errorf("copy entry %q: %w", f.Name, err)
 			}
 			continue
