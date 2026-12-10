@@ -75,6 +75,7 @@ type PathMap struct {
 // QBittorrentConfig configures the qBittorrent download client.
 type QBittorrentConfig struct {
 	URL      string    `koanf:"url"`
+	APIKey   string    `koanf:"api_key"`
 	Username string    `koanf:"username"`
 	Password string    `koanf:"password"`
 	Category string    `koanf:"category"`

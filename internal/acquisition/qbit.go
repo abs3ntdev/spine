@@ -35,10 +35,12 @@ type TorrentInfo struct {
 	Category    string  `json:"category"`
 }
 
-// QBitClient interacts with qBittorrent's WebUI v2 API with cookie session caching.
+// QBitClient interacts with qBittorrent's WebUI v2 API using either stateless
+// API key auth (qBittorrent 5.2+) or cookie session caching.
 type QBitClient struct {
 	cfg     config.QBittorrentConfig
 	baseURL string
+	apiKey  string
 	log     *slog.Logger
 	http    *resty.Client
 
@@ -46,12 +48,27 @@ type QBitClient struct {
 	loggedIn bool
 }
 
-// NewQBitClient constructs a qBittorrent API client with a persistent cookie jar.
+func formatQBitBearer(raw string) string {
+	k := strings.TrimSpace(raw)
+	if k == "" {
+		return ""
+	}
+	if len(k) >= 7 && strings.EqualFold(k[:7], "bearer ") {
+		k = strings.TrimSpace(k[7:])
+	}
+	if k == "" {
+		return ""
+	}
+	return "Bearer " + k
+}
+
+// NewQBitClient constructs a qBittorrent API client with API key or persistent cookie auth.
 func NewQBitClient(cfg config.QBittorrentConfig, log *slog.Logger) *QBitClient {
 	if log == nil {
 		log = slog.Default()
 	}
 	baseURL := strings.TrimRight(strings.TrimSpace(cfg.URL), "/")
+	bearer := formatQBitBearer(cfg.APIKey)
 	jar, _ := cookiejar.New(nil)
 
 	client := resty.New().
@@ -61,10 +78,14 @@ func NewQBitClient(cfg config.QBittorrentConfig, log *slog.Logger) *QBitClient {
 	if baseURL != "" {
 		client.SetHeader("Referer", baseURL)
 	}
+	if bearer != "" {
+		client.SetHeader("Authorization", bearer)
+	}
 
 	return &QBitClient{
 		cfg:     cfg,
 		baseURL: baseURL,
+		apiKey:  bearer,
 		log:     log.With("component", "qbittorrent"),
 		http:    client,
 	}
@@ -248,12 +269,16 @@ func (q *QBitClient) GetByHash(ctx context.Context, hash string) (*TorrentInfo, 
 	return &list[0], nil
 }
 
+func (q *QBitClient) usesAPIKey() bool {
+	return q.apiKey != ""
+}
+
 func (q *QBitClient) hasCredentials() bool {
-	return strings.TrimSpace(q.cfg.Username) != "" || q.cfg.Password != ""
+	return !q.usesAPIKey() && (strings.TrimSpace(q.cfg.Username) != "" || q.cfg.Password != "")
 }
 
 func (q *QBitClient) ensureLoggedIn(ctx context.Context, force bool) error {
-	if !q.hasCredentials() {
+	if q.usesAPIKey() || !q.hasCredentials() {
 		return nil
 	}
 

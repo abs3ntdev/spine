@@ -36,6 +36,7 @@ prowlarr:
 
 qbittorrent:
   url: "http://qbittorrent:8080"
+  api_key: "" # Preferred on qBittorrent 5.2+ (qbt_...); bypasses cookie login
   username: ""
   password: ""
   category: "books"

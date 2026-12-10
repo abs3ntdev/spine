@@ -12,6 +12,7 @@ import (
 	"sort"
 	"testing"
 
+	"github.com/abs3ntdev/spine/internal/config"
 	"github.com/abs3ntdev/spine/internal/model"
 )
 
@@ -388,6 +389,31 @@ func TestDownloadTorrentMagnetAndFilename(t *testing.T) {
 	}
 	if got := parseTorrentFilename(""); got != "release.torrent" {
 		t.Errorf("parseTorrentFilename fallback got %q", got)
+	}
+}
+
+func TestQBitAPIKeyAuthMode(t *testing.T) {
+	if got := formatQBitBearer("qbt_abc123"); got != "Bearer qbt_abc123" {
+		t.Errorf("formatQBitBearer raw = %q", got)
+	}
+	if got := formatQBitBearer("Bearer qbt_abc123"); got != "Bearer qbt_abc123" {
+		t.Errorf("formatQBitBearer bearer = %q", got)
+	}
+	if got := formatQBitBearer("   "); got != "" {
+		t.Errorf("formatQBitBearer blank = %q", got)
+	}
+
+	c := NewQBitClient(config.QBittorrentConfig{
+		URL:      "http://qbittorrent-books:8080",
+		APIKey:   "qbt_secretkey123",
+		Username: "admin",
+		Password: "ignored-when-api-key-set",
+	}, nil)
+	if !c.usesAPIKey() {
+		t.Fatalf("expected usesAPIKey()=true")
+	}
+	if c.hasCredentials() {
+		t.Fatalf("expected hasCredentials()=false when API key is set so cookie login is bypassed")
 	}
 }
 
