@@ -163,7 +163,7 @@ func (s *Server) handleKOReaderGetShelf(w http.ResponseWriter, r *http.Request) 
 
 	booksQ, booksArgs, err := bqb.New(
 		`SELECT b.id, b.title, b.authors_text, COALESCE(b.series_name, ''), b.series_index,
-		        bf.size_bytes,
+		        bf.file_name, bf.size_bytes,
 		        COALESCE(bh.kosync_hash, ''),
 		        COALESCE(rp.status, ?),
 		        COALESCE(NULLIF(rp.progress_locator, ''), rp.position_json->>'xpath', ''),
@@ -297,7 +297,7 @@ func (s *Server) handleKOReaderListBooks(w http.ResponseWriter, r *http.Request)
 
 	listQ := bqb.New(
 		`SELECT b.id, b.title, b.authors_text, COALESCE(b.series_name, ''), b.series_index,
-		        bf.size_bytes,
+		        bf.file_name, bf.size_bytes,
 		        COALESCE(bh.kosync_hash, ''),
 		        COALESCE(rp.status, ?),
 		        COALESCE(NULLIF(rp.progress_locator, ''), rp.position_json->>'xpath', ''),
@@ -354,7 +354,7 @@ func (s *Server) handleKOReaderDownloadBook(w http.ResponseWriter, r *http.Reque
 	}
 
 	q, args, err := bqb.New(
-		`SELECT b.title, b.authors_text, bf.file_path, COALESCE(bh.kosync_hash, '')
+		`SELECT b.title, b.authors_text, bf.file_name, bf.file_path, COALESCE(bh.kosync_hash, '')
 		 FROM books b
 		 INNER JOIN book_files bf ON bf.book_id = b.id AND bf.variant = ?
 		 LEFT JOIN LATERAL (
@@ -376,13 +376,15 @@ func (s *Server) handleKOReaderDownloadBook(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	var (
-		title       string
-		authorsText string
-		filePath    string
-		partialMD5  string
+	item := koReaderBookItem{ID: bookID}
+	var filePath string
+	err = s.pool.QueryRow(r.Context(), q, args...).Scan(
+		&item.Title,
+		&item.AuthorsText,
+		&item.FileName,
+		&filePath,
+		&item.PartialMD5,
 	)
-	err = s.pool.QueryRow(r.Context(), q, args...).Scan(&title, &authorsText, &filePath, &partialMD5)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "book not found")
@@ -412,11 +414,11 @@ func (s *Server) handleKOReaderDownloadBook(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	safeName := sanitizeKOReaderFilename(authorsText, title, bookID)
+	safeName := item.downloadName()
 	w.Header().Set("Content-Type", "application/epub+zip")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, safeName))
-	if partialMD5 != "" {
-		w.Header().Set("ETag", fmt.Sprintf(`"%s"`, partialMD5))
+	if item.PartialMD5 != "" {
+		w.Header().Set("ETag", fmt.Sprintf(`"%s"`, item.PartialMD5))
 	}
 	http.ServeContent(w, r, safeName, fi.ModTime(), f)
 }
@@ -445,6 +447,7 @@ func (s *Server) queryKOReaderBookItems(
 			&item.AuthorsText,
 			&item.SeriesName,
 			&item.SeriesIndex,
+			&item.FileName,
 			&item.SizeBytes,
 			&item.PartialMD5,
 			&item.Status,
@@ -458,7 +461,7 @@ func (s *Server) queryKOReaderBookItems(
 		if updatedAt != nil {
 			item.Timestamp = updatedAt.UTC().Unix()
 		}
-		item.FileName = sanitizeKOReaderFilename(item.AuthorsText, item.Title, item.ID)
+		item.FileName = item.downloadName()
 		items = append(items, item)
 	}
 	if err := rows.Err(); err != nil {
@@ -596,6 +599,14 @@ func (s *Server) populateKOReaderLatestRevisions(
 		items[i].LatestRevision = rev
 	}
 	return nil
+}
+
+// Use the name registered for filename-based sync, including any collision suffix.
+func (item *koReaderBookItem) downloadName() string {
+	if item.FileName != "" && !strings.ContainsAny(item.FileName, "\"/\\\r\n") {
+		return item.FileName
+	}
+	return sanitizeKOReaderFilename(item.AuthorsText, item.Title, item.ID)
 }
 
 // sanitizeKOReaderFilename builds a FAT32-safe EPUB filename of the form
