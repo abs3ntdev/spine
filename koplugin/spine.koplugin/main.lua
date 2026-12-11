@@ -87,6 +87,11 @@ if not ok_rapidjson then
     rapidjson = nil
 end
 
+local ok_sha2, sha2_mod = pcall(require, "ffi/sha2")
+if not ok_sha2 or type(sha2_mod) ~= "table" then
+    sha2_mod = nil
+end
+
 local ok_md5, md5_mod = pcall(require, "ffi/MD5")
 if not ok_md5 then
     ok_md5, md5_mod = pcall(require, "md5")
@@ -95,7 +100,7 @@ if not ok_md5 then
     md5_mod = nil
 end
 
-local PLUGIN_VERSION = "0.4.0"
+local PLUGIN_VERSION = "0.4.1"
 local PLUGIN_SOURCE_PATH = debug and debug.getinfo and debug.getinfo(1, "S") and debug.getinfo(1, "S").source or ""
 local SESSION_GAP_SECONDS = 300 -- 5 minutes between consecutive page turns
 local MAX_SESSIONS_PER_BATCH = 20
@@ -179,6 +184,12 @@ end
 
 local function md5Hex(str)
     str = tostring(str or "")
+    if sha2_mod and type(sha2_mod.md5) == "function" then
+        local digest = sha2_mod.md5(str)
+        if type(digest) == "string" and #digest == 32 and digest:match("^[0-9a-fA-F]+$") then
+            return digest:lower()
+        end
+    end
     if md5_mod then
         if type(md5_mod.sumhexa) == "function" then
             return md5_mod.sumhexa(str):lower()
