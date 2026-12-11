@@ -129,6 +129,12 @@ type UpdateBookParams struct {
 	Authors              *[]model.Author
 	SeriesName           *string
 	ClearSeries          bool
+	ClearSeriesIndex     bool
+	ClearISBN13          bool
+	ClearPublishedYear   bool
+	ClearPageCount       bool
+	ClearHardcover       bool
+	ClearEdition         bool
 	SeriesIndex          *float64
 	Description          *string
 	Tags                 *[]string
@@ -776,6 +782,8 @@ func (s *Service) UpdateBook(ctx context.Context, userID, bookID uuid.UUID, p Up
 
 	// Fast path: when only locked_fields changed, persist without re-baking the EPUB.
 	onlyLocks := p.LockedFields != nil &&
+		!p.ClearSeriesIndex && !p.ClearISBN13 && !p.ClearPublishedYear && !p.ClearPageCount &&
+		!p.ClearHardcover && !p.ClearEdition &&
 		p.Title == nil && p.Authors == nil && p.SeriesName == nil && !p.ClearSeries &&
 		p.SeriesIndex == nil && p.Description == nil && p.Tags == nil &&
 		p.ISBN13 == nil && p.PublishedYear == nil && p.PageCount == nil &&
@@ -815,11 +823,11 @@ func (s *Service) UpdateBook(ctx context.Context, userID, bookID uuid.UUID, p Up
 	}
 
 	// Optional Hardcover re-match/refresh (respecting locked_fields).
-	if p.HardcoverID != nil {
+	if p.ClearHardcover {
+		book.HardcoverID = nil
+		book.HardcoverEditionID = nil
+	} else if p.HardcoverID != nil {
 		book.HardcoverID = p.HardcoverID
-		if p.HardcoverEditionID != nil {
-			book.HardcoverEditionID = p.HardcoverEditionID
-		}
 		if p.RefreshFromHardcover && s.hc != nil {
 			hcBook, hcErr := s.hc.GetBook(ctx, p.HardcoverToken, *p.HardcoverID)
 			if hcErr != nil {
@@ -867,7 +875,8 @@ func (s *Service) UpdateBook(ctx context.Context, userID, bookID uuid.UUID, p Up
 				}
 			}
 		}
-	} else if p.HardcoverEditionID != nil {
+	}
+	if !p.ClearHardcover && (p.HardcoverEditionID != nil || p.ClearEdition) {
 		book.HardcoverEditionID = p.HardcoverEditionID
 	}
 
@@ -892,7 +901,7 @@ func (s *Service) UpdateBook(ctx context.Context, userID, bookID uuid.UUID, p Up
 				book.SeriesName = &sn
 			}
 		}
-		if p.SeriesIndex != nil {
+		if p.SeriesIndex != nil || p.ClearSeriesIndex {
 			book.SeriesIndex = p.SeriesIndex
 		}
 	}
@@ -905,7 +914,9 @@ func (s *Service) UpdateBook(ctx context.Context, userID, bookID uuid.UUID, p Up
 	if book.Tags == nil {
 		book.Tags = []string{}
 	}
-	if p.ISBN13 != nil {
+	if p.ClearISBN13 {
+		book.ISBN13 = nil
+	} else if p.ISBN13 != nil {
 		v := strings.TrimSpace(*p.ISBN13)
 		if v == "" {
 			book.ISBN13 = nil
@@ -913,10 +924,10 @@ func (s *Service) UpdateBook(ctx context.Context, userID, bookID uuid.UUID, p Up
 			book.ISBN13 = &v
 		}
 	}
-	if p.PublishedYear != nil {
+	if p.PublishedYear != nil || p.ClearPublishedYear {
 		book.PublishedYear = p.PublishedYear
 	}
-	if p.PageCount != nil {
+	if p.PageCount != nil || p.ClearPageCount {
 		book.PageCount = p.PageCount
 	}
 
