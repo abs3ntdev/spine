@@ -210,7 +210,9 @@ func TestStorageDownloadNames(t *testing.T) {
 	if _, err := s.ImportEPUB(ctx, library.ImportParams{SourcePath: storageEPUB(t, 1)}); err != nil {
 		t.Fatal(err)
 	}
-	book, err := s.ImportEPUB(ctx, library.ImportParams{SourcePath: storageEPUB(t, 2), ShelfID: &shelf.ID})
+	book, err := s.ImportEPUB(ctx, library.ImportParams{
+		SourcePath: storageEPUB(t, 2), ShelfID: &shelf.ID, UploadedBy: &user.ID,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
