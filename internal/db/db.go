@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"embed"
+	"errors"
 	"fmt"
 	"regexp"
 
@@ -42,6 +43,12 @@ func Open(ctx context.Context, databaseURL, schema string) (*pgxpool.Pool, error
 		return nil, fmt.Errorf("parse database url: %w", err)
 	}
 
+	if schema == "public" && poolCfg.ConnConfig.RuntimeParams["search_path"] != "" {
+		if err := checkLegacySearchPath(ctx, poolCfg.ConnConfig); err != nil {
+			return nil, err
+		}
+	}
+
 	if schema != "" {
 		if poolCfg.ConnConfig.RuntimeParams == nil {
 			poolCfg.ConnConfig.RuntimeParams = make(map[string]string)
@@ -61,6 +68,35 @@ func Open(ctx context.Context, databaseURL, schema string) (*pgxpool.Pool, error
 	}
 
 	return pool, nil
+}
+
+// Older releases honored the URL's search_path for public. Let PostgreSQL
+// resolve quoted names and fallback schemas before pinning the pool.
+func checkLegacySearchPath(ctx context.Context, cfg *pgx.ConnConfig) error {
+	conn, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		return errors.New("cannot connect to check the previous database search_path")
+	}
+	defer conn.Close(ctx)
+
+	// Both tables date back to Spine's first migration. Check their visibility
+	// rather than matching unrelated applications' users or Goose tables.
+	var schema string
+	err = conn.QueryRow(ctx, `
+		SELECT n.nspname
+		FROM pg_catalog.pg_class c
+		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+		WHERE c.oid IN (pg_catalog.to_regclass('books'), pg_catalog.to_regclass('unlinked_kosync_progress'))
+		  AND n.nspname <> 'public'
+		GROUP BY n.nspname HAVING count(*) = 2`).Scan(&schema)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return errors.New("cannot check the previous database search_path for Spine tables")
+	}
+	return fmt.Errorf("pinning public would hide Spine tables in schema %q selected by search_path; "+
+		"set SPINE_DATABASE_SCHEMA to that schema or remove search_path to use public", schema)
 }
 
 // Migrate ensures the target schema exists (if custom), runs River queue

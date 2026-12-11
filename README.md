@@ -65,6 +65,8 @@ CREATE DATABASE spine OWNER spine;
 | `SPINE_COVERS_DIR` | `/data/covers` | No | Extracted/downloaded cover storage directory. |
 | `SPINE_CACHE_DIR` | `/data/cache` | No | Picco variant cache and upload/archive staging directory. |
 
+**Upgrading from a URL `search_path`:** If you used `search_path` in `SPINE_DATABASE_URL` to select your library, set `SPINE_DATABASE_SCHEMA` to the existing schema name (exact case, e.g. `SpineBooks`) and remove `search_path` from the URL before restarting. With the default `public`, Spine stops before migrations if the URL would select Spine tables in another schema. Empty or unrelated paths still use `public`. To switch to `public` intentionally, remove `search_path` and leave the schema set to `public`. This does not move your data.
+
 **First admin:** Leave `SPINE_AUTH_BOOTSTRAP_USERNAME` and `SPINE_AUTH_BOOTSTRAP_PASSWORD` unset or empty for first-run setup in the web UI. Complete setup before exposing Spine to other users. Both example files contain placeholder bootstrap credentials; remove them before starting. To opt in to automatic setup, set both values with a unique, strong password. Spine uses them for the initial admin and KOSync login only when no users exist. Remove the variables afterward; changing them does not reset an existing password.
 
 Optional integrations:
