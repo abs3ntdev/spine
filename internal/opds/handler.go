@@ -707,9 +707,6 @@ func (h *Handler) writeAcquisitionFeed(
 				fileSize = f.SizeBytes
 				break
 			}
-			if f.Variant == model.VariantStandard && fileSize == 0 {
-				fileSize = f.SizeBytes
-			}
 		}
 
 		downloadHref := prefixURL + "/books/" + b.ID.String() + "/download"
