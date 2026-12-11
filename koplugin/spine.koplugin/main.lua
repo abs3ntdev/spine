@@ -18,6 +18,11 @@ if not ok_confirm then
     ConfirmBox = nil
 end
 
+local ok_spin, SpinWidget = pcall(require, "ui/widget/spinwidget")
+if not ok_spin then
+    SpinWidget = nil
+end
+
 local ok_event, Event = pcall(require, "ui/event")
 if not ok_event then
     Event = nil
@@ -100,7 +105,7 @@ if not ok_md5 then
     md5_mod = nil
 end
 
-local PLUGIN_VERSION = "0.4.3"
+local PLUGIN_VERSION = "0.4.4"
 local PLUGIN_SOURCE_PATH = debug and debug.getinfo and debug.getinfo(1, "S") and debug.getinfo(1, "S").source or ""
 local SESSION_GAP_SECONDS = 300 -- 5 minutes between consecutive page turns
 local MAX_SESSIONS_PER_BATCH = 20
@@ -126,6 +131,41 @@ local SHELF_SYNC_RESUME_DEBOUNCE_SECONDS = 300
 local DOWNLOAD_HTTP_TIMEOUT = 60
 local BROWSER_PAGE_LIMIT = 50
 local UPDATE_CHECK_INTERVAL_SECONDS = 86400
+local PERIODIC_SYNC_DEFAULT_MODE = "pages"
+local PERIODIC_SYNC_DEFAULT_PAGES = 10
+local PERIODIC_SYNC_MIN_PAGES = 1
+local PERIODIC_SYNC_MAX_PAGES = 200
+local PERIODIC_IDLE_DELAY_SECONDS = 8
+local PERIODIC_SYNC_COOLDOWN_SECONDS = 25
+
+local VALID_PERIODIC_SYNC_MODES = {
+    off = true,
+    pages = true,
+    chapter = true,
+    both = true,
+}
+
+local function normalizePeriodicSyncMode(mode)
+    if type(mode) == "string" and VALID_PERIODIC_SYNC_MODES[mode] then
+        return mode
+    end
+    return PERIODIC_SYNC_DEFAULT_MODE
+end
+
+local function clampPeriodicSyncPages(n)
+    local num = tonumber(n)
+    if not num or num ~= num then
+        return PERIODIC_SYNC_DEFAULT_PAGES
+    end
+    num = math.floor(num + 0.5)
+    if num < PERIODIC_SYNC_MIN_PAGES then
+        return PERIODIC_SYNC_MIN_PAGES
+    end
+    if num > PERIODIC_SYNC_MAX_PAGES then
+        return PERIODIC_SYNC_MAX_PAGES
+    end
+    return num
+end
 
 local SpineSync = WidgetContainer:extend{
     name = "spine",
@@ -705,9 +745,14 @@ function SpineSync:init()
     self._dirty_progress_by_doc = {}
     self._last_observed_by_doc = {}
     self._last_page_turn_by_doc = {}
+    self._periodic_pages_since_sync = {}
+    self._last_chapter_by_doc = {}
+    self._last_periodic_push_ts = {}
     self._applying_remote_jump = false
     self._pending_net_task = nil
     self._pending_resume_task = nil
+    self._pending_periodic_task = nil
+    self._periodic_push_scheduled = false
     self._browser_menus = {}
 
     self:loadSettings()
@@ -768,6 +813,20 @@ function SpineSync:loadSettings()
         dirty = true
     end
 
+    local saved_periodic_mode = self.settings:readSetting("periodic_sync_mode")
+    local normalized_periodic_mode = normalizePeriodicSyncMode(saved_periodic_mode)
+    if saved_periodic_mode ~= normalized_periodic_mode then
+        self.settings:saveSetting("periodic_sync_mode", normalized_periodic_mode)
+        dirty = true
+    end
+
+    local saved_periodic_pages = self.settings:readSetting("periodic_sync_pages")
+    local normalized_periodic_pages = clampPeriodicSyncPages(saved_periodic_pages)
+    if saved_periodic_pages ~= normalized_periodic_pages then
+        self.settings:saveSetting("periodic_sync_pages", normalized_periodic_pages)
+        dirty = true
+    end
+
     if self.settings:readSetting("enable_wifi_on_sleep") == nil then
         self.settings:saveSetting("enable_wifi_on_sleep", false)
         dirty = true
@@ -820,6 +879,77 @@ function SpineSync:isAutoSyncEnabled()
     end
     local val = self.settings:readSetting("auto_sync")
     return val == nil or val == true
+end
+
+function SpineSync:setAutoSyncEnabled(enabled)
+    local next_val = enabled == true
+    if self.settings then
+        self.settings:saveSetting("auto_sync", next_val)
+        self.settings:flush()
+    end
+    if not next_val then
+        self:cancelPeriodicTask()
+        self._periodic_pages_since_sync = {}
+    end
+    return next_val
+end
+
+function SpineSync:getPeriodicSyncMode()
+    if not self.settings then
+        return PERIODIC_SYNC_DEFAULT_MODE
+    end
+    return normalizePeriodicSyncMode(self.settings:readSetting("periodic_sync_mode"))
+end
+
+function SpineSync:setPeriodicSyncMode(mode)
+    local normalized = normalizePeriodicSyncMode(mode)
+    if self.settings then
+        self.settings:saveSetting("periodic_sync_mode", normalized)
+        self.settings:flush()
+    end
+    if normalized == "off" then
+        self:cancelPeriodicTask()
+        self._periodic_pages_since_sync = {}
+    end
+    return normalized
+end
+
+function SpineSync:getPeriodicSyncPages()
+    if not self.settings then
+        return PERIODIC_SYNC_DEFAULT_PAGES
+    end
+    return clampPeriodicSyncPages(self.settings:readSetting("periodic_sync_pages"))
+end
+
+function SpineSync:setPeriodicSyncPages(n)
+    local clamped = clampPeriodicSyncPages(n)
+    if self.settings then
+        self.settings:saveSetting("periodic_sync_pages", clamped)
+        self.settings:flush()
+    end
+    return clamped
+end
+
+function SpineSync:getPeriodicSyncSummary(compact)
+    local mode = self:getPeriodicSyncMode()
+    local pages = self:getPeriodicSyncPages()
+    if mode == "off" then
+        return _("Off")
+    elseif mode == "chapter" then
+        return _("Every chapter")
+    elseif mode == "both" then
+        if compact then
+            return string.format(_("Every %dp / chapter"), pages)
+        end
+        if pages == 1 then
+            return _("Every 1 page or chapter")
+        end
+        return string.format(_("Every %d pages or chapter"), pages)
+    end
+    if pages == 1 then
+        return _("Every 1 page")
+    end
+    return string.format(_("Every %d pages"), pages)
 end
 
 function SpineSync:isEnableWifiOnSleepEnabled()
@@ -1136,6 +1266,49 @@ function SpineSync:getCurrentProgress()
     return progress, clampPercentage(pct or 0)
 end
 
+function SpineSync:getCurrentPageNumber(progress)
+    if not self.ui then
+        return nil
+    end
+    if type(self.ui.getCurrentPage) == "function" then
+        local ok_p, p = pcall(self.ui.getCurrentPage, self.ui)
+        if ok_p and tonumber(p) then
+            return tonumber(p)
+        end
+    end
+    if self.ui.view and type(self.ui.view.state) == "table" and tonumber(self.ui.view.state.page) then
+        return tonumber(self.ui.view.state.page)
+    end
+    if type(progress) == "string" and progress ~= ""
+        and self.ui.document and type(self.ui.document.getPageFromXPointer) == "function"
+    then
+        local ok_p, p = pcall(self.ui.document.getPageFromXPointer, self.ui.document, progress)
+        if ok_p and tonumber(p) then
+            return tonumber(p)
+        end
+    end
+    return nil
+end
+
+function SpineSync:getCurrentChapterKey(pageno, progress)
+    if self.ui and self.ui.toc and type(self.ui.toc.getTocTitleByPage) == "function" and pageno ~= nil then
+        local ok_toc, title = pcall(self.ui.toc.getTocTitleByPage, self.ui.toc, pageno)
+        if ok_toc and type(title) == "string" then
+            local cleaned = trim(title)
+            if cleaned ~= "" then
+                return cleaned
+            end
+        end
+    end
+    if type(progress) == "string" and progress ~= "" then
+        local seg = progress:match("^(/body/DocFragment%[%d+%])")
+        if seg and seg ~= "" then
+            return seg
+        end
+    end
+    return nil
+end
+
 function SpineSync:isOnline()
     if NetworkMgr and type(NetworkMgr.isOnline) == "function" then
         local ok, online = pcall(NetworkMgr.isOnline, NetworkMgr)
@@ -1339,6 +1512,23 @@ function SpineSync:buildMenuItems()
         end
         return string.format(_("Choose sync shelf (%s)"), self:getSyncShelfDisplayLabel())
     end
+    local function getPeriodicSyncMenuText()
+        return string.format(_("Periodic sync while reading: %s"), self:getPeriodicSyncSummary(true))
+    end
+    local function getPeriodicPagesOptionText()
+        local pages = self:getPeriodicSyncPages()
+        if pages == 1 then
+            return _("Every 1 page")
+        end
+        return string.format(_("Every %d pages"), pages)
+    end
+    local function getPeriodicBothOptionText()
+        local pages = self:getPeriodicSyncPages()
+        if pages == 1 then
+            return _("Every 1 page or chapter")
+        end
+        return string.format(_("Every %d pages or chapter"), pages)
+    end
     return {
         {
             text = _("Browse Spine Library"),
@@ -1397,9 +1587,65 @@ function SpineSync:buildMenuItems()
                 return self:isAutoSyncEnabled()
             end,
             callback = function()
-                local next_val = not self:isAutoSyncEnabled()
-                self.settings:saveSetting("auto_sync", next_val)
-                self.settings:flush()
+                self:setAutoSyncEnabled(not self:isAutoSyncEnabled())
+            end,
+        },
+        {
+            text = getPeriodicSyncMenuText(),
+            text_func = getPeriodicSyncMenuText,
+            sub_item_table_func = function()
+                return {
+                    {
+                        text = _("Off"),
+                        radio = true,
+                        checked_func = function()
+                            return self:getPeriodicSyncMode() == "off"
+                        end,
+                        callback = function()
+                            self:setPeriodicSyncMode("off")
+                        end,
+                    },
+                    {
+                        text = getPeriodicPagesOptionText(),
+                        text_func = getPeriodicPagesOptionText,
+                        radio = true,
+                        checked_func = function()
+                            return self:getPeriodicSyncMode() == "pages"
+                        end,
+                        callback = function()
+                            self:setPeriodicSyncMode("pages")
+                        end,
+                    },
+                    {
+                        text = _("Every chapter"),
+                        radio = true,
+                        checked_func = function()
+                            return self:getPeriodicSyncMode() == "chapter"
+                        end,
+                        callback = function()
+                            self:setPeriodicSyncMode("chapter")
+                        end,
+                    },
+                    {
+                        text = getPeriodicBothOptionText(),
+                        text_func = getPeriodicBothOptionText,
+                        radio = true,
+                        separator = true,
+                        checked_func = function()
+                            return self:getPeriodicSyncMode() == "both"
+                        end,
+                        callback = function()
+                            self:setPeriodicSyncMode("both")
+                        end,
+                    },
+                    {
+                        text = _("Set page interval (1-200)..."),
+                        keep_menu_open = true,
+                        callback = function(touchmenu_instance)
+                            self:showPeriodicSyncPagesDialog(touchmenu_instance)
+                        end,
+                    },
+                }
             end,
         },
         {
@@ -1550,6 +1796,37 @@ function SpineSync:showConfigDialog()
     }
     UIManager:show(dialog)
     dialog:onShowKeyboard()
+end
+
+function SpineSync:showPeriodicSyncPagesDialog(touchmenu_instance)
+    if not SpinWidget then
+        UIManager:show(InfoMessage:new{
+            text = _("Page interval picker is unavailable."),
+            timeout = 3,
+        })
+        return
+    end
+    local spin = SpinWidget:new{
+        title_text = _("Periodic sync page interval"),
+        info_text = _("Sync reading progress silently after this many page turns when Wi-Fi is already on."),
+        value = self:getPeriodicSyncPages(),
+        value_min = PERIODIC_SYNC_MIN_PAGES,
+        value_max = PERIODIC_SYNC_MAX_PAGES,
+        value_step = 1,
+        value_hold_step = 5,
+        ok_text = _("Save"),
+        callback = function(spin_widget)
+            local val = spin_widget and spin_widget.value or self:getPeriodicSyncPages()
+            self:setPeriodicSyncPages(val)
+            if self:getPeriodicSyncMode() == "off" then
+                self:setPeriodicSyncMode("pages")
+            end
+            if touchmenu_instance and type(touchmenu_instance.updateItems) == "function" then
+                pcall(touchmenu_instance.updateItems, touchmenu_instance)
+            end
+        end,
+    }
+    UIManager:show(spin)
 end
 
 function SpineSync:runWithNetwork(action)
@@ -1880,6 +2157,12 @@ function SpineSync:pushCurrentProgress(opts)
             and math.abs(percentage - saved.percentage) < PROGRESS_DIFF_THRESHOLD
         then
             logger.dbg("SpineSync: skipping progress push (unchanged):", doc_hash)
+            self._periodic_pages_since_sync[doc_hash] = 0
+            local cur_pageno = self:getCurrentPageNumber(progress)
+            local cur_chapter = self:getCurrentChapterKey(cur_pageno, progress)
+            if cur_chapter ~= nil then
+                self._last_chapter_by_doc[doc_hash] = cur_chapter
+            end
             return true, {
                 skipped = true,
                 reason = "unchanged",
@@ -1942,6 +2225,12 @@ function SpineSync:pushCurrentProgress(opts)
         progress = progress,
         percentage = percentage,
     }
+    self._periodic_pages_since_sync[doc_hash] = 0
+    local cur_pageno = self:getCurrentPageNumber(progress)
+    local cur_chapter = self:getCurrentChapterKey(cur_pageno, progress)
+    if cur_chapter ~= nil then
+        self._last_chapter_by_doc[doc_hash] = cur_chapter
+    end
     return true, {
         timestamp = ts,
         percentage = percentage,
@@ -2040,6 +2329,9 @@ function SpineSync:pullCurrentProgress(opts)
             progress = synced_prog,
             percentage = synced_pct,
         }
+        self._periodic_pages_since_sync[doc_hash] = 0
+        local cur_pageno = self:getCurrentPageNumber(synced_prog)
+        self._last_chapter_by_doc[doc_hash] = self:getCurrentChapterKey(cur_pageno, synced_prog)
         return true, { updated = false, reason = "same_position" }
     end
 
@@ -2066,6 +2358,9 @@ function SpineSync:pullCurrentProgress(opts)
             progress = synced_prog,
             percentage = synced_pct,
         }
+        self._periodic_pages_since_sync[doc_hash] = 0
+        local cur_pageno = self:getCurrentPageNumber(synced_prog)
+        self._last_chapter_by_doc[doc_hash] = self:getCurrentChapterKey(cur_pageno, synced_prog)
     end
 
     if self:isAutoApplyProgressEnabled() then
@@ -4088,6 +4383,9 @@ function SpineSync:showDiagnostics()
         "Auto-sync shelf/library: " .. (self:isAutoSyncShelfEnabled() and "on" or "off"),
         "Download folder: " .. self:getDownloadDir(),
         "Downloaded EPUBs in folder: " .. tostring(local_count),
+        "Periodic sync while reading: "
+            .. self:getPeriodicSyncSummary(false)
+            .. (self:isAutoSyncEnabled() and "" or " (paused: auto-sync off)"),
         "Wi-Fi on sleep: " .. (self:isEnableWifiOnSleepEnabled() and "on (opt-in)" or "off"),
     }
     UIManager:show(InfoMessage:new{
@@ -4912,6 +5210,14 @@ end
 
 -- Background & Lifecycle Sync Helpers
 
+function SpineSync:cancelPeriodicTask()
+    if self._pending_periodic_task then
+        pcall(UIManager.unschedule, UIManager, self._pending_periodic_task)
+        self._pending_periodic_task = nil
+    end
+    self._periodic_push_scheduled = false
+end
+
 function SpineSync:cancelScheduledTasks()
     if self._pending_net_task then
         pcall(UIManager.unschedule, UIManager, self._pending_net_task)
@@ -4921,6 +5227,68 @@ function SpineSync:cancelScheduledTasks()
         pcall(UIManager.unschedule, UIManager, self._pending_resume_task)
         self._pending_resume_task = nil
     end
+    self:cancelPeriodicTask()
+end
+
+function SpineSync:schedulePeriodicPush(delay_sec)
+    delay_sec = tonumber(delay_sec) or PERIODIC_IDLE_DELAY_SECONDS
+    if delay_sec < 1 then
+        delay_sec = 1
+    end
+    if self._pending_periodic_task then
+        pcall(UIManager.unschedule, UIManager, self._pending_periodic_task)
+        self._pending_periodic_task = nil
+    end
+    self._periodic_push_scheduled = true
+    self._pending_periodic_task = function()
+        self._pending_periodic_task = nil
+        self._periodic_push_scheduled = false
+
+        if not self:isAutoSyncEnabled()
+            or self:getPeriodicSyncMode() == "off"
+            or not self:isConfigured()
+            or not self:isOnline()
+            or self._sync_in_progress
+        then
+            return
+        end
+
+        if not self:hasActiveDocument() then
+            return
+        end
+        local doc_hash = self:getDocumentHash()
+        if not doc_hash or not self._dirty_progress_by_doc[doc_hash] then
+            return
+        end
+
+        local now = os.time()
+        local last_ts = self._last_periodic_push_ts[doc_hash] or 0
+        local elapsed = now - last_ts
+        if last_ts > 0 and elapsed >= 0 and elapsed < PERIODIC_SYNC_COOLDOWN_SECONDS then
+            local wait_sec = math.max(5, PERIODIC_SYNC_COOLDOWN_SECONDS - elapsed)
+            logger.dbg("SpineSync: periodic push cooldown active, rescheduling in", wait_sec)
+            self:schedulePeriodicPush(wait_sec)
+            return
+        end
+
+        self._sync_in_progress = true
+        local ok_call, push_ok, push_res = pcall(function()
+            return self:pushCurrentProgress({ auto = true, timeout = 4 })
+        end)
+        self._sync_in_progress = false
+
+        self._last_periodic_push_ts[doc_hash] = os.time()
+        self._periodic_pages_since_sync[doc_hash] = 0
+
+        if not ok_call then
+            logger.dbg("SpineSync: periodic progress push error:", push_ok)
+        elseif not push_ok then
+            logger.dbg("SpineSync: periodic progress push failed:", push_res)
+        else
+            logger.dbg("SpineSync: periodic progress push completed:", doc_hash)
+        end
+    end
+    UIManager:scheduleIn(delay_sec, self._pending_periodic_task)
 end
 
 function SpineSync:pushActiveAndSessions(reason, opts)
@@ -5048,6 +5416,9 @@ function SpineSync:onReaderReady()
                 }
             end
             self._dirty_progress_by_doc[doc_hash] = false
+            self._periodic_pages_since_sync[doc_hash] = 0
+            local pageno = self:getCurrentPageNumber(progress)
+            self._last_chapter_by_doc[doc_hash] = self:getCurrentChapterKey(pageno, progress)
         end
     end
 
@@ -5064,7 +5435,7 @@ function SpineSync:onReaderReady()
     })
 end
 
-function SpineSync:onPageUpdate()
+function SpineSync:onPageUpdate(pageno)
     if self._applying_remote_jump then
         return
     end
@@ -5080,12 +5451,20 @@ function SpineSync:onPageUpdate()
         return
     end
 
+    local resolved_pageno = pageno
+    if resolved_pageno == nil then
+        resolved_pageno = self:getCurrentPageNumber(progress)
+    end
+
     local prev = self._last_observed_by_doc[doc_hash]
     if type(prev) ~= "table" then
         self._last_observed_by_doc[doc_hash] = {
             progress = progress,
             percentage = percentage,
         }
+        if self._last_chapter_by_doc[doc_hash] == nil then
+            self._last_chapter_by_doc[doc_hash] = self:getCurrentChapterKey(resolved_pageno, progress)
+        end
         return
     end
 
@@ -5096,6 +5475,35 @@ function SpineSync:onPageUpdate()
         }
         self._last_page_turn_by_doc[doc_hash] = os.time()
         self._dirty_progress_by_doc[doc_hash] = true
+
+        local pages_since = (self._periodic_pages_since_sync[doc_hash] or 0) + 1
+        self._periodic_pages_since_sync[doc_hash] = pages_since
+
+        local prev_chapter = self._last_chapter_by_doc[doc_hash]
+        local cur_chapter = self:getCurrentChapterKey(resolved_pageno, progress)
+        local chapter_changed = (prev_chapter ~= nil and cur_chapter ~= nil and cur_chapter ~= prev_chapter)
+        if cur_chapter ~= nil then
+            self._last_chapter_by_doc[doc_hash] = cur_chapter
+        end
+
+        if self:isAutoSyncEnabled() and self:isConfigured() then
+            local mode = self:getPeriodicSyncMode()
+            if mode ~= "off" then
+                local interval = self:getPeriodicSyncPages()
+                local threshold_met = false
+                if mode == "pages" then
+                    threshold_met = pages_since >= interval
+                elseif mode == "chapter" then
+                    threshold_met = chapter_changed
+                elseif mode == "both" then
+                    threshold_met = (pages_since >= interval) or chapter_changed
+                end
+
+                if (threshold_met or self._periodic_push_scheduled) and self:isOnline() then
+                    self:schedulePeriodicPush(PERIODIC_IDLE_DELAY_SECONDS)
+                end
+            end
+        end
     end
 end
 

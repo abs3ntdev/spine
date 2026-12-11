@@ -6,8 +6,9 @@ All-in-one, zero-config KOReader plugin for [Spine](https://github.com/abs3ntdev
 
 - **Direct Spine Library Browser**: Browse **Currently Reading**, **My Shelves**, **Recently Added**, **Search Spine...**, or trigger a one-off **Download all books to Kobo** directly inside KOReader (`Tools → Spine Sync → Browse Spine Library`). Tapping a book downloads it (if not already on device), pre-seeds reading progress and highlights/bookmarks into `.sdr`, and opens it immediately. Long-press to download without opening.
 - **Shelf & Full-Library Auto-Sync**: Automatically downloads books from a configured Spine shelf (default: `kobo`) or your entire Spine library (**All Books (entire library)**, v0.4.2+) into your Kobo download folder whenever Wi-Fi is already on (on Wi-Fi connect or wake from sleep), pre-seeding `.sdr` progress and highlights before first open. Never auto-deletes local files and never turns Wi-Fi on.
-- **Reading Progress Sync**: Built-in progress sync (`PUT`/`GET /syncs/progress`) with crengine XPointer precision, regression protection, stale-push protection, and configurable auto-apply or confirmation prompt. Does not modify KOReader's built-in `kosync` plugin.
+- **Reading Progress Sync**: Built-in progress sync (`PUT`/`GET /syncs/progress`) with crengine XPointer precision, regression protection, stale-push protection, configurable periodic sync while reading, and configurable auto-apply or confirmation prompt. Does not modify KOReader's built-in `kosync` plugin.
   - **Stale-Push Protection**: Tracks real local page turns (`onPageUpdate`) separately from programmatic remote pull jumps and persisted last-synced progress. Opening, closing, or putting a device to sleep without turning a page never pushes an unchanged or stale position back to Spine, so an idle Kobo cannot overwrite newer progress from another device. When a real page turn is pushed, the recorded page-turn timestamp is sent rather than the later sleep/close time.
+  - **Periodic Sync While Reading (v0.4.4+)**: Silently pushes reading progress while you read after a configurable number of page turns (default: every 10 pages), on chapter changes, or whichever happens first, with an idle debounce and cooldown. Only runs when Wi-Fi is already on (never wakes Wi-Fi while reading).
 - **Highlights & Bookmarks Sync**: Two-way sync (including deletions) between KOReader and Spine in a single round-trip per book.
 - **Reading Sessions**: Reads KOReader's `statistics.sqlite3`, groups consecutive page turns within 5 minutes into sessions, and uploads each session to Spine. Starting in v0.4.3, tracks the last-sent duration (`seconds`) per session ID so quick resumes within the 5-minute merge window automatically re-upload the updated duration (with one-time 7-day recheck recovery for sessions recorded by earlier versions).
 - **OPDS Catalog Auto-Registration**: Automatically registers or updates the `"Spine"` OPDS catalog in KOReader when `opds_url` is provided (or via **Tools → Spine Sync → Add/update Spine OPDS catalog**).
@@ -44,12 +45,13 @@ All-in-one, zero-config KOReader plugin for [Spine](https://github.com/abs3ntdev
 - **Auto-sync shelf / library when Wi-Fi is on** *(default: ON)*: Automatically downloads new books from your sync shelf or entire library when Wi-Fi connects or on wake when Wi-Fi is already on.
 - **Set download folder**: Configure where downloaded EPUBs are saved (default: `/mnt/onboard/Books/Spine` on Kobo, or `<koreader-data>/spine_books` elsewhere).
 - **Auto-sync when Wi-Fi is on** *(default: ON)*: Automatically pulls on open/connect/resume and pushes on close/suspend when Wi-Fi is already online.
+- **Periodic sync while reading** *(default: Every 10 pages)*: Configure silent mid-reading progress sync (`Off`, `Every N pages`, `Every chapter`, or `Every N pages or chapter`, with interval `1-200`). Only syncs when Wi-Fi is already online.
 - **Enable Wi-Fi to sync before sleep** *(default: OFF)*: Opt-in setting to briefly turn on Wi-Fi on suspend, push current progress/highlights/sessions, and turn Wi-Fi back off.
 - **Auto-apply remote progress** *(default: ON)*: Jump silently to newer remote progress (with a brief toast); turn off to prompt with a confirmation dialog instead.
 - **Configure Spine account**: Set Server URL, Username, Sync Password (stored locally as an MD5 hash), and optional OPDS URL.
 - **Add/update Spine OPDS catalog**: Manually add or update the `"Spine"` entry in KOReader's OPDS server list.
 - **Test connection**: Verify server reachability and credentials.
-- **Check for plugin update (v0.4.3)**: Check your Spine server for a newer version of `spine.koplugin`, stage and verify all plugin files (size, SHA-256, Lua syntax), atomically install the update, and prompt to restart KOReader.
+- **Check for plugin update (v0.4.4)**: Check your Spine server for a newer version of `spine.koplugin`, stage and verify all plugin files (size, SHA-256, Lua syntax), atomically install the update, and prompt to restart KOReader.
 - **Status & diagnostics**: View plugin version, connection state, sync shelf, download folder, and local book index summary.
 
 ## Privacy & Storage
