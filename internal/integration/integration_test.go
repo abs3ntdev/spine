@@ -912,6 +912,41 @@ func TestEndToEndPostgres18(t *testing.T) {
 			t.Fatalf("unexpected reading log: %+v", rlog)
 		}
 
+		// Upload a session from a device whose clock is running 2h fast and verify server-side drift adjustment.
+		driftNow := time.Now().UTC()
+		driftNowUnix := driftNow.Unix()
+		driftPut := doJSON(t, http.DefaultClient, http.MethodPut, ts.URL+"/api/v1/stats/sessions", map[string]any{
+			"device_id":   "picco-nightly-1",
+			"device_time": driftNowUnix + 7200,
+			"items": []map[string]any{
+				{
+					"session_id":         "cp-sess-drift-001",
+					"document":           piccoPartialMD5,
+					"started_at":         driftNowUnix + 6600,
+					"ended_at":           driftNowUnix + 6900,
+					"seconds":            300,
+					"utc_offset_minutes": -480,
+				},
+			},
+		}, adminHeaders)
+		defer driftPut.Body.Close()
+		assertStatus(t, driftPut, http.StatusOK)
+
+		var storedStart, storedEnd time.Time
+		if err := pool.QueryRow(ctx, `SELECT started_at, ended_at FROM reading_sessions WHERE session_id = $1`, "cp-sess-drift-001").Scan(&storedStart, &storedEnd); err != nil {
+			t.Fatalf("query drifted reading session: %v", err)
+		}
+		wantStart := time.Unix(driftNowUnix-600, 0).UTC()
+		if diff := math.Abs(storedStart.UTC().Sub(wantStart).Seconds()); diff > 5 {
+			t.Fatalf("expected drifted session started_at near %s (within 5s), got %s (diff=%.1fs)", wantStart, storedStart.UTC(), diff)
+		}
+		if storedStart.UTC().After(time.Now().UTC()) {
+			t.Fatalf("expected drifted session started_at not to be in the future, got %s", storedStart.UTC())
+		}
+		if storedEnd.Sub(storedStart) != 300*time.Second {
+			t.Fatalf("expected drifted session duration 300s, got %s", storedEnd.Sub(storedStart))
+		}
+
 		// D. Pre-configured spine.koplugin.zip download.
 		zipResp := doReq(t, adminClient, http.MethodGet, ts.URL+"/api/v1/me/koplugin.zip", nil, nil)
 		defer zipResp.Body.Close()

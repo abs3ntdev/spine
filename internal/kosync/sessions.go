@@ -12,6 +12,28 @@ import (
 	"github.com/abs3ntdev/spine/internal/db"
 )
 
+// SessionClockDriftGraceSeconds is the maximum positive device clock skew
+// tolerated before shifting incoming session timestamps back by the measured drift.
+const SessionClockDriftGraceSeconds int64 = 60
+
+// AdjustSessionClockDrift corrects session timestamps recorded while a reader's
+// clock was running fast, using the device_time read from the same clock at upload.
+func AdjustSessionClockDrift(startedAt, endedAt int64, deviceTime *int64, serverNow time.Time) (int64, int64) {
+	if deviceTime == nil || *deviceTime <= 0 {
+		return startedAt, endedAt
+	}
+	drift := *deviceTime - serverNow.UTC().Unix()
+	if drift <= SessionClockDriftGraceSeconds {
+		return startedAt, endedAt
+	}
+	adjStart := startedAt - drift
+	adjEnd := endedAt - drift
+	if adjStart <= 0 || adjEnd < adjStart {
+		return startedAt, endedAt
+	}
+	return adjStart, adjEnd
+}
+
 func (h *Handler) handlePutSessions(w http.ResponseWriter, r *http.Request) {
 	user := auth.UserFromContext(r.Context())
 	if user == nil {
@@ -59,9 +81,11 @@ func (h *Handler) handlePutSessions(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 
+	now := time.Now().UTC()
 	accepted := make([]string, 0, len(batch.Items))
 	for _, item := range batch.Items {
 		bookIDPtr := resolved[item.Document]
+		adjStart, adjEnd := AdjustSessionClockDrift(item.StartedAt, item.EndedAt, batch.DeviceTime, now)
 		insQ, insArgs, err := bqb.New(
 			`INSERT INTO reading_sessions (
 				user_id, book_id, document_hash, session_id, device_id,
@@ -73,8 +97,8 @@ func (h *Handler) handlePutSessions(w http.ResponseWriter, r *http.Request) {
 			item.Document,
 			item.SessionID,
 			batch.DeviceID,
-			time.Unix(item.StartedAt, 0).UTC(),
-			time.Unix(item.EndedAt, 0).UTC(),
+			time.Unix(adjStart, 0).UTC(),
+			time.Unix(adjEnd, 0).UTC(),
 			item.Seconds,
 			item.UTCOffsetMinutes,
 		).ToPgsql()

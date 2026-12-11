@@ -691,8 +691,9 @@ type IncomingSession struct {
 
 // IncomingSessionBatch is a validated batch payload for PUT /api/v1/stats/sessions.
 type IncomingSessionBatch struct {
-	DeviceID string
-	Items    []IncomingSession
+	DeviceID   string
+	DeviceTime *int64
+	Items      []IncomingSession
 }
 
 // DecodeSessionBatch validates a CrossPoint reading session batch.
@@ -713,6 +714,11 @@ func DecodeSessionBatch(raw []byte) (*IncomingSessionBatch, error) {
 			return nil, &ProtocolError{Message: "Invalid sessions"}
 		}
 		deviceID = s
+	}
+
+	deviceTime, err := parseOptionalUintPtr(m, "device_time", math.MaxInt64)
+	if err != nil {
+		return nil, err
 	}
 
 	arr, ok := m["items"].([]any)
@@ -765,8 +771,9 @@ func DecodeSessionBatch(raw []byte) (*IncomingSessionBatch, error) {
 	}
 
 	return &IncomingSessionBatch{
-		DeviceID: deviceID,
-		Items:    items,
+		DeviceID:   deviceID,
+		DeviceTime: deviceTime,
+		Items:      items,
 	}, nil
 }
 
