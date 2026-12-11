@@ -10,11 +10,24 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   verify:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: spine_test
+          POSTGRES_DB: postgres
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - "127.0.0.1:5432:5432"
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U spine_test -d postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -45,11 +58,22 @@ jobs:
       - name: Run go vet
         run: go vet ./...
 
-      - name: Run unit tests with race detector
-        run: go test -race ./...
+      - name: Install LuaJIT
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y luajit
+          luajit -v
+
+      - name: Run unit and integration tests with race detector
+        env:
+          TEST_POSTGRES_URL: postgres://spine_test@127.0.0.1:5432/postgres?sslmode=disable
+        run: go test -race -count=1 -tags=integration ./...
 
   docker:
     needs: verify
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
