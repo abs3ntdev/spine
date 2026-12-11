@@ -8,13 +8,13 @@ interface BookCoverProps {
   className?: string
 }
 
-const CLOTH_PALETTE = [
-  { bg: '#1E4D3B', border: '#8AB59F', text: '#F4F1EA', sub: '#C7DBD0' }, // Forest cloth
-  { bg: '#5B2329', border: '#C99B95', text: '#F7F1EB', sub: '#DEC3BF' }, // Oxblood linen
-  { bg: '#23344C', border: '#93AECB', text: '#F2F5F8', sub: '#C2D1E1' }, // Maritime navy
-  { bg: '#5A3D25', border: '#D0B089', text: '#F8F3EC', sub: '#E1CEB7' }, // Walnut buckram
-  { bg: '#3E2B44', border: '#B99DC2', text: '#F6F2F8', sub: '#D6C4DC' }, // Mulberry binding
-  { bg: '#384631', border: '#A7B89B', text: '#F4F6F1', sub: '#CED9C7' }, // Moss archive
+const MONO_BINDINGS = [
+  { bg: '#141414', border: '#2e2e2e', text: '#f5f5f5', sub: '#a3a3a3' },
+  { bg: '#1e1e22', border: '#383840', text: '#f5f5f7', sub: '#a1a1aa' },
+  { bg: '#1b1d1b', border: '#343834', text: '#f4f6f4', sub: '#9ea69e' },
+  { bg: '#201c1a', border: '#3c3531', text: '#f7f4f2', sub: '#aba39d' },
+  { bg: '#1a1e24', border: '#313945', text: '#f2f5f8', sub: '#9aa5b4' },
+  { bg: '#221c22', border: '#3d333d', text: '#f6f2f6', sub: '#ab9eab' },
 ]
 
 function hashTitle(str: string): number {
@@ -27,11 +27,11 @@ function hashTitle(str: string): number {
 }
 
 const SIZE_CLASSES: Record<NonNullable<BookCoverProps['size']>, string> = {
-  xs: 'w-10 rounded-[3px]',
-  sm: 'w-14 rounded-[3px]',
-  md: 'w-full rounded-[4px]',
-  lg: 'w-44 sm:w-52 rounded-[5px]',
-  xl: 'w-52 sm:w-64 rounded-[6px]',
+  xs: 'w-9 rounded-[4px]',
+  sm: 'w-14 rounded-[5px]',
+  md: 'w-full rounded-[6px]',
+  lg: 'w-44 sm:w-52 rounded-[7px]',
+  xl: 'w-52 sm:w-64 rounded-[8px]',
 }
 
 export function BookCover({
@@ -48,12 +48,12 @@ export function BookCover({
   }, [src])
 
   const showImage = Boolean(src) && !imgFailed
-  const palette = CLOTH_PALETTE[hashTitle(title || 'Spine') % CLOTH_PALETTE.length]
+  const palette = MONO_BINDINGS[hashTitle(title || 'Spine') % MONO_BINDINGS.length]
   const isCompact = size === 'xs' || size === 'sm'
 
   return (
     <div
-      className={`relative aspect-[2/3] overflow-hidden select-none book-shadow bg-surface shrink-0 ${SIZE_CLASSES[size]} ${className}`}
+      className={`relative aspect-[2/3] overflow-hidden select-none border border-border book-shadow bg-fill-muted shrink-0 ${SIZE_CLASSES[size]} ${className}`}
     >
       {showImage ? (
         <img
@@ -68,32 +68,24 @@ export function BookCover({
           className="relative flex h-full w-full flex-col justify-between overflow-hidden"
           style={{ backgroundColor: palette.bg, color: palette.text }}
         >
-          {/* Left spine groove */}
-          <div
-            className="pointer-events-none absolute inset-y-0 left-0 w-[10%] opacity-25"
-            style={{
-              background:
-                'linear-gradient(90deg, rgba(0,0,0,0.35) 0%, rgba(255,255,255,0.22) 55%, rgba(0,0,0,0.2) 100%)',
-            }}
-          />
           {isCompact ? (
             <div className="relative z-10 flex h-full items-center justify-center px-1.5 text-center">
-              <span className="font-serif text-[10px] font-medium leading-tight line-clamp-3">
+              <span className="font-display text-[9px] leading-tight line-clamp-3">
                 {title || 'Untitled'}
               </span>
             </div>
           ) : (
-            <div className="relative z-10 flex h-full flex-col justify-between p-3.5 pl-4">
+            <div className="relative z-10 flex h-full flex-col justify-between p-3.5">
               <div
-                className="flex h-full flex-col justify-between border p-2.5"
-                style={{ borderColor: `${palette.border}55` }}
+                className="flex h-full flex-col justify-between rounded-[3px] border p-2.5"
+                style={{ borderColor: palette.border }}
               >
                 <div className="space-y-1.5">
                   <div
-                    className="h-[1px] w-6 opacity-60"
-                    style={{ backgroundColor: palette.border }}
+                    className="h-[1px] w-5 opacity-70"
+                    style={{ backgroundColor: palette.sub }}
                   />
-                  <p className="font-serif text-sm sm:text-[15px] font-medium leading-snug line-clamp-4 tracking-[-0.01em]">
+                  <p className="font-display text-sm sm:text-[15px] leading-snug line-clamp-4 tracking-[-0.01em]">
                     {title || 'Untitled volume'}
                   </p>
                 </div>
@@ -110,7 +102,6 @@ export function BookCover({
           )}
         </div>
       )}
-      <div className="pointer-events-none absolute inset-0 book-spine-overlay rounded-[inherit]" />
     </div>
   )
 }

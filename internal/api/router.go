@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,6 +44,11 @@ type Server struct {
 	opds      *opds.Handler
 	validate  *validator.Validate
 	log       *slog.Logger
+
+	// Unexported test hooks; zero values use production defaults.
+	openLibraryBaseURL string
+	openLibraryClient  *http.Client
+	coverFetchFn       func(ctx context.Context, rawURL string) ([]byte, string, error)
 }
 
 type ServerParams struct {
@@ -155,6 +161,8 @@ func (s *Server) Router() chi.Router {
 			r.Delete("/books/{id}", s.handleDeleteBook)
 			r.Get("/books/{id}/cover", s.handleGetBookCover)
 			r.Post("/books/{id}/cover", s.handleUploadBookCover)
+			r.Post("/books/{id}/cover/url", s.handleApplyBookCoverURL)
+			r.Get("/books/{id}/covers/search", s.handleSearchBookCovers)
 			r.Get("/books/{id}/download", s.handleDownloadBook)
 			r.Post("/books/{id}/replace", s.handleReplaceBookEPUB)
 			r.Post("/books/{id}/progress", s.handleUpdateBookProgress)

@@ -1,7 +1,6 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react'
+import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  Activity,
   AlertCircle,
   BookOpen,
   Check,
@@ -20,7 +19,6 @@ import {
   Tablet,
   Trash2,
   UserPlus,
-  Users,
   X,
 } from 'lucide-react'
 import { HardcoverPicker, type HardcoverSelection } from '../components/HardcoverPicker'
@@ -44,6 +42,36 @@ import type {
 
 interface SettingsPageProps {
   user: User
+}
+
+function SettingsCard({
+  title,
+  description,
+  action,
+  badge,
+  children,
+}: {
+  title: string
+  description: string
+  action?: ReactNode
+  badge?: ReactNode
+  children: ReactNode
+}) {
+  return (
+    <section className="overflow-hidden rounded-xl border border-border bg-surface-raised">
+      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border px-6 py-4">
+        <div className="space-y-0.5 min-w-0">
+          <div className="flex items-center gap-2 flex-wrap">
+            <h2 className="font-display text-lg text-fg">{title}</h2>
+            {badge}
+          </div>
+          <p className="text-xs text-fg-muted">{description}</p>
+        </div>
+        {action && <div className="shrink-0">{action}</div>}
+      </div>
+      <div className="divide-y divide-border">{children}</div>
+    </section>
+  )
 }
 
 export function SettingsPage({ user }: SettingsPageProps) {
@@ -267,7 +295,6 @@ export function SettingsPage({ user }: SettingsPageProps) {
       void qc.invalidateQueries({ queryKey: ['books'] })
       void qc.invalidateQueries({ queryKey: ['series'] })
       void qc.invalidateQueries({ queryKey: ['shelves'] })
-      // Refresh scan results to mark imported books
       if (scanDir.trim()) {
         scanMutation.mutate()
       }
@@ -315,26 +342,21 @@ export function SettingsPage({ user }: SettingsPageProps) {
   }
 
   return (
-    <div className="space-y-10 max-w-4xl">
-      <header className="border-b border-rule pb-5 space-y-1">
-        <h1 className="font-serif text-3xl sm:text-4xl font-medium tracking-[-0.02em] text-ink">
+    <div className="max-w-[960px] space-y-6">
+      <header className="border-b border-border pb-5 space-y-1">
+        <h1 className="font-display text-3xl sm:text-[34px] tracking-[-0.02em] text-fg leading-tight">
           Settings
         </h1>
-        <p className="text-sm text-ink-muted">
-          Configure e-ink reader sync, OPDS feeds, Hardcover metadata, and library migration.
+        <p className="text-sm text-fg-muted">
+          Configure e-ink reader sync, OPDS feeds, Hardcover integration, and household access.
         </p>
       </header>
 
       {/* 1. DEVICES & SYNC */}
-      <section className="space-y-5">
-        <div className="flex flex-wrap items-baseline justify-between gap-3">
-          <div>
-            <h2 className="font-serif text-2xl font-medium text-ink">Devices & sync</h2>
-            <p className="text-sm text-ink-muted">
-              Copy these credentials directly into KOReader or CrossPoint to sync reading progress
-              and browse your catalog over OPDS.
-            </p>
-          </div>
+      <SettingsCard
+        title="Devices & sync"
+        description="Install spine.koplugin on KOReader or copy endpoints for CrossPoint and OPDS."
+        action={
           <button
             type="button"
             disabled={rotateOpdsMutation.isPending}
@@ -347,56 +369,57 @@ export function SettingsPage({ user }: SettingsPageProps) {
                 rotateOpdsMutation.mutate()
               }
             }}
-            className="inline-flex items-center gap-1.5 rounded-md border border-rule bg-card px-3 py-1.5 text-xs font-medium text-ink-muted hover:border-rule-strong hover:text-ink transition-colors cursor-pointer"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface px-3 py-1.5 text-xs font-medium text-fg-muted hover:border-border-strong hover:text-fg transition-colors cursor-pointer"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${rotateOpdsMutation.isPending ? 'animate-spin' : ''}`} />
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${rotateOpdsMutation.isPending ? 'animate-spin' : ''}`}
+            />
             Rotate OPDS token
           </button>
-        </div>
-
-        <div className="grid gap-5 md:grid-cols-2">
-          {/* KOReader Card */}
-          <div className="rounded-lg border border-rule bg-card p-5 space-y-4 flex flex-col justify-between">
+        }
+      >
+        {/* KOReader + CrossPoint Row */}
+        <div className="grid gap-6 p-6 md:grid-cols-2">
+          {/* KOReader Column */}
+          <div className="flex flex-col justify-between space-y-5">
             <div className="space-y-4">
               <div className="flex items-start gap-3">
-                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-cloth-soft text-cloth">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-border bg-surface-sunken text-fg">
                   <BookOpen className="h-4 w-4" />
                 </div>
                 <div className="space-y-1.5 min-w-0">
                   <div>
-                    <h3 className="font-serif text-lg font-medium text-ink">KOReader</h3>
-                    <p className="text-xs text-ink-muted">Kobo Libra Colour & full-color readers</p>
+                    <h3 className="text-sm font-semibold text-fg">KOReader</h3>
+                    <p className="text-xs text-fg-muted">Kobo Libra Colour & full-color readers</p>
                   </div>
                   <div className="flex flex-wrap gap-1">
-                    {(['Progress', 'Highlights · Bookmarks', 'Sessions'] as const).map((cap) => (
-                      <span
-                        key={cap}
-                        className="rounded-full border border-rule bg-surface px-2 py-0.5 text-[10px] font-medium text-ink-muted"
-                      >
-                        {cap}
-                      </span>
-                    ))}
-                    <span className="rounded-full border border-cloth/30 bg-cloth-soft px-2 py-0.5 text-[10px] font-medium text-cloth">
-                      Shelf Sync · Library
-                    </span>
+                    {(['Progress', 'Highlights · Bookmarks', 'Sessions', 'Shelf Sync'] as const).map(
+                      (cap) => (
+                        <span
+                          key={cap}
+                          className="rounded-md border border-border bg-surface-sunken px-2 py-0.5 text-[10px] font-medium text-fg-muted"
+                        >
+                          {cap}
+                        </span>
+                      ),
+                    )}
                   </div>
                 </div>
               </div>
 
-              {/* Primary all-in-one spine.koplugin Download Box */}
-              <div className="rounded-md border border-cloth/25 bg-paper p-3.5 space-y-2.5">
+              {/* Primary spine.koplugin Download Box */}
+              <div className="rounded-xl border border-border bg-surface-sunken p-4 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono text-xs font-medium text-ink">spine.koplugin</span>
-                  <span className="rounded-full bg-cloth-soft px-2 py-0.5 text-[10px] font-medium text-cloth">
+                  <span className="font-mono text-xs font-medium text-fg">spine.koplugin</span>
+                  <span className="rounded-md bg-fill-selected px-2 py-0.5 text-[10px] font-medium text-fg">
                     All-in-one setup
                   </span>
                 </div>
-                <p className="text-[11px] leading-relaxed text-ink-muted">
-                  Unzip into <code className="font-mono text-ink">koreader/plugins/</code> on your
-                  Kobo and restart KOReader. Handles 2-way progress, highlights/bookmarks, and
-                  reading sessions sync, automatic shelf sync (
-                  <code className="font-mono text-ink">Kobo</code> shelf) to your Kobo, and
-                  in-plugin library browsing &amp; downloading.
+                <p className="text-[11px] leading-relaxed text-fg-muted">
+                  Unzip into <code className="font-mono text-fg">koreader/plugins/</code> on your
+                  Kobo and restart KOReader. Handles 2-way progress, highlights/bookmarks, reading
+                  sessions, automatic shelf sync (<code className="font-mono text-fg">Kobo</code>{' '}
+                  shelf), and in-plugin library downloads.
                 </p>
                 <input
                   type="password"
@@ -404,13 +427,13 @@ export function SettingsPage({ user }: SettingsPageProps) {
                   onChange={(e) => setKopluginPassword(e.target.value)}
                   placeholder="Optional sync password to pre-bake credentials"
                   aria-label="Optional KOSync password for plugin"
-                  className="w-full rounded-md border border-rule bg-card px-2.5 py-1.5 text-xs text-ink placeholder:text-ink-faint focus:border-cloth focus:outline-none"
+                  className="w-full rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
                 />
                 <button
                   type="button"
                   disabled={downloadPluginMutation.isPending}
                   onClick={() => downloadPluginMutation.mutate()}
-                  className="flex w-full items-center justify-center gap-1.5 rounded-md bg-cloth px-3 py-2 text-xs font-medium text-white hover:bg-cloth-hover disabled:opacity-50 transition-colors cursor-pointer"
+                  className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-primary px-3 py-2 text-xs font-medium text-primary-fg hover:bg-primary-hover disabled:opacity-50 transition-colors cursor-pointer"
                 >
                   {downloadPluginMutation.isPending ? (
                     <>
@@ -425,15 +448,15 @@ export function SettingsPage({ user }: SettingsPageProps) {
                   )}
                 </button>
                 {downloadPluginMutation.isError && (
-                  <p className="text-[11px] text-wax">{downloadPluginMutation.error.message}</p>
+                  <p className="text-[11px] text-danger-fg">
+                    {downloadPluginMutation.error.message}
+                  </p>
                 )}
               </div>
             </div>
 
-            <div className="border-t border-rule pt-4 space-y-3">
-              <p className="text-[11px] font-medium uppercase tracking-[0.06em] text-ink-faint">
-                Manual reference
-              </p>
+            <div className="border-t border-border pt-4 space-y-3">
+              <p className="text-xs font-medium text-fg-muted">Manual reference</p>
               <CopyField label="KOSync Server URL" value={me?.kosync_url ?? ''} />
               <CopyField
                 label="Sync Username"
@@ -443,29 +466,28 @@ export function SettingsPage({ user }: SettingsPageProps) {
             </div>
           </div>
 
-          {/* CrossPoint Card (Native v2) */}
-          <div className="rounded-lg border border-rule bg-card p-5 space-y-4">
+          {/* CrossPoint Column */}
+          <div className="space-y-4 md:border-l md:border-border md:pl-6">
             <div className="flex items-start gap-3">
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-gilt-soft text-gilt">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-border bg-surface-sunken text-fg">
                 <Tablet className="h-4 w-4" />
               </div>
               <div className="space-y-1.5 min-w-0">
                 <div>
-                  <h3 className="font-serif text-lg font-medium text-ink">CrossPoint</h3>
-                  <p className="text-xs text-ink-muted">BOOX Picco & compact e-ink readers</p>
+                  <h3 className="text-sm font-semibold text-fg">CrossPoint</h3>
+                  <p className="text-xs text-fg-muted">BOOX Picco & compact e-ink readers</p>
                 </div>
                 <div className="flex flex-wrap gap-1">
-                  {(['Rich Progress', 'Clippings', 'Bookmarks'] as const).map((cap) => (
-                    <span
-                      key={cap}
-                      className="rounded-full border border-rule bg-surface px-2 py-0.5 text-[10px] font-medium text-ink-muted"
-                    >
-                      {cap}
-                    </span>
-                  ))}
-                  <span className="rounded-full border border-gilt/30 bg-gilt-soft px-2 py-0.5 text-[10px] font-medium text-gilt">
-                    Sessions · v2
-                  </span>
+                  {(['Rich Progress', 'Clippings', 'Bookmarks', 'Sessions · v2'] as const).map(
+                    (cap) => (
+                      <span
+                        key={cap}
+                        className="rounded-md border border-border bg-surface-sunken px-2 py-0.5 text-[10px] font-medium text-fg-muted"
+                      >
+                        {cap}
+                      </span>
+                    ),
+                  )}
                 </div>
               </div>
             </div>
@@ -488,22 +510,22 @@ export function SettingsPage({ user }: SettingsPageProps) {
           </div>
         </div>
 
-        {/* Device Sync Password Form */}
+        {/* Device Sync Password Row */}
         <form
           onSubmit={(e) => {
             e.preventDefault()
             if (!kosyncPassword) return
             updateKosyncMutation.mutate()
           }}
-          className="rounded-lg border border-rule bg-card p-5 space-y-3"
+          className="p-6 space-y-3"
         >
           <div className="flex items-center gap-2">
-            <KeyRound className="h-4 w-4 text-cloth" />
-            <h3 className="text-sm font-medium text-ink">Device sync password (KOSync)</h3>
+            <KeyRound className="h-4 w-4 text-fg-muted" />
+            <h3 className="text-sm font-medium text-fg">Device sync password (KOSync)</h3>
           </div>
-          <p className="text-xs text-ink-muted">
-            Separate from your web login password. Used by spine.koplugin on KOReader (pre-baked on
-            download or configured in plugin settings) and CrossPoint sync settings.
+          <p className="text-xs text-fg-muted">
+            Separate from your web login password. Used by spine.koplugin on KOReader and CrossPoint
+            sync settings.
           </p>
           <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
             <input
@@ -511,12 +533,12 @@ export function SettingsPage({ user }: SettingsPageProps) {
               value={kosyncPassword}
               onChange={(e) => setKosyncPassword(e.target.value)}
               placeholder="Set or update device sync password..."
-              className="flex-1 rounded-md border border-rule bg-paper px-3 py-2 text-sm text-ink placeholder:text-ink-faint focus:border-cloth focus:outline-none"
+              className="flex-1 rounded-lg border border-border bg-surface px-3 py-2 text-sm text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
             />
             <button
               type="submit"
               disabled={!kosyncPassword || updateKosyncMutation.isPending}
-              className="inline-flex items-center justify-center gap-1.5 rounded-md bg-cloth px-4 py-2 text-sm font-medium text-white hover:bg-cloth-hover disabled:opacity-50 transition-colors cursor-pointer"
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-fg hover:bg-primary-hover disabled:opacity-50 transition-colors cursor-pointer"
             >
               {updateKosyncMutation.isPending ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
@@ -531,263 +553,247 @@ export function SettingsPage({ user }: SettingsPageProps) {
             </button>
           </div>
           {updateKosyncMutation.isError && (
-            <p className="text-xs text-wax">{updateKosyncMutation.error.message}</p>
+            <p className="text-xs text-danger-fg">{updateKosyncMutation.error.message}</p>
           )}
         </form>
-      </section>
+      </SettingsCard>
 
-      {/* 1B. UNLINKED SIDELOAD PROGRESS */}
-      <section className="space-y-4 border-t border-rule pt-8">
-        <div className="flex flex-wrap items-baseline justify-between gap-3">
-          <div>
-            <div className="flex items-center gap-2">
-              <h2 className="font-serif text-2xl font-medium text-ink">
-                Unlinked sideload progress
-              </h2>
-              {unlinkedItems.length > 0 && (
-                <span className="rounded-full bg-gilt-soft px-2.5 py-0.5 font-mono text-xs font-medium text-gilt tabular-nums">
-                  {unlinkedItems.length}
-                </span>
-              )}
-            </div>
-            <p className="text-sm text-ink-muted">
-              Reading progress synced from sideloaded EPUBs whose file hash isn’t matched to a Spine
-              volume yet.
-            </p>
-          </div>
+      {/* 2. UNLINKED SIDELOAD PROGRESS */}
+      <SettingsCard
+        title="Unlinked sideload progress"
+        description="Reading progress synced from sideloaded EPUBs whose file hash is not matched to a Spine volume yet."
+        badge={
+          unlinkedItems.length > 0 ? (
+            <span className="rounded-full border border-warning-border bg-warning-soft px-2 py-0.5 font-mono text-[11px] font-medium text-warning-fg tabular-nums">
+              {unlinkedItems.length}
+            </span>
+          ) : undefined
+        }
+        action={
           <button
             type="button"
             disabled={unlinkedQuery.isFetching}
             onClick={() => void unlinkedQuery.refetch()}
-            className="inline-flex items-center gap-1.5 rounded-md border border-rule bg-card px-3 py-1.5 text-xs font-medium text-ink-muted hover:border-rule-strong hover:text-ink transition-colors cursor-pointer"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface px-3 py-1.5 text-xs font-medium text-fg-muted hover:border-border-strong hover:text-fg transition-colors cursor-pointer"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${unlinkedQuery.isFetching ? 'animate-spin' : ''}`} />
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${unlinkedQuery.isFetching ? 'animate-spin' : ''}`}
+            />
             Refresh
           </button>
-        </div>
-
-        {unlinkedBanner && (
-          <p className="rounded-md border border-cloth/30 bg-cloth-soft px-3.5 py-2.5 text-sm text-cloth">
-            {unlinkedBanner}
-          </p>
-        )}
-
-        {(linkUnlinkedMutation.isError || deleteUnlinkedMutation.isError || unlinkedQuery.isError) && (
-          <p className="rounded-md border border-wax/30 bg-wax-soft px-3.5 py-2.5 text-sm text-wax">
-            {linkUnlinkedMutation.error?.message ||
-              deleteUnlinkedMutation.error?.message ||
-              unlinkedQuery.error?.message}
-          </p>
+        }
+      >
+        {(unlinkedBanner ||
+          linkUnlinkedMutation.isError ||
+          deleteUnlinkedMutation.isError ||
+          unlinkedQuery.isError) && (
+          <div className="px-6 py-3 space-y-2">
+            {unlinkedBanner && (
+              <p className="rounded-lg border border-success-border bg-success-soft px-3.5 py-2 text-xs text-success-fg">
+                {unlinkedBanner}
+              </p>
+            )}
+            {(linkUnlinkedMutation.isError ||
+              deleteUnlinkedMutation.isError ||
+              unlinkedQuery.isError) && (
+              <p className="rounded-lg border border-danger-border bg-danger-soft px-3.5 py-2 text-xs text-danger-fg">
+                {linkUnlinkedMutation.error?.message ||
+                  deleteUnlinkedMutation.error?.message ||
+                  unlinkedQuery.error?.message}
+              </p>
+            )}
+          </div>
         )}
 
         {unlinkedQuery.isLoading ? (
-          <div className="rounded-lg border border-rule bg-card p-5 text-sm text-ink-muted flex items-center gap-2">
+          <div className="p-6 text-sm text-fg-muted flex items-center gap-2">
             <Loader2 className="h-4 w-4 animate-spin" />
             Checking unlinked sideload progress...
           </div>
         ) : unlinkedItems.length === 0 ? (
-          <div className="rounded-lg border border-rule bg-card px-5 py-4 text-sm text-ink-muted">
+          <div className="px-6 py-5 text-sm text-fg-muted">
             No unlinked progress yet. Sideloaded books synced from KOReader or CrossPoint appear
             here automatically so you can link them to a book in your library.
           </div>
         ) : (
-          <div className="rounded-lg border border-rule bg-card divide-y divide-rule">
-            {unlinkedItems.map((item) => (
-              <UnlinkedKOSyncRow
-                key={item.document_hash}
-                item={item}
-                books={libraryBooks}
-                booksLoading={libraryBooksQuery.isLoading}
-                linking={
-                  linkUnlinkedMutation.isPending &&
-                  linkUnlinkedMutation.variables?.hash === item.document_hash
-                }
-                deleting={
-                  deleteUnlinkedMutation.isPending &&
-                  deleteUnlinkedMutation.variables === item.document_hash
-                }
-                onLink={(bookId) =>
-                  linkUnlinkedMutation.mutate({ hash: item.document_hash, bookId })
-                }
-                onDelete={() => deleteUnlinkedMutation.mutate(item.document_hash)}
-              />
-            ))}
-          </div>
+          unlinkedItems.map((item) => (
+            <UnlinkedKOSyncRow
+              key={item.document_hash}
+              item={item}
+              books={libraryBooks}
+              booksLoading={libraryBooksQuery.isLoading}
+              linking={
+                linkUnlinkedMutation.isPending &&
+                linkUnlinkedMutation.variables?.hash === item.document_hash
+              }
+              deleting={
+                deleteUnlinkedMutation.isPending &&
+                deleteUnlinkedMutation.variables === item.document_hash
+              }
+              onLink={(bookId) =>
+                linkUnlinkedMutation.mutate({ hash: item.document_hash, bookId })
+              }
+              onDelete={() => deleteUnlinkedMutation.mutate(item.document_hash)}
+            />
+          ))
         )}
-      </section>
+      </SettingsCard>
 
-      {/* 2. HARDCOVER INTEGRATION */}
-      <section className="space-y-4 border-t border-rule pt-8">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 className="font-serif text-2xl font-medium text-ink">Hardcover integration</h2>
-            <p className="text-sm text-ink-muted">
-              Connect your personal Hardcover API token for edition matching and Want to Read sync.
-            </p>
-          </div>
-
+      {/* 3. HARDCOVER INTEGRATION */}
+      <SettingsCard
+        title="Hardcover integration"
+        description="Connect your personal Hardcover API token for edition matching, cover search, and Want to Read sync."
+        action={
           <div className="flex items-center gap-2">
             {hcStatusQuery.isFetching ? (
-              <span className="inline-flex items-center gap-1.5 rounded-full bg-surface px-3 py-1 text-xs text-ink-muted">
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface-sunken px-2.5 py-1 text-xs text-fg-muted">
+                <Loader2 className="h-3 w-3 animate-spin" />
                 Checking...
               </span>
             ) : hcStatusQuery.data?.connected ? (
-              <span className="inline-flex items-center gap-1.5 rounded-full bg-cloth-soft px-3 py-1 text-xs font-medium text-cloth">
-                <CheckCircle2 className="h-3.5 w-3.5" />
-                Connected{hcStatusQuery.data.username ? ` as @${hcStatusQuery.data.username}` : ''}
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-success-border bg-success-soft px-2.5 py-1 text-xs font-medium text-success-fg">
+                <span className="h-1.5 w-1.5 rounded-full bg-success-solid" />
+                Connected{hcStatusQuery.data.username ? ` · @${hcStatusQuery.data.username}` : ''}
               </span>
             ) : (
-              <span className="inline-flex items-center gap-1.5 rounded-full bg-surface border border-rule px-3 py-1 text-xs text-ink-muted">
-                <AlertCircle className="h-3.5 w-3.5 text-ink-faint" />
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface-sunken px-2.5 py-1 text-xs text-fg-muted">
+                <AlertCircle className="h-3 w-3 text-fg-subtle" />
                 Not connected
               </span>
             )}
             <button
               type="button"
               onClick={() => void hcStatusQuery.refetch()}
-              className="rounded-md border border-rule bg-card px-2.5 py-1 text-xs font-medium text-ink-muted hover:text-ink cursor-pointer"
+              className="rounded-lg border border-border bg-surface px-2.5 py-1 text-xs font-medium text-fg-muted hover:text-fg hover:border-border-strong transition-colors cursor-pointer"
             >
               Test
             </button>
           </div>
-        </div>
-
-        <div className="rounded-lg border border-rule bg-card p-5 space-y-5">
-          <form
-            onSubmit={(e) => {
-              e.preventDefault()
-              if (!hcToken.trim()) return
-              updateHardcoverMutation.mutate()
-            }}
-            className="space-y-3"
-          >
-            <label
-              className="flex items-center gap-2 text-sm font-medium text-ink"
-              htmlFor="hc-token"
-            >
-              <Sparkles className="h-4 w-4 text-cloth" />
-              Personal Hardcover API token
-            </label>
-            <p className="text-xs text-ink-muted">
-              Stored encrypted at rest (AES-256-GCM). Copy the Bearer token from your Hardcover
-              account API settings.
-            </p>
-            <div className="flex flex-col sm:flex-row gap-2.5">
-              <input
-                id="hc-token"
-                type="password"
-                value={hcToken}
-                onChange={(e) => setHcToken(e.target.value)}
-                placeholder={
-                  me?.user.hardcover_connected
-                    ? 'Token saved — paste a new token to replace it'
-                    : 'Paste your Hardcover API token...'
-                }
-                className="flex-1 rounded-md border border-rule bg-paper px-3 py-2 font-mono text-xs text-ink placeholder:font-sans placeholder:text-sm placeholder:text-ink-faint focus:border-cloth focus:outline-none"
-              />
-              <button
-                type="submit"
-                disabled={!hcToken.trim() || updateHardcoverMutation.isPending}
-                className="inline-flex items-center justify-center gap-1.5 rounded-md bg-cloth px-4 py-2 text-sm font-medium text-white hover:bg-cloth-hover disabled:opacity-50 transition-colors cursor-pointer"
-              >
-                {updateHardcoverMutation.isPending ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : hcSaved ? (
-                  <>
-                    <Check className="h-4 w-4" />
-                    Saved
-                  </>
-                ) : (
-                  'Save token'
-                )}
-              </button>
-            </div>
-            {hcStatusQuery.data?.error && !hcStatusQuery.data.connected && (
-              <p className="text-xs text-wax">{hcStatusQuery.data.error}</p>
-            )}
-            {updateHardcoverMutation.isError && (
-              <p className="text-xs text-wax">{updateHardcoverMutation.error.message}</p>
-            )}
-          </form>
-
-          <div className="border-t border-rule pt-4 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h3 className="text-sm font-medium text-ink">Import reading status</h3>
-                <p className="text-xs text-ink-muted">
-                  Pull Currently Reading and Finished statuses from Hardcover for matched books in
-                  your library without overwriting active device progress.
-                </p>
-              </div>
-              <button
-                type="button"
-                disabled={!hardcoverConnected || importHardcoverStatusMutation.isPending}
-                onClick={() => importHardcoverStatusMutation.mutate()}
-                className="inline-flex items-center gap-1.5 rounded-md border border-rule bg-paper px-3.5 py-2 text-xs font-medium text-ink hover:border-cloth hover:text-cloth disabled:opacity-50 transition-colors cursor-pointer shrink-0"
-              >
-                {importHardcoverStatusMutation.isPending ? (
-                  <>
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    Importing...
-                  </>
-                ) : (
-                  <>
-                    <Download className="h-3.5 w-3.5" />
-                    Import Reading Status
-                  </>
-                )}
-              </button>
-            </div>
-
-            {hcImportResult && (
-              <div className="flex items-center gap-2 rounded-md border border-cloth/30 bg-cloth-soft px-3.5 py-2.5 text-sm text-cloth">
-                <CheckCircle2 className="h-4 w-4 shrink-0" />
-                <span>
-                  {hcImportResult.matched === 0
-                    ? 'Matched 0 books — no Hardcover reading statuses matched volumes in your library.'
-                    : `Matched ${hcImportResult.matched} ${hcImportResult.matched === 1 ? 'book' : 'books'} — updated ${hcImportResult.updated}, skipped ${hcImportResult.skipped} already in progress`}
-                </span>
-              </div>
-            )}
-
-            {importHardcoverStatusMutation.isError && (
-              <p className="rounded-md border border-wax/30 bg-wax-soft px-3.5 py-2.5 text-xs text-wax">
-                {importHardcoverStatusMutation.error.message}
-              </p>
-            )}
-          </div>
-        </div>
-      </section>
-
-      {/* 3. IMPORT EXISTING LIBRARY (BOOKORBIT MIGRATION) */}
-      <section className="space-y-4 border-t border-rule pt-8">
-        <div>
-          <h2 className="font-serif text-2xl font-medium text-ink">
-            Import existing library
-          </h2>
-          <p className="text-sm text-ink-muted">
-            Migrate books from an existing BookOrbit or Calibre folder on the server. Already
-            imported files are detected by hash and skipped automatically.
+        }
+      >
+        <form
+          onSubmit={(e) => {
+            e.preventDefault()
+            if (!hcToken.trim()) return
+            updateHardcoverMutation.mutate()
+          }}
+          className="p-6 space-y-3"
+        >
+          <label className="flex items-center gap-2 text-sm font-medium text-fg" htmlFor="hc-token">
+            <Sparkles className="h-4 w-4 text-fg-muted" />
+            Personal Hardcover API token
+          </label>
+          <p className="text-xs text-fg-muted">
+            Stored encrypted at rest (AES-256-GCM). Copy the Bearer token from your Hardcover
+            account API settings.
           </p>
-        </div>
+          <div className="flex flex-col sm:flex-row gap-2.5">
+            <input
+              id="hc-token"
+              type="password"
+              value={hcToken}
+              onChange={(e) => setHcToken(e.target.value)}
+              placeholder={
+                me?.user.hardcover_connected
+                  ? 'Token saved (paste a new token to replace)'
+                  : 'Paste your Hardcover API token...'
+              }
+              className="flex-1 rounded-lg border border-border bg-surface px-3 py-2 font-mono text-xs text-fg placeholder:font-sans placeholder:text-sm placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={!hcToken.trim() || updateHardcoverMutation.isPending}
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-fg hover:bg-primary-hover disabled:opacity-50 transition-colors cursor-pointer"
+            >
+              {updateHardcoverMutation.isPending ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : hcSaved ? (
+                <>
+                  <Check className="h-4 w-4" />
+                  Saved
+                </>
+              ) : (
+                'Save token'
+              )}
+            </button>
+          </div>
+          {hcStatusQuery.data?.error && !hcStatusQuery.data.connected && (
+            <p className="text-xs text-danger-fg">{hcStatusQuery.data.error}</p>
+          )}
+          {updateHardcoverMutation.isError && (
+            <p className="text-xs text-danger-fg">{updateHardcoverMutation.error.message}</p>
+          )}
+        </form>
 
-        <div className="rounded-lg border border-rule bg-card p-5 space-y-4">
+        <div className="p-6 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-medium text-fg">Import reading status</h3>
+              <p className="text-xs text-fg-muted">
+                Pull Currently Reading and Finished statuses from Hardcover for matched books
+                without overwriting active device progress.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={!hardcoverConnected || importHardcoverStatusMutation.isPending}
+              onClick={() => importHardcoverStatusMutation.mutate()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface px-3.5 py-2 text-xs font-medium text-fg hover:bg-fill-hover disabled:opacity-50 transition-colors cursor-pointer shrink-0"
+            >
+              {importHardcoverStatusMutation.isPending ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  Importing...
+                </>
+              ) : (
+                <>
+                  <Download className="h-3.5 w-3.5" />
+                  Import reading status
+                </>
+              )}
+            </button>
+          </div>
+
+          {hcImportResult && (
+            <div className="flex items-center gap-2 rounded-lg border border-success-border bg-success-soft px-3.5 py-2.5 text-xs text-success-fg">
+              <CheckCircle2 className="h-4 w-4 shrink-0" />
+              <span>
+                {hcImportResult.matched === 0
+                  ? 'Matched 0 books: no Hardcover reading statuses matched volumes in your library.'
+                  : `Matched ${hcImportResult.matched} ${hcImportResult.matched === 1 ? 'book' : 'books'}: updated ${hcImportResult.updated}, skipped ${hcImportResult.skipped} already in progress`}
+              </span>
+            </div>
+          )}
+
+          {importHardcoverStatusMutation.isError && (
+            <p className="rounded-lg border border-danger-border bg-danger-soft px-3.5 py-2 text-xs text-danger-fg">
+              {importHardcoverStatusMutation.error.message}
+            </p>
+          )}
+        </div>
+      </SettingsCard>
+
+      {/* 4. IMPORT EXISTING LIBRARY */}
+      <SettingsCard
+        title="Import existing library"
+        description="Migrate EPUBs from an existing BookOrbit or Calibre folder on the server. Duplicates are detected by hash."
+      >
+        <div className="p-6 space-y-4">
           <form onSubmit={handleScan} className="flex flex-col sm:flex-row gap-2.5">
             <div className="relative flex-1">
-              <FolderInput className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-faint" />
+              <FolderInput className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-fg-subtle" />
               <input
                 type="text"
                 value={scanDir}
                 onChange={(e) => setScanDir(e.target.value)}
                 placeholder="/data/bookorbit/books"
-                className="w-full rounded-md border border-rule bg-paper py-2 pl-9 pr-3 font-mono text-xs text-ink placeholder:text-ink-faint focus:border-cloth focus:outline-none"
+                className="w-full rounded-lg border border-border bg-surface py-2 pl-9 pr-3 font-mono text-xs text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
               />
             </div>
             <button
               type="submit"
               disabled={!scanDir.trim() || scanMutation.isPending}
-              className="inline-flex items-center justify-center gap-2 rounded-md bg-cloth px-4 py-2 text-sm font-medium text-white hover:bg-cloth-hover disabled:opacity-50 transition-colors cursor-pointer"
+              className="inline-flex items-center justify-center gap-2 rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-fg hover:bg-primary-hover disabled:opacity-50 transition-colors cursor-pointer"
             >
               {scanMutation.isPending ? (
                 <>
@@ -801,19 +807,19 @@ export function SettingsPage({ user }: SettingsPageProps) {
           </form>
 
           {scanMutation.isError && (
-            <p className="rounded-md border border-wax/30 bg-wax-soft px-3.5 py-2.5 text-sm text-wax">
+            <p className="rounded-lg border border-danger-border bg-danger-soft px-3.5 py-2.5 text-sm text-danger-fg">
               {scanMutation.error.message}
             </p>
           )}
 
           {importSummary && (
-            <p className="rounded-md border border-cloth/30 bg-cloth-soft px-3.5 py-2.5 text-sm text-cloth">
+            <p className="rounded-lg border border-success-border bg-success-soft px-3.5 py-2.5 text-sm text-success-fg">
               {importSummary}
             </p>
           )}
 
           {bulkImportMutation.isError && (
-            <p className="rounded-md border border-wax/30 bg-wax-soft px-3.5 py-2.5 text-sm text-wax">
+            <p className="rounded-lg border border-danger-border bg-danger-soft px-3.5 py-2.5 text-sm text-danger-fg">
               {bulkImportMutation.error.message}
             </p>
           )}
@@ -821,8 +827,8 @@ export function SettingsPage({ user }: SettingsPageProps) {
           {candidates !== null && (
             <div className="space-y-3 pt-2">
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <p className="text-xs text-ink-muted">
-                  Found <span className="font-mono font-medium text-ink">{candidates.length}</span>{' '}
+                <p className="text-xs text-fg-muted">
+                  Found <span className="font-mono font-medium text-fg">{candidates.length}</span>{' '}
                   EPUBs ({importableCandidates.length} new,{' '}
                   {candidates.length - importableCandidates.length} already imported)
                 </p>
@@ -839,7 +845,7 @@ export function SettingsPage({ user }: SettingsPageProps) {
                         }
                         setSelectedPaths(next)
                       }}
-                      className="text-xs font-medium text-cloth hover:underline cursor-pointer"
+                      className="text-xs font-medium text-fg hover:underline cursor-pointer"
                     >
                       {selectedCount === importableCandidates.length
                         ? 'Deselect all'
@@ -850,7 +856,7 @@ export function SettingsPage({ user }: SettingsPageProps) {
                       aria-label="Target shelf for import"
                       value={importShelfId}
                       onChange={(e) => setImportShelfId(e.target.value)}
-                      className="rounded-md border border-rule bg-paper px-2.5 py-1 text-xs text-ink focus:border-cloth focus:outline-none"
+                      className="rounded-lg border border-border bg-surface px-2.5 py-1 text-xs text-fg focus:border-border-strong focus:outline-none"
                     >
                       <option value="">No shelf</option>
                       {shelves.map((s) => (
@@ -864,7 +870,7 @@ export function SettingsPage({ user }: SettingsPageProps) {
                       type="button"
                       disabled={selectedCount === 0 || bulkImportMutation.isPending}
                       onClick={() => bulkImportMutation.mutate()}
-                      className="inline-flex items-center gap-1.5 rounded-md bg-cloth px-3 py-1.5 text-xs font-medium text-white hover:bg-cloth-hover disabled:opacity-50 cursor-pointer"
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3 py-1.5 text-xs font-medium text-primary-fg hover:bg-primary-hover disabled:opacity-50 cursor-pointer"
                     >
                       {bulkImportMutation.isPending && (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -876,11 +882,11 @@ export function SettingsPage({ user }: SettingsPageProps) {
               </div>
 
               {candidates.length === 0 ? (
-                <p className="text-sm text-ink-muted py-4 text-center">
+                <p className="text-sm text-fg-muted py-4 text-center">
                   No .epub files were found in that directory.
                 </p>
               ) : (
-                <div className="max-h-96 overflow-y-auto rounded-md border border-rule divide-y divide-rule">
+                <div className="max-h-96 overflow-y-auto rounded-lg border border-border divide-y divide-border">
                   {candidates.map((c) => {
                     const checked = !c.already_imported && Boolean(selectedPaths[c.path])
                     const hcMatch = matchedHardcover[c.path]
@@ -889,8 +895,8 @@ export function SettingsPage({ user }: SettingsPageProps) {
                         key={c.path}
                         className={`flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 text-sm ${
                           c.already_imported
-                            ? 'opacity-55 bg-surface/40'
-                            : 'hover:bg-surface/40'
+                            ? 'opacity-55 bg-surface-sunken/50'
+                            : 'hover:bg-fill-row-hover'
                         }`}
                       >
                         <label
@@ -908,19 +914,19 @@ export function SettingsPage({ user }: SettingsPageProps) {
                                 [c.path]: e.target.checked,
                               }))
                             }
-                            className="h-4 w-4 rounded accent-cloth shrink-0"
+                            className="h-4 w-4 rounded accent-primary shrink-0"
                           />
                           <div className="min-w-0">
                             <div className="flex flex-wrap items-center gap-2">
-                              <p className="font-medium text-ink truncate">
+                              <p className="font-medium text-fg truncate">
                                 {c.title || c.file_name}
                               </p>
                               {hcMatch && !c.already_imported && (
-                                <span className="inline-flex items-center gap-1 rounded-full bg-cloth-soft px-2 py-0.5 text-[11px] font-medium text-cloth max-w-[260px]">
+                                <span className="inline-flex items-center gap-1 rounded-full border border-border-strong bg-fill-selected px-2 py-0.5 text-[11px] font-medium text-fg max-w-[260px]">
                                   <Sparkles className="h-3 w-3 shrink-0" />
                                   <span className="truncate">{hcMatch.book.title}</span>
                                   {hcMatch.edition && (
-                                    <span className="font-mono text-[10px] opacity-80 shrink-0">
+                                    <span className="font-mono text-[10px] text-fg-muted shrink-0">
                                       #{hcMatch.edition.id}
                                     </span>
                                   )}
@@ -936,14 +942,14 @@ export function SettingsPage({ user }: SettingsPageProps) {
                                         return next
                                       })
                                     }}
-                                    className="ml-0.5 rounded-full p-0.5 hover:bg-cloth/15 cursor-pointer"
+                                    className="ml-0.5 rounded-full p-0.5 hover:bg-fill-hover cursor-pointer"
                                   >
                                     <X className="h-2.5 w-2.5" />
                                   </button>
                                 </span>
                               )}
                             </div>
-                            <p className="text-xs text-ink-muted truncate">
+                            <p className="text-xs text-fg-muted truncate">
                               {(c.authors ?? []).join(', ') || c.file_name}
                               {c.isbn13 ? ` · ${c.isbn13}` : ''}
                             </p>
@@ -951,21 +957,21 @@ export function SettingsPage({ user }: SettingsPageProps) {
                         </label>
 
                         <div className="flex items-center gap-2.5 shrink-0">
-                          <span className="font-mono text-xs text-ink-faint tabular-nums">
+                          <span className="font-mono text-xs text-fg-subtle tabular-nums">
                             {formatBytes(c.size_bytes)}
                           </span>
                           {c.already_imported ? (
-                            <span className="rounded-full bg-surface border border-rule px-2 py-0.5 text-[11px] text-ink-muted">
+                            <span className="rounded-full border border-border bg-surface-sunken px-2 py-0.5 text-[11px] text-fg-muted">
                               Imported
                             </span>
                           ) : (
                             <button
                               type="button"
                               onClick={() => setMatchingCandidate(c)}
-                              className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
                                 hcMatch
-                                  ? 'border-cloth/40 bg-cloth-soft/60 text-cloth hover:bg-cloth-soft'
-                                  : 'border-rule bg-paper text-ink-muted hover:border-rule-strong hover:text-ink'
+                                  ? 'border-border-strong bg-fill-selected text-fg'
+                                  : 'border-border bg-surface text-fg-muted hover:border-border-strong hover:text-fg'
                               }`}
                             >
                               <Sparkles className="h-3 w-3" />
@@ -981,26 +987,24 @@ export function SettingsPage({ user }: SettingsPageProps) {
             </div>
           )}
         </div>
-      </section>
+      </SettingsCard>
 
-      {/* 4. ACCOUNT PROFILE */}
-      <section className="space-y-4 border-t border-rule pt-8">
-        <div>
-          <h2 className="font-serif text-2xl font-medium text-ink">Account</h2>
-          <p className="text-sm text-ink-muted">Update your display name or web login password.</p>
-        </div>
-
+      {/* 5. ACCOUNT PROFILE */}
+      <SettingsCard
+        title="Account"
+        description="Update your display name or web login password."
+      >
         <form
           onSubmit={(e) => {
             e.preventDefault()
             updateProfileMutation.mutate()
           }}
-          className="rounded-lg border border-rule bg-card p-5 space-y-4"
+          className="p-6 space-y-4"
         >
           <div className="grid gap-4 sm:grid-cols-2">
             <div>
               <label
-                className="block text-xs font-medium text-ink-muted mb-1"
+                className="block text-xs font-medium text-fg-muted mb-1"
                 htmlFor="profile-display-name"
               >
                 Display name
@@ -1010,13 +1014,13 @@ export function SettingsPage({ user }: SettingsPageProps) {
                 type="text"
                 value={displayName}
                 onChange={(e) => setDisplayName(e.target.value)}
-                className="w-full rounded-md border border-rule bg-paper px-3 py-2 text-sm text-ink focus:border-cloth focus:outline-none"
+                className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-fg focus:border-border-strong focus:outline-none"
               />
             </div>
 
             <div>
               <label
-                className="block text-xs font-medium text-ink-muted mb-1"
+                className="block text-xs font-medium text-fg-muted mb-1"
                 htmlFor="profile-password"
               >
                 New web password (leave blank to keep)
@@ -1027,20 +1031,20 @@ export function SettingsPage({ user }: SettingsPageProps) {
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
                 placeholder="••••••••"
-                className="w-full rounded-md border border-rule bg-paper px-3 py-2 text-sm text-ink placeholder:text-ink-faint focus:border-cloth focus:outline-none"
+                className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
               />
             </div>
           </div>
 
           {updateProfileMutation.isError && (
-            <p className="text-xs text-wax">{updateProfileMutation.error.message}</p>
+            <p className="text-xs text-danger-fg">{updateProfileMutation.error.message}</p>
           )}
 
           <div className="flex justify-end">
             <button
               type="submit"
               disabled={updateProfileMutation.isPending}
-              className="inline-flex items-center gap-1.5 rounded-md bg-cloth px-4 py-2 text-sm font-medium text-white hover:bg-cloth-hover disabled:opacity-50 transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-fg hover:bg-primary-hover disabled:opacity-50 transition-colors cursor-pointer"
             >
               {updateProfileMutation.isPending ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
@@ -1055,42 +1059,34 @@ export function SettingsPage({ user }: SettingsPageProps) {
             </button>
           </div>
         </form>
-      </section>
+      </SettingsCard>
 
-      {/* 5. SYSTEM HEALTH & BACKGROUND JOBS (ADMIN ONLY) */}
+      {/* 6. SYSTEM HEALTH (ADMIN ONLY) */}
       {isAdmin && (
-        <section className="space-y-6 border-t border-rule pt-8">
-          <div className="space-y-4">
-            <div className="flex flex-wrap items-baseline justify-between gap-3">
-              <div className="flex items-center gap-2">
-                <Activity className="h-5 w-5 text-cloth" />
-                <div>
-                  <h2 className="font-serif text-2xl font-medium text-ink">System health</h2>
-                  <p className="text-sm text-ink-muted">
-                    Live connectivity checks for database, acquisition indexers, download client,
-                    and Hardcover.
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                disabled={adminHealthQuery.isFetching}
-                onClick={() => void adminHealthQuery.refetch()}
-                className="inline-flex items-center gap-1.5 rounded-md border border-rule bg-card px-3 py-1.5 text-xs font-medium text-ink-muted hover:border-rule-strong hover:text-ink transition-colors cursor-pointer"
-              >
-                <RefreshCw
-                  className={`h-3.5 w-3.5 ${adminHealthQuery.isFetching ? 'animate-spin' : ''}`}
-                />
-                Refresh
-              </button>
-            </div>
-
+        <SettingsCard
+          title="System health"
+          description="Live connectivity checks for PostgreSQL, Prowlarr, qBittorrent, and Hardcover."
+          action={
+            <button
+              type="button"
+              disabled={adminHealthQuery.isFetching}
+              onClick={() => void adminHealthQuery.refetch()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface px-3 py-1.5 text-xs font-medium text-fg-muted hover:border-border-strong hover:text-fg transition-colors cursor-pointer"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${adminHealthQuery.isFetching ? 'animate-spin' : ''}`}
+              />
+              Refresh
+            </button>
+          }
+        >
+          <div className="p-6">
             {adminHealthQuery.isError ? (
-              <p className="rounded-md border border-wax/30 bg-wax-soft px-3.5 py-2.5 text-sm text-wax">
+              <p className="rounded-lg border border-danger-border bg-danger-soft px-3.5 py-2.5 text-sm text-danger-fg">
                 Failed to check system health: {adminHealthQuery.error.message}
               </p>
             ) : adminHealthQuery.isLoading || !adminHealthQuery.data ? (
-              <div className="rounded-lg border border-rule bg-card p-5 text-sm text-ink-muted flex items-center gap-2">
+              <div className="text-sm text-fg-muted flex items-center gap-2">
                 <Loader2 className="h-4 w-4 animate-spin" />
                 Checking service health...
               </div>
@@ -1183,235 +1179,222 @@ export function SettingsPage({ user }: SettingsPageProps) {
               </div>
             )}
           </div>
-
-          {/* Background Jobs (River) */}
-          <div className="space-y-3">
-            <div className="flex flex-wrap items-baseline justify-between gap-3">
-              <div>
-                <h3 className="font-serif text-xl font-medium text-ink">
-                  Background jobs (River)
-                </h3>
-                <p className="text-xs text-ink-muted">
-                  Recent queued, running, completed, and failed background tasks.
-                </p>
-              </div>
-              <div className="flex items-center gap-2.5">
-                <span className="font-mono text-xs text-ink-faint tabular-nums">
-                  {adminJobs.length} {adminJobs.length === 1 ? 'job' : 'jobs'}
-                </span>
-                <button
-                  type="button"
-                  disabled={adminJobsQuery.isFetching}
-                  onClick={() => void adminJobsQuery.refetch()}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-rule bg-card px-3 py-1.5 text-xs font-medium text-ink-muted hover:border-rule-strong hover:text-ink transition-colors cursor-pointer"
-                >
-                  <RefreshCw
-                    className={`h-3.5 w-3.5 ${adminJobsQuery.isFetching ? 'animate-spin' : ''}`}
-                  />
-                  Refresh
-                </button>
-              </div>
-            </div>
-
-            {retryJobMutation.isError && (
-              <p className="rounded-md border border-wax/30 bg-wax-soft px-3.5 py-2 text-xs text-wax">
-                Failed to retry job: {retryJobMutation.error.message}
-              </p>
-            )}
-
-            {adminJobsQuery.isLoading ? (
-              <div className="rounded-lg border border-rule bg-card p-5 text-sm text-ink-muted flex items-center gap-2">
-                <Loader2 className="h-4 w-4 animate-spin" />
-                Loading background jobs...
-              </div>
-            ) : adminJobsQuery.isError ? (
-              <p className="rounded-md border border-wax/30 bg-wax-soft px-3.5 py-2.5 text-sm text-wax">
-                Could not load background jobs: {adminJobsQuery.error.message}
-              </p>
-            ) : adminJobs.length === 0 ? (
-              <div className="rounded-lg border border-rule bg-card px-5 py-6 text-center text-sm text-ink-muted">
-                No recent background jobs recorded.
-              </div>
-            ) : (
-              <div className="overflow-x-auto rounded-lg border border-rule bg-card">
-                <table className="w-full text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-rule bg-surface/60 font-medium text-ink-muted">
-                      <th className="px-3.5 py-2.5">Kind</th>
-                      <th className="px-3.5 py-2.5">State</th>
-                      <th className="px-3.5 py-2.5">Attempts</th>
-                      <th className="px-3.5 py-2.5">Timestamp</th>
-                      <th className="px-3.5 py-2.5">Error</th>
-                      <th className="px-3.5 py-2.5 text-right">Action</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-rule">
-                    {adminJobs.map((job) => {
-                      const canRetry =
-                        job.state === 'discarded' ||
-                        job.state === 'retryable' ||
-                        job.state === 'cancelled'
-                      const retrying =
-                        retryJobMutation.isPending && retryJobMutation.variables === job.id
-                      const latestError =
-                        job.errors && job.errors.length > 0
-                          ? job.errors[job.errors.length - 1]
-                          : ''
-                      const ts = job.finalized_at || job.attempted_at || job.created_at
-                      return (
-                        <tr key={job.id} className="hover:bg-surface/40">
-                          <td className="px-3.5 py-2.5 whitespace-nowrap">
-                            <span className="font-mono font-medium text-ink">{job.kind}</span>
-                            <span className="ml-1.5 font-mono text-[11px] text-ink-faint">
-                              #{job.id}
-                            </span>
-                          </td>
-                          <td className="px-3.5 py-2.5 whitespace-nowrap">
-                            <JobStateBadge state={job.state} />
-                          </td>
-                          <td className="px-3.5 py-2.5 font-mono text-ink-muted tabular-nums whitespace-nowrap">
-                            {job.attempt}/{job.max_attempts}
-                          </td>
-                          <td
-                            title={formatDateTime(ts)}
-                            className="px-3.5 py-2.5 font-mono text-ink-muted tabular-nums whitespace-nowrap"
-                          >
-                            {formatRelativeTime(ts) || '—'}
-                          </td>
-                          <td className="px-3.5 py-2.5 max-w-[240px]">
-                            {latestError ? (
-                              <span
-                                title={latestError}
-                                className="block truncate font-mono text-[11px] text-wax"
-                              >
-                                {latestError}
-                              </span>
-                            ) : (
-                              <span className="text-ink-faint">—</span>
-                            )}
-                          </td>
-                          <td className="px-3.5 py-2.5 text-right whitespace-nowrap">
-                            {canRetry ? (
-                              <button
-                                type="button"
-                                disabled={retrying}
-                                onClick={() => retryJobMutation.mutate(job.id)}
-                                className="inline-flex items-center gap-1 rounded-md border border-rule bg-paper px-2.5 py-1 text-[11px] font-medium text-ink hover:border-cloth hover:text-cloth disabled:opacity-50 transition-colors cursor-pointer"
-                              >
-                                {retrying ? (
-                                  <Loader2 className="h-3 w-3 animate-spin" />
-                                ) : (
-                                  <RotateCcw className="h-3 w-3" />
-                                )}
-                                Retry
-                              </button>
-                            ) : (
-                              <span className="text-ink-faint">—</span>
-                            )}
-                          </td>
-                        </tr>
-                      )
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-        </section>
+        </SettingsCard>
       )}
 
-      {/* 6. USERS (ADMIN ONLY) */}
+      {/* 7. BACKGROUND JOBS (RIVER) - ADMIN ONLY */}
       {isAdmin && (
-        <section className="space-y-5 border-t border-rule pt-8">
-          <div className="flex items-center gap-2">
-            <Users className="h-5 w-5 text-cloth" />
-            <div>
-              <h2 className="font-serif text-2xl font-medium text-ink">Household users</h2>
-              <p className="text-sm text-ink-muted">
-                Each person gets their own reading progress, KOSync credentials, OPDS feed, and
-                personal shelves while sharing the book catalog.
+        <SettingsCard
+          title="Background jobs (River)"
+          description="Recent queued, running, completed, and failed background tasks."
+          badge={
+            <span className="rounded-md bg-fill-muted px-2 py-0.5 font-mono text-[11px] text-fg-muted tabular-nums">
+              {adminJobs.length}
+            </span>
+          }
+          action={
+            <button
+              type="button"
+              disabled={adminJobsQuery.isFetching}
+              onClick={() => void adminJobsQuery.refetch()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface px-3 py-1.5 text-xs font-medium text-fg-muted hover:border-border-strong hover:text-fg transition-colors cursor-pointer"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${adminJobsQuery.isFetching ? 'animate-spin' : ''}`}
+              />
+              Refresh
+            </button>
+          }
+        >
+          {retryJobMutation.isError && (
+            <div className="px-6 py-3">
+              <p className="rounded-lg border border-danger-border bg-danger-soft px-3.5 py-2 text-xs text-danger-fg">
+                Failed to retry job: {retryJobMutation.error.message}
               </p>
             </div>
-          </div>
+          )}
 
-          <div className="rounded-lg border border-rule bg-card overflow-hidden">
-            {usersQuery.isLoading ? (
-              <div className="p-6 text-sm text-ink-muted flex items-center gap-2">
-                <Loader2 className="h-4 w-4 animate-spin" />
-                Loading users...
-              </div>
-            ) : (
-              <div className="divide-y divide-rule">
-                {(usersQuery.data ?? []).map((u) => (
-                  <div
-                    key={u.id}
-                    className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5"
-                  >
-                    <div className="flex items-center gap-3 min-w-0">
-                      <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-surface border border-rule text-xs font-semibold text-ink">
-                        {(u.display_name || u.username).slice(0, 1).toUpperCase()}
-                      </div>
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2">
-                          <p className="text-sm font-medium text-ink truncate">
-                            {u.display_name || u.username}
-                          </p>
-                          <span className="text-xs text-ink-faint">@{u.username}</span>
-                          {u.role === 'admin' && (
-                            <span className="inline-flex items-center gap-1 rounded-full bg-cloth-soft px-2 py-0.5 text-[11px] font-medium text-cloth">
-                              <Shield className="h-3 w-3" />
-                              Admin
+          {adminJobsQuery.isLoading ? (
+            <div className="p-6 text-sm text-fg-muted flex items-center gap-2">
+              <Loader2 className="h-4 w-4 animate-spin" />
+              Loading background jobs...
+            </div>
+          ) : adminJobsQuery.isError ? (
+            <div className="p-6">
+              <p className="rounded-lg border border-danger-border bg-danger-soft px-3.5 py-2.5 text-sm text-danger-fg">
+                Could not load background jobs: {adminJobsQuery.error.message}
+              </p>
+            </div>
+          ) : adminJobs.length === 0 ? (
+            <div className="px-6 py-6 text-center text-sm text-fg-muted">
+              No recent background jobs recorded.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="border-b border-border bg-surface-sunken font-medium text-fg-muted">
+                    <th className="px-4 py-2.5">Kind</th>
+                    <th className="px-4 py-2.5">State</th>
+                    <th className="px-4 py-2.5">Attempts</th>
+                    <th className="px-4 py-2.5">Timestamp</th>
+                    <th className="px-4 py-2.5">Error</th>
+                    <th className="px-4 py-2.5 text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border">
+                  {adminJobs.map((job) => {
+                    const canRetry =
+                      job.state === 'discarded' ||
+                      job.state === 'retryable' ||
+                      job.state === 'cancelled'
+                    const retrying =
+                      retryJobMutation.isPending && retryJobMutation.variables === job.id
+                    const latestError =
+                      job.errors && job.errors.length > 0 ? job.errors[job.errors.length - 1] : ''
+                    const ts = job.finalized_at || job.attempted_at || job.created_at
+                    return (
+                      <tr key={job.id} className="hover:bg-fill-row-hover">
+                        <td className="px-4 py-2.5 whitespace-nowrap">
+                          <span className="font-mono font-medium text-fg">{job.kind}</span>
+                          <span className="ml-1.5 font-mono text-[11px] text-fg-subtle">
+                            #{job.id}
+                          </span>
+                        </td>
+                        <td className="px-4 py-2.5 whitespace-nowrap">
+                          <JobStateBadge state={job.state} />
+                        </td>
+                        <td className="px-4 py-2.5 font-mono text-fg-muted tabular-nums whitespace-nowrap">
+                          {job.attempt}/{job.max_attempts}
+                        </td>
+                        <td
+                          title={formatDateTime(ts)}
+                          className="px-4 py-2.5 font-mono text-fg-muted tabular-nums whitespace-nowrap"
+                        >
+                          {formatRelativeTime(ts) || '—'}
+                        </td>
+                        <td className="px-4 py-2.5 max-w-[240px]">
+                          {latestError ? (
+                            <span
+                              title={latestError}
+                              className="block truncate font-mono text-[11px] text-danger-fg"
+                            >
+                              {latestError}
                             </span>
+                          ) : (
+                            <span className="text-fg-subtle">—</span>
                           )}
-                        </div>
-                        <p className="font-mono text-[11px] text-ink-faint">
-                          KOSync: {u.kosync_username}
-                          {u.hardcover_connected ? ' · Hardcover linked' : ''}
-                        </p>
-                      </div>
-                    </div>
+                        </td>
+                        <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                          {canRetry ? (
+                            <button
+                              type="button"
+                              disabled={retrying}
+                              onClick={() => retryJobMutation.mutate(job.id)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-border bg-surface px-2.5 py-1 text-[11px] font-medium text-fg hover:bg-fill-hover disabled:opacity-50 transition-colors cursor-pointer"
+                            >
+                              {retrying ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <RotateCcw className="h-3 w-3" />
+                              )}
+                              Retry
+                            </button>
+                          ) : (
+                            <span className="text-fg-subtle">—</span>
+                          )}
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </SettingsCard>
+      )}
 
-                    {u.id !== user.id && (
-                      <button
-                        type="button"
-                        disabled={deleteUserMutation.isPending}
-                        onClick={() => {
-                          if (
-                            window.confirm(
-                              `Delete user "${u.display_name || u.username}"? Their reading progress and private shelves will be removed.`,
-                            )
-                          ) {
-                            deleteUserMutation.mutate(u.id)
-                          }
-                        }}
-                        className="inline-flex items-center gap-1 rounded-md border border-rule bg-paper px-2.5 py-1.5 text-xs font-medium text-ink-muted hover:border-wax/40 hover:text-wax transition-colors cursor-pointer"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                        Remove
-                      </button>
-                    )}
+      {/* 8. HOUSEHOLD USERS (ADMIN ONLY) */}
+      {isAdmin && (
+        <SettingsCard
+          title="Household users"
+          description="Each person gets their own reading progress, KOSync credentials, OPDS feed, and personal shelves while sharing the book catalog."
+        >
+          {usersQuery.isLoading ? (
+            <div className="p-6 text-sm text-fg-muted flex items-center gap-2">
+              <Loader2 className="h-4 w-4 animate-spin" />
+              Loading users...
+            </div>
+          ) : (
+            (usersQuery.data ?? []).map((u) => (
+              <div
+                key={u.id}
+                className="flex flex-wrap items-center justify-between gap-3 px-6 py-3.5"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-border bg-fill-muted text-xs font-semibold text-fg">
+                    {(u.display_name || u.username).slice(0, 1).toUpperCase()}
                   </div>
-                ))}
-              </div>
-            )}
-          </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <p className="text-sm font-medium text-fg truncate">
+                        {u.display_name || u.username}
+                      </p>
+                      <span className="text-xs text-fg-subtle">@{u.username}</span>
+                      {u.role === 'admin' && (
+                        <span className="inline-flex items-center gap-1 rounded-full border border-border bg-surface-sunken px-2 py-0.5 text-[11px] font-medium text-fg">
+                          <Shield className="h-3 w-3" />
+                          Admin
+                        </span>
+                      )}
+                    </div>
+                    <p className="font-mono text-[11px] text-fg-subtle">
+                      KOSync: {u.kosync_username}
+                      {u.hardcover_connected ? ' · Hardcover linked' : ''}
+                    </p>
+                  </div>
+                </div>
 
+                {u.id !== user.id && (
+                  <button
+                    type="button"
+                    disabled={deleteUserMutation.isPending}
+                    onClick={() => {
+                      if (
+                        window.confirm(
+                          `Delete user "${u.display_name || u.username}"? Their reading progress and private shelves will be removed.`,
+                        )
+                      ) {
+                        deleteUserMutation.mutate(u.id)
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs font-medium text-fg-muted hover:border-danger-border hover:bg-danger-soft hover:text-danger-fg transition-colors cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Remove
+                  </button>
+                )}
+              </div>
+            ))
+          )}
+
+          {/* Add Household Member Form */}
           <form
             onSubmit={(e) => {
               e.preventDefault()
               if (!newUserUsername.trim() || !newUserPassword) return
               createUserMutation.mutate()
             }}
-            className="rounded-lg border border-rule bg-card p-5 space-y-4"
+            className="p-6 space-y-4 bg-surface-sunken/40"
           >
             <div className="flex items-center gap-2">
-              <UserPlus className="h-4 w-4 text-cloth" />
-              <h3 className="text-sm font-medium text-ink">Add household member</h3>
+              <UserPlus className="h-4 w-4 text-fg-muted" />
+              <h3 className="text-sm font-medium text-fg">Add household member</h3>
             </div>
 
             <div className="grid gap-3.5 sm:grid-cols-2">
               <div>
-                <label className="block text-xs font-medium text-ink-muted mb-1" htmlFor="nu-user">
+                <label className="block text-xs font-medium text-fg-muted mb-1" htmlFor="nu-user">
                   Username
                 </label>
                 <input
@@ -1421,13 +1404,13 @@ export function SettingsPage({ user }: SettingsPageProps) {
                   value={newUserUsername}
                   onChange={(e) => setNewUserUsername(e.target.value)}
                   placeholder="partner"
-                  className="w-full rounded-md border border-rule bg-paper px-3 py-2 text-sm text-ink placeholder:text-ink-faint focus:border-cloth focus:outline-none"
+                  className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
                 />
               </div>
 
               <div>
                 <label
-                  className="block text-xs font-medium text-ink-muted mb-1"
+                  className="block text-xs font-medium text-fg-muted mb-1"
                   htmlFor="nu-display"
                 >
                   Display name
@@ -1438,12 +1421,12 @@ export function SettingsPage({ user }: SettingsPageProps) {
                   value={newUserDisplay}
                   onChange={(e) => setNewUserDisplay(e.target.value)}
                   placeholder="Sam"
-                  className="w-full rounded-md border border-rule bg-paper px-3 py-2 text-sm text-ink placeholder:text-ink-faint focus:border-cloth focus:outline-none"
+                  className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
                 />
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-ink-muted mb-1" htmlFor="nu-pass">
+                <label className="block text-xs font-medium text-fg-muted mb-1" htmlFor="nu-pass">
                   Password
                 </label>
                 <input
@@ -1453,19 +1436,19 @@ export function SettingsPage({ user }: SettingsPageProps) {
                   value={newUserPassword}
                   onChange={(e) => setNewUserPassword(e.target.value)}
                   placeholder="Minimum 8 characters"
-                  className="w-full rounded-md border border-rule bg-paper px-3 py-2 text-sm text-ink placeholder:text-ink-faint focus:border-cloth focus:outline-none"
+                  className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
                 />
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-ink-muted mb-1" htmlFor="nu-role">
+                <label className="block text-xs font-medium text-fg-muted mb-1" htmlFor="nu-role">
                   Role
                 </label>
                 <select
                   id="nu-role"
                   value={newUserRole}
                   onChange={(e) => setNewUserRole(e.target.value as 'member' | 'admin')}
-                  className="w-full rounded-md border border-rule bg-paper px-3 py-2 text-sm text-ink focus:border-cloth focus:outline-none"
+                  className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-fg focus:border-border-strong focus:outline-none"
                 >
                   <option value="member">Member</option>
                   <option value="admin">Admin</option>
@@ -1474,7 +1457,7 @@ export function SettingsPage({ user }: SettingsPageProps) {
             </div>
 
             {createUserMutation.isError && (
-              <p className="text-xs text-wax">{createUserMutation.error.message}</p>
+              <p className="text-xs text-danger-fg">{createUserMutation.error.message}</p>
             )}
 
             <div className="flex justify-end">
@@ -1483,14 +1466,14 @@ export function SettingsPage({ user }: SettingsPageProps) {
                 disabled={
                   !newUserUsername.trim() || !newUserPassword || createUserMutation.isPending
                 }
-                className="inline-flex items-center gap-1.5 rounded-md bg-cloth px-4 py-2 text-sm font-medium text-white hover:bg-cloth-hover disabled:opacity-50 transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-fg hover:bg-primary-hover disabled:opacity-50 transition-colors cursor-pointer"
               >
                 {createUserMutation.isPending && <Loader2 className="h-4 w-4 animate-spin" />}
                 Create user
               </button>
             </div>
           </form>
-        </section>
+        </SettingsCard>
       )}
 
       {/* Hardcover Picker Modal for BookOrbit Scan Candidates */}
@@ -1500,7 +1483,7 @@ export function SettingsPage({ user }: SettingsPageProps) {
         title="Match Hardcover edition"
         subtitle={
           matchingCandidate
-            ? `${matchingCandidate.title || matchingCandidate.file_name}${(matchingCandidate.authors ?? []).length > 0 ? ` — ${(matchingCandidate.authors ?? []).join(', ')}` : ''}`
+            ? `${matchingCandidate.title || matchingCandidate.file_name}${(matchingCandidate.authors ?? []).length > 0 ? ` · ${(matchingCandidate.authors ?? []).join(', ')}` : ''}`
             : undefined
         }
         maxWidth="lg"
@@ -1588,38 +1571,34 @@ function UnlinkedKOSyncRow({
     Boolean(item.suggested_book_id) && effectiveBookId === item.suggested_book_id
 
   return (
-    <div className="p-4 space-y-3">
+    <div className="px-6 py-4 space-y-3">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="space-y-1.5 min-w-0">
           {(item.title_hint || item.authors_hint) && (
             <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
               {item.title_hint && (
-                <p className="font-serif text-base font-medium text-ink leading-snug">
-                  {item.title_hint}
-                </p>
+                <p className="text-sm font-medium text-fg leading-snug">{item.title_hint}</p>
               )}
-              {item.authors_hint && (
-                <p className="text-xs text-ink-muted">{item.authors_hint}</p>
-              )}
+              {item.authors_hint && <p className="text-xs text-fg-muted">{item.authors_hint}</p>}
             </div>
           )}
 
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0">
             <code
               title={item.document_hash}
-              className="rounded bg-surface border border-rule px-2 py-0.5 font-mono text-xs text-ink"
+              className="rounded-md border border-border bg-surface-sunken px-2 py-0.5 font-mono text-xs text-fg"
             >
               {item.document_hash.slice(0, 12)}
             </code>
-            <span className="text-sm font-medium text-ink">
+            <span className="text-xs font-medium text-fg">
               {item.device || item.device_id || 'Unknown device'}
             </span>
-            <span className="font-mono text-xs font-medium text-cloth tabular-nums">
+            <span className="font-mono text-xs font-medium text-fg tabular-nums">
               {formatPercent(item.percentage)}
             </span>
             <span
               title={formatDateTime(item.updated_at)}
-              className="font-mono text-xs text-ink-faint tabular-nums"
+              className="font-mono text-xs text-fg-subtle tabular-nums"
             >
               {formatRelativeTime(item.updated_at) || '—'}
             </span>
@@ -1630,7 +1609,7 @@ function UnlinkedKOSyncRow({
                     ? `Suggested match: ${item.suggested_book_title}`
                     : 'Suggested library match'
                 }
-                className="inline-flex items-center gap-1 rounded-full bg-cloth-soft px-2 py-0.5 text-[11px] font-medium text-cloth"
+                className="inline-flex items-center gap-1 rounded-full border border-success-border bg-success-soft px-2 py-0.5 text-[11px] font-medium text-success-fg"
               >
                 <Sparkles className="h-3 w-3 shrink-0" />
                 Suggested match
@@ -1645,7 +1624,7 @@ function UnlinkedKOSyncRow({
           disabled={deleting || linking}
           onClick={onDelete}
           aria-label={`Delete unlinked progress ${item.document_hash.slice(0, 12)}`}
-          className="inline-flex items-center gap-1 rounded-md border border-rule bg-paper px-2 py-1 text-xs font-medium text-ink-muted hover:border-wax/40 hover:text-wax disabled:opacity-50 transition-colors cursor-pointer"
+          className="inline-flex items-center gap-1 rounded-lg border border-border bg-surface px-2.5 py-1 text-xs font-medium text-fg-muted hover:border-danger-border hover:bg-danger-soft hover:text-danger-fg disabled:opacity-50 transition-colors cursor-pointer"
         >
           {deleting ? (
             <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1658,14 +1637,14 @@ function UnlinkedKOSyncRow({
 
       <div className="flex flex-col sm:flex-row gap-2">
         <div className="relative sm:w-48">
-          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-faint" />
+          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-fg-subtle" />
           <input
             type="text"
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
             placeholder="Filter books..."
             aria-label="Filter library books"
-            className="w-full rounded-md border border-rule bg-paper py-1.5 pl-8 pr-2.5 text-xs text-ink placeholder:text-ink-faint focus:border-cloth focus:outline-none"
+            className="w-full rounded-lg border border-border bg-surface py-1.5 pl-8 pr-2.5 text-xs text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
           />
         </div>
 
@@ -1674,8 +1653,8 @@ function UnlinkedKOSyncRow({
           value={effectiveBookId}
           onChange={(e) => setSelectedBookId(e.target.value)}
           disabled={booksLoading || linking}
-          className={`flex-1 min-w-0 rounded-md border bg-paper px-2.5 py-1.5 text-xs text-ink focus:border-cloth focus:outline-none ${
-            isSuggestedSelected ? 'border-cloth/50' : 'border-rule'
+          className={`flex-1 min-w-0 rounded-lg border bg-surface px-2.5 py-1.5 text-xs text-fg focus:border-border-strong focus:outline-none ${
+            isSuggestedSelected ? 'border-border-strong' : 'border-border'
           }`}
         >
           <option value="">
@@ -1688,7 +1667,7 @@ function UnlinkedKOSyncRow({
           {filteredBooks.map((b) => (
             <option key={b.book.id} value={b.book.id}>
               {b.book.id === item.suggested_book_id ? '★ ' : ''}
-              {b.book.title} — {formatAuthors(b.book)}
+              {b.book.title} · {formatAuthors(b.book)}
             </option>
           ))}
         </select>
@@ -1697,10 +1676,14 @@ function UnlinkedKOSyncRow({
           type="button"
           disabled={!effectiveBookId || linking}
           onClick={() => onLink(effectiveBookId)}
-          className="inline-flex items-center justify-center gap-1.5 rounded-md bg-cloth px-3 py-1.5 text-xs font-medium text-white hover:bg-cloth-hover disabled:opacity-50 transition-colors cursor-pointer shrink-0"
+          className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-primary px-3 py-1.5 text-xs font-medium text-primary-fg hover:bg-primary-hover disabled:opacity-50 transition-colors cursor-pointer shrink-0"
         >
-          {linking ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Link2 className="h-3.5 w-3.5" />}
-          Link to Book
+          {linking ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          ) : (
+            <Link2 className="h-3.5 w-3.5" />
+          )}
+          Link to book
         </button>
       </div>
     </div>
@@ -1720,28 +1703,28 @@ function HealthTile({
 }) {
   const dotClass =
     tone === 'green'
-      ? 'bg-emerald-600 dark:bg-emerald-400'
+      ? 'bg-success-solid'
       : tone === 'amber'
-        ? 'bg-amber-500 dark:bg-amber-400'
-        : 'bg-red-600 dark:bg-red-400'
+        ? 'bg-warning-solid'
+        : 'bg-danger-solid'
 
   const labelClass =
     tone === 'green'
-      ? 'text-cloth'
+      ? 'text-success-fg'
       : tone === 'amber'
-        ? 'text-gilt'
-        : 'text-wax'
+        ? 'text-warning-fg'
+        : 'text-danger-fg'
 
   return (
-    <div className="rounded-lg border border-rule bg-card p-4 space-y-1.5">
+    <div className="rounded-xl border border-border bg-surface p-3.5 space-y-1.5">
       <div className="flex items-center justify-between gap-2">
-        <span className="font-serif text-base font-medium text-ink">{name}</span>
+        <span className="text-sm font-medium text-fg">{name}</span>
         <span className={`inline-flex items-center gap-1.5 text-[11px] font-medium ${labelClass}`}>
           <span className={`h-2 w-2 rounded-full ${dotClass}`} />
           {statusLabel}
         </span>
       </div>
-      <p title={detail} className="break-words font-mono text-xs leading-relaxed text-ink-muted">
+      <p title={detail} className="break-words font-mono text-xs leading-relaxed text-fg-muted">
         {detail}
       </p>
     </div>
@@ -1751,13 +1734,13 @@ function HealthTile({
 function JobStateBadge({ state }: { state: RiverJob['state'] }) {
   const cls =
     state === 'completed'
-      ? 'bg-cloth-soft text-cloth'
+      ? 'border-success-border bg-success-soft text-success-fg'
       : state === 'discarded' || state === 'cancelled'
-        ? 'bg-wax-soft text-wax'
-        : 'bg-gilt-soft text-gilt'
+        ? 'border-danger-border bg-danger-soft text-danger-fg'
+        : 'border-warning-border bg-warning-soft text-warning-fg'
 
   return (
-    <span className={`inline-flex rounded-full px-2 py-0.5 text-[11px] font-medium ${cls}`}>
+    <span className={`inline-flex rounded-full border px-2 py-0.5 text-[11px] font-medium ${cls}`}>
       {state}
     </span>
   )
@@ -1788,11 +1771,11 @@ function CopyField({
   return (
     <div className="space-y-1">
       <div className="flex items-center justify-between">
-        <span className="text-xs font-medium text-ink-muted">{label}</span>
-        {copied && <span className="text-[11px] font-medium text-cloth">Copied</span>}
+        <span className="text-xs font-medium text-fg-muted">{label}</span>
+        {copied && <span className="text-[11px] font-medium text-success-fg">Copied</span>}
       </div>
-      <div className="flex items-center gap-1.5 rounded-md border border-rule bg-paper px-2.5 py-1.5">
-        <code className="flex-1 truncate font-mono text-xs text-ink select-all">
+      <div className="flex items-center gap-1.5 rounded-lg border border-border bg-surface px-2.5 py-1.5">
+        <code className="flex-1 truncate font-mono text-xs text-fg select-all">
           {value || '—'}
         </code>
         <button
@@ -1800,12 +1783,16 @@ function CopyField({
           onClick={handleCopy}
           disabled={!value}
           aria-label={`Copy ${label}`}
-          className="rounded p-1 text-ink-faint hover:bg-surface hover:text-ink disabled:opacity-40 transition-colors cursor-pointer"
+          className="rounded-md p-1 text-fg-subtle hover:bg-fill-hover hover:text-fg disabled:opacity-40 transition-colors cursor-pointer"
         >
-          {copied ? <Check className="h-3.5 w-3.5 text-cloth" /> : <Copy className="h-3.5 w-3.5" />}
+          {copied ? (
+            <Check className="h-3.5 w-3.5 text-success-fg" />
+          ) : (
+            <Copy className="h-3.5 w-3.5" />
+          )}
         </button>
       </div>
-      {hint && <p className="text-[11px] text-ink-faint">{hint}</p>}
+      {hint && <p className="text-[11px] text-fg-subtle">{hint}</p>}
     </div>
   )
 }

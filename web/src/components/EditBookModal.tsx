@@ -1,10 +1,20 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { Check, CheckCircle2, ImageUp, Loader2, Lock, Sparkles, Unlock } from 'lucide-react'
+import {
+  Check,
+  CheckCircle2,
+  Image as ImageIcon,
+  ImageUp,
+  Loader2,
+  Lock,
+  Sparkles,
+  Unlock,
+} from 'lucide-react'
 import { api } from '../lib/api'
 import { coverUrl as buildCoverUrl } from '../lib/format'
 import type { Book, UpdateBookInput } from '../lib/types'
 import { BookCover } from './BookCover'
+import { CoverPickerModal } from './CoverPickerModal'
 import { HardcoverPicker, type HardcoverSelection } from './HardcoverPicker'
 import { Modal } from './Modal'
 
@@ -18,6 +28,7 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
   const qc = useQueryClient()
   const coverInputRef = useRef<HTMLInputElement>(null)
   const [tab, setTab] = useState<'fields' | 'hardcover'>('fields')
+  const [coverPickerOpen, setCoverPickerOpen] = useState(false)
 
   const [title, setTitle] = useState(book.title)
   const [authorsStr, setAuthorsStr] = useState(
@@ -36,6 +47,7 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
   const [description, setDescription] = useState(book.description ?? '')
   const [coverUrl, setCoverUrl] = useState('')
   const [coverRev, setCoverRev] = useState(book.metadata_rev)
+  const [coverUpdatedAt, setCoverUpdatedAt] = useState(book.updated_at)
   const [hasCover, setHasCover] = useState(Boolean(book.cover_path))
   const [coverUploadError, setCoverUploadError] = useState<string | null>(null)
   const [coverUploadSuccess, setCoverUploadSuccess] = useState<string | null>(null)
@@ -57,6 +69,7 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
   useEffect(() => {
     if (!open) return
     setTab('fields')
+    setCoverPickerOpen(false)
     setTitle(book.title)
     setAuthorsStr((book.authors ?? []).map((a) => a.name).join(', ') || book.authors_text)
     setSeriesName(book.series_name ?? '')
@@ -68,6 +81,7 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
     setDescription(book.description ?? '')
     setCoverUrl('')
     setCoverRev(book.metadata_rev)
+    setCoverUpdatedAt(book.updated_at)
     setHasCover(Boolean(book.cover_path))
     setCoverUploadError(null)
     setCoverUploadSuccess(null)
@@ -76,7 +90,7 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
     setHcSelection(null)
     setLockedFields(book.locked_fields ?? [])
     // Only reset form fields when modal opens or switches to a different book
-    // so live cover uploads do not wipe unsaved metadata edits.
+    // so live cover updates do not wipe unsaved metadata edits.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, book.id])
 
@@ -134,6 +148,7 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
       setCoverUploadSuccess('Cover uploaded and updated.')
       const nextRev = updated?.book?.metadata_rev
       setCoverRev((prev) => (nextRev !== undefined && nextRev !== prev ? nextRev : prev + 1))
+      setCoverUpdatedAt(updated?.book?.updated_at ?? new Date().toISOString())
       setHasCover(true)
       if (updated?.book) {
         qc.setQueryData(['book', book.id], updated)
@@ -199,375 +214,407 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
   }
 
   return (
-    <Modal
-      open={open}
-      onClose={onClose}
-      title="Edit metadata"
-      subtitle="Update bibliographic fields directly or pull an edition from Hardcover."
-      maxWidth="xl"
-      footer={
-        <>
+    <>
+      <Modal
+        open={open}
+        onClose={onClose}
+        title="Edit metadata"
+        subtitle="Update bibliographic fields directly or pull an edition from Hardcover."
+        maxWidth="xl"
+        footer={
+          <>
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg border border-border bg-surface-raised px-4 py-2 text-sm font-medium text-fg hover:bg-fill-hover transition-colors cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="edit-book-form"
+              disabled={updateMutation.isPending}
+              className="inline-flex items-center gap-2 rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-fg hover:bg-primary-hover disabled:opacity-50 transition-colors cursor-pointer"
+            >
+              {updateMutation.isPending ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Saving...
+                </>
+              ) : (
+                <>
+                  <Check className="h-4 w-4" />
+                  Save changes
+                </>
+              )}
+            </button>
+          </>
+        }
+      >
+        <div className="mb-5 flex border-b border-border gap-6">
           <button
             type="button"
-            onClick={onClose}
-            className="rounded-md border border-rule bg-paper px-4 py-2 text-sm font-medium text-ink hover:bg-surface transition-colors cursor-pointer"
+            onClick={() => setTab('fields')}
+            className={`pb-2.5 text-sm font-medium border-b-2 transition-colors cursor-pointer ${
+              tab === 'fields'
+                ? 'border-fg text-fg'
+                : 'border-transparent text-fg-muted hover:text-fg'
+            }`}
           >
-            Cancel
+            Book details
           </button>
           <button
-            type="submit"
-            form="edit-book-form"
-            disabled={updateMutation.isPending}
-            className="inline-flex items-center gap-2 rounded-md bg-cloth px-4 py-2 text-sm font-medium text-white hover:bg-cloth-hover disabled:opacity-50 transition-colors cursor-pointer"
+            type="button"
+            onClick={() => setTab('hardcover')}
+            className={`inline-flex items-center gap-1.5 pb-2.5 text-sm font-medium border-b-2 transition-colors cursor-pointer ${
+              tab === 'hardcover'
+                ? 'border-fg text-fg'
+                : 'border-transparent text-fg-muted hover:text-fg'
+            }`}
           >
-            {updateMutation.isPending ? (
-              <>
-                <Loader2 className="h-4 w-4 animate-spin" />
-                Saving...
-              </>
-            ) : (
-              <>
-                <Check className="h-4 w-4" />
-                Save changes
-              </>
-            )}
+            <Sparkles className="h-3.5 w-3.5" />
+            Match Hardcover
           </button>
-        </>
-      }
-    >
-      <div className="mb-5 flex border-b border-rule gap-6">
-        <button
-          type="button"
-          onClick={() => setTab('fields')}
-          className={`pb-2.5 text-sm font-medium border-b-2 transition-colors cursor-pointer ${
-            tab === 'fields'
-              ? 'border-cloth text-ink'
-              : 'border-transparent text-ink-muted hover:text-ink'
-          }`}
-        >
-          Book details
-        </button>
-        <button
-          type="button"
-          onClick={() => setTab('hardcover')}
-          className={`inline-flex items-center gap-1.5 pb-2.5 text-sm font-medium border-b-2 transition-colors cursor-pointer ${
-            tab === 'hardcover'
-              ? 'border-cloth text-ink'
-              : 'border-transparent text-ink-muted hover:text-ink'
-          }`}
-        >
-          <Sparkles className="h-3.5 w-3.5" />
-          Match Hardcover
-        </button>
-      </div>
-
-      {updateMutation.isError && (
-        <p className="mb-4 rounded-md border border-wax/30 bg-wax-soft px-3.5 py-2.5 text-sm text-wax">
-          {updateMutation.error.message}
-        </p>
-      )}
-
-      {tab === 'hardcover' ? (
-        <div className="space-y-3">
-          <p className="text-sm text-ink-muted">
-            Search Hardcover, inspect editions to match your cover and page count, then select to
-            populate the form.
-          </p>
-          <HardcoverPicker
-            initialQuery={book.title}
-            selected={hcSelection}
-            onSelect={applyHardcoverSelection}
-          />
         </div>
-      ) : (
-        <form id="edit-book-form" onSubmit={handleSubmit} className="space-y-4">
-          {hardcoverId && (
-            <div className="flex items-center justify-between rounded-md border border-cloth/30 bg-cloth-soft/50 px-3 py-2 text-xs">
-              <span className="text-ink">
-                Linked to Hardcover book{' '}
-                <span className="font-mono font-medium">#{hardcoverId}</span>
-                {hardcoverEditionId && (
-                  <>
-                    {' '}
-                    · Edition <span className="font-mono font-medium">#{hardcoverEditionId}</span>
-                  </>
-                )}
-              </span>
-              <button
-                type="button"
-                onClick={() => {
-                  setHardcoverId(null)
-                  setHardcoverEditionId(null)
-                  setHcSelection(null)
-                }}
-                className="text-ink-muted hover:text-wax cursor-pointer"
-              >
-                Unlink
-              </button>
-            </div>
-          )}
 
-          <div className="flex items-center gap-2 rounded-md border border-rule bg-surface/50 px-3 py-2 text-xs text-ink-muted">
-            <Lock className="h-3.5 w-3.5 text-gilt shrink-0" />
-            <span>
-              Lock any field below to protect your edits when refreshing metadata from Hardcover.
-            </span>
+        {updateMutation.isError && (
+          <p className="mb-4 rounded-lg border border-danger-border bg-danger-soft px-3.5 py-2.5 text-sm text-danger-fg">
+            {updateMutation.error.message}
+          </p>
+        )}
+
+        {tab === 'hardcover' ? (
+          <div className="space-y-3">
+            <p className="text-sm text-fg-muted">
+              Search Hardcover, inspect editions to match your cover and page count, then select to
+              populate the form.
+            </p>
+            <HardcoverPicker
+              initialQuery={book.title}
+              selected={hcSelection}
+              onSelect={applyHardcoverSelection}
+            />
           </div>
+        ) : (
+          <form id="edit-book-form" onSubmit={handleSubmit} className="space-y-4">
+            {hardcoverId && (
+              <div className="flex items-center justify-between rounded-lg border border-border bg-surface-sunken px-3 py-2 text-xs">
+                <span className="text-fg">
+                  Linked to Hardcover book{' '}
+                  <span className="font-mono font-medium">#{hardcoverId}</span>
+                  {hardcoverEditionId && (
+                    <>
+                      {' '}
+                      · Edition <span className="font-mono font-medium">#{hardcoverEditionId}</span>
+                    </>
+                  )}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHardcoverId(null)
+                    setHardcoverEditionId(null)
+                    setHcSelection(null)
+                  }}
+                  className="text-fg-muted hover:text-danger-fg cursor-pointer"
+                >
+                  Unlink
+                </button>
+              </div>
+            )}
 
-          <div className="grid gap-4 sm:grid-cols-2">
-            <div className="sm:col-span-2">
-              <div className="flex items-center justify-between mb-1">
-                <label className="block text-xs font-medium text-ink-muted" htmlFor="edit-title">
-                  Title
-                </label>
-                <FieldLockButton
-                  fieldLabel="title"
-                  locked={isLocked('title')}
-                  onToggle={() => toggleLock('title')}
+            <div className="flex items-center gap-2 rounded-lg border border-border bg-surface-sunken px-3 py-2 text-xs text-fg-muted">
+              <Lock className="h-3.5 w-3.5 text-fg-subtle shrink-0" />
+              <span>
+                Lock any field below to protect your edits when refreshing metadata from Hardcover.
+              </span>
+            </div>
+
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div className="sm:col-span-2">
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-xs font-medium text-fg-muted" htmlFor="edit-title">
+                    Title
+                  </label>
+                  <FieldLockButton
+                    fieldLabel="title"
+                    locked={isLocked('title')}
+                    onToggle={() => toggleLock('title')}
+                  />
+                </div>
+                <input
+                  id="edit-title"
+                  type="text"
+                  required
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-fg focus:border-border-strong focus:outline-none"
                 />
               </div>
-              <input
-                id="edit-title"
-                type="text"
-                required
-                value={title}
-                onChange={(e) => setTitle(e.target.value)}
-                className="w-full rounded-md border border-rule bg-card px-3 py-2 text-sm text-ink focus:border-cloth focus:outline-none"
-              />
-            </div>
 
-            <div className="sm:col-span-2">
-              <div className="flex items-center justify-between mb-1">
-                <label className="block text-xs font-medium text-ink-muted" htmlFor="edit-authors">
-                  Authors (comma-separated)
-                </label>
-                <FieldLockButton
-                  fieldLabel="authors"
-                  locked={isLocked('authors')}
-                  onToggle={() => toggleLock('authors')}
+              <div className="sm:col-span-2">
+                <div className="flex items-center justify-between mb-1">
+                  <label
+                    className="block text-xs font-medium text-fg-muted"
+                    htmlFor="edit-authors"
+                  >
+                    Authors (comma-separated)
+                  </label>
+                  <FieldLockButton
+                    fieldLabel="authors"
+                    locked={isLocked('authors')}
+                    onToggle={() => toggleLock('authors')}
+                  />
+                </div>
+                <input
+                  id="edit-authors"
+                  type="text"
+                  value={authorsStr}
+                  onChange={(e) => setAuthorsStr(e.target.value)}
+                  className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-fg focus:border-border-strong focus:outline-none"
                 />
               </div>
-              <input
-                id="edit-authors"
-                type="text"
-                value={authorsStr}
-                onChange={(e) => setAuthorsStr(e.target.value)}
-                className="w-full rounded-md border border-rule bg-card px-3 py-2 text-sm text-ink focus:border-cloth focus:outline-none"
-              />
-            </div>
 
-            <div>
-              <div className="flex items-center justify-between mb-1">
-                <label className="block text-xs font-medium text-ink-muted" htmlFor="edit-series">
-                  Series
-                </label>
-                <FieldLockButton
-                  fieldLabel="series"
-                  locked={isLocked('series')}
-                  onToggle={() => toggleLock('series')}
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-xs font-medium text-fg-muted" htmlFor="edit-series">
+                    Series
+                  </label>
+                  <FieldLockButton
+                    fieldLabel="series"
+                    locked={isLocked('series')}
+                    onToggle={() => toggleLock('series')}
+                  />
+                </div>
+                <input
+                  id="edit-series"
+                  type="text"
+                  value={seriesName}
+                  onChange={(e) => setSeriesName(e.target.value)}
+                  placeholder="e.g. The Stormlight Archive"
+                  className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
                 />
               </div>
-              <input
-                id="edit-series"
-                type="text"
-                value={seriesName}
-                onChange={(e) => setSeriesName(e.target.value)}
-                placeholder="e.g. The Stormlight Archive"
-                className="w-full rounded-md border border-rule bg-card px-3 py-2 text-sm text-ink placeholder:text-ink-faint focus:border-cloth focus:outline-none"
-              />
-            </div>
 
-            <div>
-              <label
-                className="block text-xs font-medium text-ink-muted mb-1"
-                htmlFor="edit-series-index"
-              >
-                Book number in series
-              </label>
-              <input
-                id="edit-series-index"
-                type="number"
-                step="0.1"
-                value={seriesIndex}
-                onChange={(e) => setSeriesIndex(e.target.value)}
-                placeholder="e.g. 1"
-                className="w-full rounded-md border border-rule bg-card px-3 py-2 font-mono text-sm text-ink placeholder:text-ink-faint focus:border-cloth focus:outline-none"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-ink-muted mb-1" htmlFor="edit-isbn">
-                ISBN-13
-              </label>
-              <input
-                id="edit-isbn"
-                type="text"
-                value={isbn13}
-                onChange={(e) => setIsbn13(e.target.value)}
-                className="w-full rounded-md border border-rule bg-card px-3 py-2 font-mono text-sm text-ink focus:border-cloth focus:outline-none"
-              />
-            </div>
-
-            <div className="grid grid-cols-2 gap-3">
               <div>
                 <label
-                  className="block text-xs font-medium text-ink-muted mb-1"
-                  htmlFor="edit-year"
+                  className="block text-xs font-medium text-fg-muted mb-1"
+                  htmlFor="edit-series-index"
                 >
-                  Published year
+                  Book number in series
                 </label>
                 <input
-                  id="edit-year"
+                  id="edit-series-index"
                   type="number"
-                  value={publishedYear}
-                  onChange={(e) => setPublishedYear(e.target.value)}
-                  className="w-full rounded-md border border-rule bg-card px-3 py-2 font-mono text-sm text-ink focus:border-cloth focus:outline-none"
+                  step="0.1"
+                  value={seriesIndex}
+                  onChange={(e) => setSeriesIndex(e.target.value)}
+                  placeholder="e.g. 1"
+                  className="w-full rounded-lg border border-border bg-surface px-3 py-2 font-mono text-sm text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
                 />
               </div>
+
               <div>
-                <label
-                  className="block text-xs font-medium text-ink-muted mb-1"
-                  htmlFor="edit-pages"
-                >
-                  Pages
+                <label className="block text-xs font-medium text-fg-muted mb-1" htmlFor="edit-isbn">
+                  ISBN-13
                 </label>
                 <input
-                  id="edit-pages"
-                  type="number"
-                  value={pageCount}
-                  onChange={(e) => setPageCount(e.target.value)}
-                  className="w-full rounded-md border border-rule bg-card px-3 py-2 font-mono text-sm text-ink focus:border-cloth focus:outline-none"
+                  id="edit-isbn"
+                  type="text"
+                  value={isbn13}
+                  onChange={(e) => setIsbn13(e.target.value)}
+                  className="w-full rounded-lg border border-border bg-surface px-3 py-2 font-mono text-sm text-fg focus:border-border-strong focus:outline-none"
                 />
               </div>
-            </div>
 
-            <div className="sm:col-span-2">
-              <div className="flex items-center justify-between mb-1">
-                <label className="block text-xs font-medium text-ink-muted" htmlFor="edit-tags">
-                  Tags (comma-separated)
-                </label>
-                <FieldLockButton
-                  fieldLabel="tags"
-                  locked={isLocked('tags')}
-                  onToggle={() => toggleLock('tags')}
-                />
-              </div>
-              <input
-                id="edit-tags"
-                type="text"
-                value={tagsStr}
-                onChange={(e) => setTagsStr(e.target.value)}
-                placeholder="science fiction, classic, space opera"
-                className="w-full rounded-md border border-rule bg-card px-3 py-2 text-sm text-ink placeholder:text-ink-faint focus:border-cloth focus:outline-none"
-              />
-            </div>
-
-            <div className="sm:col-span-2 rounded-md border border-rule bg-surface/40 p-3.5 space-y-3">
-              <div className="flex flex-wrap items-center gap-4">
-                <BookCover
-                  src={coverUrl || (hasCover ? buildCoverUrl(book.id, coverRev) : null)}
-                  title={title || book.title}
-                  size="sm"
-                />
-                <div className="flex-1 min-w-0 space-y-2">
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <p className="text-xs font-medium text-ink">Cover artwork</p>
-                      <p className="text-[11px] text-ink-muted">
-                        Upload a custom cover image directly or paste an image URL below.
-                      </p>
-                    </div>
-                    <FieldLockButton
-                      fieldLabel="cover"
-                      locked={isLocked('cover')}
-                      onToggle={() => toggleLock('cover')}
-                    />
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <input
-                      ref={coverInputRef}
-                      type="file"
-                      accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
-                      className="hidden"
-                      onChange={handleCoverFileChange}
-                    />
-                    <button
-                      type="button"
-                      disabled={uploadCoverMutation.isPending}
-                      onClick={() => coverInputRef.current?.click()}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-rule bg-card px-3 py-1.5 text-xs font-medium text-ink hover:border-cloth hover:text-cloth disabled:opacity-50 transition-colors cursor-pointer"
-                    >
-                      {uploadCoverMutation.isPending ? (
-                        <>
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          Uploading...
-                        </>
-                      ) : (
-                        <>
-                          <ImageUp className="h-3.5 w-3.5" />
-                          Upload Cover File
-                        </>
-                      )}
-                    </button>
-                    <span className="text-[11px] text-ink-faint">JPG, PNG, or WebP</span>
-                  </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label
+                    className="block text-xs font-medium text-fg-muted mb-1"
+                    htmlFor="edit-year"
+                  >
+                    Published year
+                  </label>
+                  <input
+                    id="edit-year"
+                    type="number"
+                    value={publishedYear}
+                    onChange={(e) => setPublishedYear(e.target.value)}
+                    className="w-full rounded-lg border border-border bg-surface px-3 py-2 font-mono text-sm text-fg focus:border-border-strong focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label
+                    className="block text-xs font-medium text-fg-muted mb-1"
+                    htmlFor="edit-pages"
+                  >
+                    Pages
+                  </label>
+                  <input
+                    id="edit-pages"
+                    type="number"
+                    value={pageCount}
+                    onChange={(e) => setPageCount(e.target.value)}
+                    className="w-full rounded-lg border border-border bg-surface px-3 py-2 font-mono text-sm text-fg focus:border-border-strong focus:outline-none"
+                  />
                 </div>
               </div>
 
-              {coverUploadSuccess && (
-                <p className="inline-flex items-center gap-1.5 text-xs font-medium text-cloth">
-                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                  {coverUploadSuccess}
-                </p>
-              )}
-
-              {coverUploadError && (
-                <p className="rounded-md border border-wax/30 bg-wax-soft px-3 py-2 text-xs text-wax">
-                  {coverUploadError}
-                </p>
-              )}
-
-              <div>
-                <label
-                  className="block text-xs font-medium text-ink-muted mb-1"
-                  htmlFor="edit-cover-url"
-                >
-                  Cover image URL (optional override)
-                </label>
+              <div className="sm:col-span-2">
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-xs font-medium text-fg-muted" htmlFor="edit-tags">
+                    Tags (comma-separated)
+                  </label>
+                  <FieldLockButton
+                    fieldLabel="tags"
+                    locked={isLocked('tags')}
+                    onToggle={() => toggleLock('tags')}
+                  />
+                </div>
                 <input
-                  id="edit-cover-url"
-                  type="url"
-                  value={coverUrl}
-                  onChange={(e) => setCoverUrl(e.target.value)}
-                  placeholder="Leave blank to keep existing cover"
-                  className="w-full rounded-md border border-rule bg-card px-3 py-2 text-sm text-ink placeholder:text-ink-faint focus:border-cloth focus:outline-none"
+                  id="edit-tags"
+                  type="text"
+                  value={tagsStr}
+                  onChange={(e) => setTagsStr(e.target.value)}
+                  placeholder="science fiction, classic, space opera"
+                  className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
                 />
               </div>
-            </div>
 
-            <div className="sm:col-span-2">
-              <div className="flex items-center justify-between mb-1">
-                <label className="block text-xs font-medium text-ink-muted" htmlFor="edit-desc">
-                  Description
-                </label>
-                <FieldLockButton
-                  fieldLabel="description"
-                  locked={isLocked('description')}
-                  onToggle={() => toggleLock('description')}
+              <div className="sm:col-span-2 rounded-xl border border-border bg-surface-sunken p-3.5 space-y-3">
+                <div className="flex flex-wrap items-center gap-4">
+                  <BookCover
+                    src={
+                      coverUrl ||
+                      (hasCover ? buildCoverUrl(book.id, coverRev, coverUpdatedAt) : null)
+                    }
+                    title={title || book.title}
+                    size="sm"
+                  />
+                  <div className="flex-1 min-w-0 space-y-2">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <p className="text-xs font-medium text-fg">Cover artwork</p>
+                        <p className="text-[11px] text-fg-muted">
+                          Search online editions, upload an image file, or paste an image URL below.
+                        </p>
+                      </div>
+                      <FieldLockButton
+                        fieldLabel="cover"
+                        locked={isLocked('cover')}
+                        onToggle={() => toggleLock('cover')}
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setCoverPickerOpen(true)}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3 py-1.5 text-xs font-medium text-primary-fg hover:bg-primary-hover transition-colors cursor-pointer"
+                      >
+                        <ImageIcon className="h-3.5 w-3.5" />
+                        Find cover online
+                      </button>
+
+                      <input
+                        ref={coverInputRef}
+                        type="file"
+                        accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
+                        className="hidden"
+                        onChange={handleCoverFileChange}
+                      />
+                      <button
+                        type="button"
+                        disabled={uploadCoverMutation.isPending}
+                        onClick={() => coverInputRef.current?.click()}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface-raised px-3 py-1.5 text-xs font-medium text-fg hover:bg-fill-hover disabled:opacity-50 transition-colors cursor-pointer"
+                      >
+                        {uploadCoverMutation.isPending ? (
+                          <>
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            Uploading...
+                          </>
+                        ) : (
+                          <>
+                            <ImageUp className="h-3.5 w-3.5" />
+                            Upload file
+                          </>
+                        )}
+                      </button>
+                      <span className="text-[11px] text-fg-subtle">JPG, PNG, or WebP</span>
+                    </div>
+                  </div>
+                </div>
+
+                {coverUploadSuccess && (
+                  <p className="inline-flex items-center gap-1.5 text-xs font-medium text-success-fg">
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                    {coverUploadSuccess}
+                  </p>
+                )}
+
+                {coverUploadError && (
+                  <p className="rounded-lg border border-danger-border bg-danger-soft px-3 py-2 text-xs text-danger-fg">
+                    {coverUploadError}
+                  </p>
+                )}
+
+                <div>
+                  <label
+                    className="block text-xs font-medium text-fg-muted mb-1"
+                    htmlFor="edit-cover-url"
+                  >
+                    Cover image URL (optional override)
+                  </label>
+                  <input
+                    id="edit-cover-url"
+                    type="url"
+                    value={coverUrl}
+                    onChange={(e) => setCoverUrl(e.target.value)}
+                    placeholder="Leave blank to keep existing cover"
+                    className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="sm:col-span-2">
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-xs font-medium text-fg-muted" htmlFor="edit-desc">
+                    Description
+                  </label>
+                  <FieldLockButton
+                    fieldLabel="description"
+                    locked={isLocked('description')}
+                    onToggle={() => toggleLock('description')}
+                  />
+                </div>
+                <textarea
+                  id="edit-desc"
+                  rows={4}
+                  value={description}
+                  onChange={(e) => setDescription(e.target.value)}
+                  className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-fg leading-relaxed focus:border-border-strong focus:outline-none"
                 />
               </div>
-              <textarea
-                id="edit-desc"
-                rows={4}
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
-                className="w-full rounded-md border border-rule bg-card px-3 py-2 text-sm text-ink leading-relaxed focus:border-cloth focus:outline-none"
-              />
             </div>
-          </div>
-        </form>
-      )}
-    </Modal>
+          </form>
+        )}
+      </Modal>
+
+      <CoverPickerModal
+        open={coverPickerOpen}
+        onClose={() => setCoverPickerOpen(false)}
+        book={book}
+        onApplied={(updated) => {
+          setCoverUrl('')
+          setCoverUploadError(null)
+          setCoverUploadSuccess('Cover updated.')
+          const nextRev = updated?.book?.metadata_rev
+          setCoverRev((prev) => (nextRev !== undefined && nextRev !== prev ? nextRev : prev + 1))
+          setCoverUpdatedAt(updated?.book?.updated_at ?? new Date().toISOString())
+          setHasCover(true)
+        }}
+      />
+    </>
   )
 }
 
@@ -588,13 +635,13 @@ function FieldLockButton({
       aria-label={locked ? `Unlock ${fieldLabel}` : `Lock ${fieldLabel}`}
       title={
         locked
-          ? `Locked — ${fieldLabel} will not be overwritten by Hardcover refreshes`
+          ? `Locked: ${fieldLabel} will not be overwritten by Hardcover refreshes`
           : `Lock ${fieldLabel} against Hardcover refreshes`
       }
       className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer shrink-0 ${
         locked
-          ? 'border-gilt/35 bg-gilt-soft text-gilt'
-          : 'border-transparent text-ink-faint hover:border-rule hover:bg-surface hover:text-ink-muted'
+          ? 'border-warning-border bg-warning-soft text-warning-fg'
+          : 'border-transparent text-fg-subtle hover:border-border hover:bg-fill-hover hover:text-fg-muted'
       }`}
     >
       {locked ? <Lock className="h-3 w-3" /> : <Unlock className="h-3 w-3" />}

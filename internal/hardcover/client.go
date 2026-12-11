@@ -548,6 +548,17 @@ mutation InsertUserBookRead($userBookId: Int!, $read: DatesReadInput!) {
 	return nil
 }
 
+// HasToken reports whether tokenOverride or the client's default token is configured.
+func (c *Client) HasToken(tokenOverride string) bool {
+	if c == nil {
+		return false
+	}
+	if formatBearerToken(tokenOverride) != "" {
+		return true
+	}
+	return formatBearerToken(c.defaultToken) != ""
+}
+
 // CheckToken verifies a Hardcover token and returns the authenticated username.
 func (c *Client) CheckToken(ctx context.Context, token string) (string, error) {
 	const meQuery = `query CheckToken { me { username } }`

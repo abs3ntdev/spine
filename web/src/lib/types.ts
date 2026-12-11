@@ -428,3 +428,17 @@ export interface UpdateBookInput {
   refresh_from_hardcover?: boolean
   cover_url?: string
 }
+
+export interface CoverCandidate {
+  url: string
+  source: 'hardcover' | 'openlibrary' | string
+  label: string
+  title: string
+  author: string
+  edition_id?: number
+}
+
+export interface CoverSearchResponse {
+  candidates: CoverCandidate[]
+  errors: string[]
+}

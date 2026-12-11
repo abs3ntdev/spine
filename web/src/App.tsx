@@ -32,12 +32,9 @@ function AuthGate() {
 
   if (statusQuery.isLoading) {
     return (
-      <div className="min-h-screen bg-paper text-ink flex flex-col items-center justify-center gap-3">
-        <div className="flex items-baseline gap-2">
-          <span className="font-serif text-3xl font-medium tracking-[-0.02em]">spine</span>
-          <span className="h-1.5 w-1.5 rounded-full bg-cloth" />
-        </div>
-        <div className="flex items-center gap-2 text-xs text-ink-muted">
+      <div className="min-h-screen bg-canvas text-fg flex flex-col items-center justify-center gap-3">
+        <span className="font-display text-3xl tracking-[-0.02em] text-fg">Spine</span>
+        <div className="flex items-center gap-2 text-xs text-fg-muted">
           <Loader2 className="h-3.5 w-3.5 animate-spin" />
           Opening library...
         </div>
@@ -47,14 +44,14 @@ function AuthGate() {
 
   if (statusQuery.isError) {
     return (
-      <div className="min-h-screen bg-paper text-ink flex items-center justify-center px-6">
-        <div className="max-w-md rounded-lg border border-rule bg-card p-6 space-y-3 text-center">
-          <h1 className="font-serif text-2xl font-medium text-ink">Unable to reach Spine</h1>
-          <p className="text-sm text-ink-muted">{statusQuery.error.message}</p>
+      <div className="min-h-screen bg-canvas text-fg flex items-center justify-center px-6">
+        <div className="max-w-md w-full rounded-xl border border-border bg-surface-raised p-6 space-y-3 text-center">
+          <h1 className="font-display text-2xl text-fg">Unable to reach Spine</h1>
+          <p className="text-sm text-fg-muted">{statusQuery.error.message}</p>
           <button
             type="button"
             onClick={() => void statusQuery.refetch()}
-            className="rounded-md bg-cloth px-4 py-2 text-sm font-medium text-white hover:bg-cloth-hover cursor-pointer"
+            className="rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-fg hover:bg-primary-hover transition-colors cursor-pointer"
           >
             Retry
           </button>

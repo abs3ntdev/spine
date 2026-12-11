@@ -95,13 +95,13 @@ export function ReviewImportModal({ download, onClose, shelves }: ReviewImportMo
       maxWidth="2xl"
       footer={
         <>
-          <span className="mr-auto text-xs text-ink-muted">
+          <span className="mr-auto text-xs text-fg-muted">
             {selectedCount} of {files.length} files selected
           </span>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-md border border-rule bg-paper px-4 py-2 text-sm font-medium text-ink hover:bg-surface transition-colors cursor-pointer"
+            className="rounded-lg border border-border bg-surface-raised px-4 py-2 text-sm font-medium text-fg hover:bg-fill-hover transition-colors cursor-pointer"
           >
             Cancel
           </button>
@@ -109,7 +109,7 @@ export function ReviewImportModal({ download, onClose, shelves }: ReviewImportMo
             type="button"
             onClick={() => importMutation.mutate()}
             disabled={selectedCount === 0 || importMutation.isPending}
-            className="inline-flex items-center gap-2 rounded-md bg-cloth px-4 py-2 text-sm font-medium text-white hover:bg-cloth-hover disabled:opacity-50 transition-colors cursor-pointer"
+            className="inline-flex items-center gap-2 rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-fg hover:bg-primary-hover disabled:opacity-50 transition-colors cursor-pointer"
           >
             {importMutation.isPending ? (
               <>
@@ -127,18 +127,18 @@ export function ReviewImportModal({ download, onClose, shelves }: ReviewImportMo
       }
     >
       <div className="space-y-4">
-        <p className="text-sm text-ink-muted">
+        <p className="text-sm text-fg-muted">
           This release contains multiple ebook files. Choose which volumes to import into Spine and
           optionally match each file to its Hardcover entry.
         </p>
 
         {importMutation.isError && (
-          <p className="rounded-md border border-wax/30 bg-wax-soft px-3.5 py-2.5 text-sm text-wax">
+          <p className="rounded-lg border border-danger-border bg-danger-soft px-3.5 py-2.5 text-sm text-danger-fg">
             {importMutation.error.message}
           </p>
         )}
 
-        <div className="divide-y divide-rule rounded-lg border border-rule bg-card">
+        <div className="divide-y divide-border rounded-xl border border-border bg-surface">
           {files.map((file) => {
             const state = rows[file.path] ?? {
               selected: false,
@@ -154,12 +154,12 @@ export function ReviewImportModal({ download, onClose, shelves }: ReviewImportMo
                       type="checkbox"
                       checked={state.selected}
                       onChange={(e) => updateRow(file.path, { selected: e.target.checked })}
-                      className="h-4 w-4 rounded border-rule-strong accent-cloth"
+                      className="h-4 w-4 rounded accent-primary"
                     />
-                    <FileText className="h-4 w-4 text-ink-muted shrink-0" />
+                    <FileText className="h-4 w-4 text-fg-subtle shrink-0" />
                     <div className="min-w-0">
-                      <p className="text-sm font-medium text-ink truncate">{file.name}</p>
-                      <p className="font-mono text-xs text-ink-muted tabular-nums">
+                      <p className="text-sm font-medium text-fg truncate">{file.name}</p>
+                      <p className="font-mono text-xs text-fg-muted tabular-nums">
                         {formatBytes(file.size_bytes)}
                         {file.format ? ` · ${file.format.toUpperCase()}` : ''}
                       </p>
@@ -172,7 +172,7 @@ export function ReviewImportModal({ download, onClose, shelves }: ReviewImportMo
                       value={state.shelfId}
                       onChange={(e) => updateRow(file.path, { shelfId: e.target.value })}
                       disabled={!state.selected}
-                      className="rounded-md border border-rule bg-paper px-2.5 py-1.5 text-xs text-ink disabled:opacity-50 focus:border-cloth focus:outline-none"
+                      className="rounded-lg border border-border bg-surface-raised px-2.5 py-1.5 text-xs text-fg disabled:opacity-50 focus:border-border-strong focus:outline-none"
                     >
                       <option value="">No shelf</option>
                       {shelves.map((s) => (
@@ -186,10 +186,10 @@ export function ReviewImportModal({ download, onClose, shelves }: ReviewImportMo
                       type="button"
                       disabled={!state.selected}
                       onClick={() => updateRow(file.path, { pickerOpen: !state.pickerOpen })}
-                      className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer disabled:opacity-40 ${
+                      className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer disabled:opacity-40 ${
                         state.hardcover
-                          ? 'border-cloth/50 bg-cloth-soft text-cloth'
-                          : 'border-rule bg-paper text-ink hover:bg-surface'
+                          ? 'border-border-strong bg-fill-selected text-fg'
+                          : 'border-border bg-surface-raised text-fg-muted hover:bg-fill-hover hover:text-fg'
                       }`}
                     >
                       <Sparkles className="h-3.5 w-3.5" />

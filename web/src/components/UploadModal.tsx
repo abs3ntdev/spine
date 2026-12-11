@@ -100,7 +100,7 @@ export function UploadModal({ open, onClose, shelves, defaultShelfId = '' }: Upl
       open={open}
       onClose={handleClose}
       title="Upload EPUB"
-      subtitle="Add a book directly to the library. Spine generates standard and Picco variants automatically."
+      subtitle="Add a book directly to the library. Standard and Picco variants are generated automatically."
       maxWidth="lg"
       footer={
         <>
@@ -108,7 +108,7 @@ export function UploadModal({ open, onClose, shelves, defaultShelfId = '' }: Upl
             type="button"
             onClick={handleClose}
             disabled={uploadMutation.isPending}
-            className="rounded-md border border-rule bg-paper px-4 py-2 text-sm font-medium text-ink hover:bg-surface transition-colors cursor-pointer"
+            className="rounded-lg border border-border bg-surface-raised px-4 py-2 text-sm font-medium text-fg hover:bg-fill-hover transition-colors cursor-pointer"
           >
             Cancel
           </button>
@@ -116,7 +116,7 @@ export function UploadModal({ open, onClose, shelves, defaultShelfId = '' }: Upl
             type="button"
             onClick={() => uploadMutation.mutate()}
             disabled={!file || uploadMutation.isPending}
-            className="inline-flex items-center gap-2 rounded-md bg-cloth px-4 py-2 text-sm font-medium text-white hover:bg-cloth-hover disabled:opacity-50 transition-colors cursor-pointer"
+            className="inline-flex items-center gap-2 rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-fg hover:bg-primary-hover disabled:opacity-50 transition-colors cursor-pointer"
           >
             {uploadMutation.isPending ? (
               <>
@@ -142,12 +142,12 @@ export function UploadModal({ open, onClose, shelves, defaultShelfId = '' }: Upl
           onDragLeave={() => setDragging(false)}
           onDrop={handleDrop}
           onClick={() => fileInputRef.current?.click()}
-          className={`flex flex-col items-center justify-center rounded-lg border-2 border-dashed px-6 py-8 text-center transition-colors cursor-pointer ${
+          className={`flex flex-col items-center justify-center rounded-xl border border-dashed px-6 py-8 text-center transition-colors cursor-pointer ${
             dragging
-              ? 'border-cloth bg-cloth-soft/50'
+              ? 'border-border-strong bg-fill-hover'
               : file
-                ? 'border-cloth/50 bg-card'
-                : 'border-rule-strong bg-surface/50 hover:border-cloth/60 hover:bg-surface'
+                ? 'border-border-strong bg-surface-sunken'
+                : 'border-border bg-surface-sunken/60 hover:border-border-strong hover:bg-fill-row-hover'
           }`}
         >
           <input
@@ -159,29 +159,29 @@ export function UploadModal({ open, onClose, shelves, defaultShelfId = '' }: Upl
           />
           {file ? (
             <div className="flex flex-col items-center gap-2">
-              <div className="flex h-11 w-11 items-center justify-center rounded-full bg-cloth-soft text-cloth">
+              <div className="flex h-10 w-10 items-center justify-center rounded-full border border-border bg-surface-raised text-fg">
                 <FileText className="h-5 w-5" />
               </div>
-              <p className="text-sm font-medium text-ink break-all">{file.name}</p>
-              <p className="font-mono text-xs text-ink-muted tabular-nums">
+              <p className="text-sm font-medium text-fg break-all">{file.name}</p>
+              <p className="font-mono text-xs text-fg-muted tabular-nums">
                 {formatBytes(file.size)} · Click to replace
               </p>
             </div>
           ) : (
             <div className="flex flex-col items-center gap-2">
-              <div className="flex h-11 w-11 items-center justify-center rounded-full bg-card border border-rule text-ink-muted">
-                <Upload className="h-5 w-5" />
+              <div className="flex h-10 w-10 items-center justify-center rounded-full border border-border bg-surface-raised text-fg-muted">
+                <Upload className="h-4 w-4" />
               </div>
-              <p className="text-sm font-medium text-ink">
+              <p className="text-sm font-medium text-fg">
                 Drop an EPUB here, or browse your computer
               </p>
-              <p className="text-xs text-ink-muted">Accepts DRM-free .epub files</p>
+              <p className="text-xs text-fg-muted">Accepts DRM-free .epub files</p>
             </div>
           )}
         </div>
 
         {isDuplicateError ? (
-          <div className="flex items-start gap-2.5 rounded-md border border-gilt/40 bg-gilt-soft px-3.5 py-2.5 text-sm text-gilt">
+          <div className="flex items-start gap-2.5 rounded-lg border border-warning-border bg-warning-soft px-3.5 py-2.5 text-sm text-warning-fg">
             <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
             <div>
               <p className="font-medium">This book is already in your library.</p>
@@ -192,21 +192,21 @@ export function UploadModal({ open, onClose, shelves, defaultShelfId = '' }: Upl
           </div>
         ) : (
           (localError || uploadMutation.isError) && (
-            <p className="rounded-md border border-wax/30 bg-wax-soft px-3.5 py-2.5 text-sm text-wax">
+            <p className="rounded-lg border border-danger-border bg-danger-soft px-3.5 py-2.5 text-sm text-danger-fg">
               {localError || uploadMutation.error?.message}
             </p>
           )
         )}
 
         <div>
-          <label className="block text-sm font-medium text-ink mb-1.5" htmlFor="upload-shelf">
+          <label className="block text-xs font-medium text-fg-muted mb-1.5" htmlFor="upload-shelf">
             Add to shelf (optional)
           </label>
           <select
             id="upload-shelf"
             value={shelfId}
             onChange={(e) => setShelfId(e.target.value)}
-            className="w-full rounded-md border border-rule bg-card px-3 py-2 text-sm text-ink focus:border-cloth focus:outline-none"
+            className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-fg focus:border-border-strong focus:outline-none"
           >
             <option value="">No shelf</option>
             {shelves.map((s) => (
@@ -218,18 +218,18 @@ export function UploadModal({ open, onClose, shelves, defaultShelfId = '' }: Upl
           </select>
         </div>
 
-        <div className="border-t border-rule pt-4">
+        <div className="border-t border-border pt-4">
           <div className="flex items-center justify-between mb-3">
             <div>
-              <p className="text-sm font-medium text-ink">Attach Hardcover metadata</p>
-              <p className="text-xs text-ink-muted">
+              <p className="text-sm font-medium text-fg">Attach Hardcover metadata</p>
+              <p className="text-xs text-fg-muted">
                 Optional. Pulls canonical title, series, cover, and description during import.
               </p>
             </div>
             <button
               type="button"
               onClick={() => setShowHardcover((v) => !v)}
-              className="text-xs font-medium text-cloth hover:underline cursor-pointer"
+              className="rounded-lg border border-border bg-surface-raised px-2.5 py-1 text-xs font-medium text-fg hover:bg-fill-hover transition-colors cursor-pointer"
             >
               {showHardcover ? 'Hide search' : 'Search Hardcover'}
             </button>

@@ -1393,6 +1393,62 @@ func TestEndToEndPostgres18(t *testing.T) {
 		cfgFileResp.Body.Close()
 		assertStatus(t, cfgFileResp, http.StatusNotFound)
 	})
+
+	// 11. Cover Finder search & Apply Cover from URL SSRF protection.
+	t.Run("cover_finder_and_apply_cover_url", func(t *testing.T) {
+		bookID := uploadedDetail.Book.ID.String()
+
+		// POST /api/v1/books/{id}/cover/url rejects loopback SSRF targets with 400.
+		ssrfTargets := []string{
+			ts.URL + "/healthz",
+			"http://127.0.0.1:8080/cover.jpg",
+		}
+		for _, target := range ssrfTargets {
+			resp := doJSON(t, adminClient, http.MethodPost, ts.URL+"/api/v1/books/"+bookID+"/cover/url", map[string]any{
+				"url": target,
+			}, nil)
+			resp.Body.Close()
+			assertStatus(t, resp, http.StatusBadRequest)
+		}
+
+		// POST /api/v1/books/{unknown}/cover/url returns 404.
+		missingApplyResp := doJSON(t, adminClient, http.MethodPost, ts.URL+"/api/v1/books/"+uuid.NewString()+"/cover/url", map[string]any{
+			"url": "https://example.com/cover.jpg",
+		}, nil)
+		missingApplyResp.Body.Close()
+		assertStatus(t, missingApplyResp, http.StatusNotFound)
+
+		// GET /api/v1/books/{id}/covers/search?source=hardcover returns valid JSON {candidates: [], errors: [...]}.
+		searchResp := doReq(t, adminClient, http.MethodGet, ts.URL+"/api/v1/books/"+bookID+"/covers/search?source=hardcover", nil, nil)
+		defer searchResp.Body.Close()
+		assertStatus(t, searchResp, http.StatusOK)
+
+		rawBody, err := io.ReadAll(searchResp.Body)
+		if err != nil {
+			t.Fatalf("read cover search body: %v", err)
+		}
+		if !bytes.Contains(rawBody, []byte(`"candidates":[]`)) {
+			t.Fatalf("expected candidates to serialize as [], got: %s", string(rawBody))
+		}
+		var searchOut struct {
+			Candidates []map[string]any `json:"candidates"`
+			Errors     []string         `json:"errors"`
+		}
+		if err := json.Unmarshal(rawBody, &searchOut); err != nil {
+			t.Fatalf("decode cover search JSON (%s): %v", string(rawBody), err)
+		}
+		if searchOut.Candidates == nil || len(searchOut.Candidates) != 0 {
+			t.Fatalf("expected empty candidates slice, got %+v", searchOut.Candidates)
+		}
+		if len(searchOut.Errors) == 0 {
+			t.Fatalf("expected non-empty errors when source=hardcover without token, got %+v", searchOut)
+		}
+
+		// GET /api/v1/books/{unknown}/covers/search?source=hardcover returns 404.
+		missingSearchResp := doReq(t, adminClient, http.MethodGet, ts.URL+"/api/v1/books/"+uuid.NewString()+"/covers/search?source=hardcover", nil, nil)
+		missingSearchResp.Body.Close()
+		assertStatus(t, missingSearchResp, http.StatusNotFound)
+	})
 }
 
 // --- Database isolation helper ---

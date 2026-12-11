@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useState, type ReactNode } from 'react'
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 
 export type Theme = 'light' | 'dark'
 
@@ -23,18 +23,39 @@ function getInitialTheme(): Theme {
 
 export function ThemeProvider({ children }: { children: ReactNode }) {
   const [theme, setThemeState] = useState<Theme>(getInitialTheme)
+  const isFirstRender = useRef(true)
 
   useEffect(() => {
     const root = document.documentElement
-    if (theme === 'dark') {
-      root.classList.add('dark')
-    } else {
-      root.classList.remove('dark')
+    const apply = () => {
+      if (theme === 'dark') {
+        root.classList.add('dark')
+      } else {
+        root.classList.remove('dark')
+      }
+      try {
+        localStorage.setItem('spine-theme', theme)
+      } catch {
+        // ignore storage failure
+      }
     }
-    try {
-      localStorage.setItem('spine-theme', theme)
-    } catch {
-      // ignore storage failure
+
+    if (isFirstRender.current) {
+      isFirstRender.current = false
+      apply()
+      return
+    }
+
+    root.classList.add('theme-switching')
+    apply()
+    // Force reflow so transition-disabled styles commit before re-enabling transitions
+    void root.offsetHeight
+    const frame = window.requestAnimationFrame(() => {
+      root.classList.remove('theme-switching')
+    })
+    return () => {
+      window.cancelAnimationFrame(frame)
+      root.classList.remove('theme-switching')
     }
   }, [theme])
 

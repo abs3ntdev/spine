@@ -9,7 +9,6 @@ import {
   List,
   Loader2,
   Search,
-  Sparkles,
   Tablet,
   Trash2,
   Upload,
@@ -34,12 +33,15 @@ interface LibraryPageProps {
   user: User
 }
 
-const STATUS_OPTIONS = [
-  { value: '', label: 'All' },
+type SegmentTab = 'all' | 'reading' | 'unread' | 'finished' | 'unmatched'
+
+const SEGMENT_TABS: { value: SegmentTab; label: string }[] = [
+  { value: 'all', label: 'All' },
   { value: 'reading', label: 'Reading' },
   { value: 'unread', label: 'Unread' },
   { value: 'finished', label: 'Finished' },
-] as const
+  { value: 'unmatched', label: 'Unmatched' },
+]
 
 const SORT_OPTIONS = [
   { value: '', label: 'Recently added' },
@@ -54,12 +56,18 @@ export function LibraryPage({ user }: LibraryPageProps) {
   const qc = useQueryClient()
   const [searchParams, setSearchParams] = useSearchParams()
 
-  const shelfId = searchParams.get('shelf_id') ?? ''
+  const shelfId = searchParams.get('shelf_id') ?? searchParams.get('shelf') ?? ''
   const seriesFilter = searchParams.get('series') ?? ''
   const statusFilter = searchParams.get('status') ?? ''
   const unmatchedFilter = searchParams.get('unmatched') === 'true'
   const sort = searchParams.get('sort') ?? ''
   const urlQuery = searchParams.get('q') ?? ''
+
+  const activeSegment: SegmentTab = unmatchedFilter
+    ? 'unmatched'
+    : statusFilter === 'reading' || statusFilter === 'unread' || statusFilter === 'finished'
+      ? statusFilter
+      : 'all'
 
   const [searchInput, setSearchInput] = useState(urlQuery)
   const [viewMode, setViewMode] = useState<'grid' | 'list'>(() => {
@@ -91,6 +99,22 @@ export function LibraryPage({ user }: LibraryPageProps) {
       next.set(key, value)
     } else {
       next.delete(key)
+    }
+    setSearchParams(next, { replace: true })
+  }
+
+  const selectSegment = (seg: SegmentTab) => {
+    const next = new URLSearchParams(searchParams)
+    if (seg === 'unmatched') {
+      next.delete('status')
+      next.set('unmatched', 'true')
+    } else {
+      next.delete('unmatched')
+      if (seg === 'all') {
+        next.delete('status')
+      } else {
+        next.set('status', seg)
+      }
     }
     setSearchParams(next, { replace: true })
   }
@@ -137,6 +161,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['books'] })
       void qc.invalidateQueries({ queryKey: ['series'] })
+      void qc.invalidateQueries({ queryKey: ['reading-log'] })
     },
   })
 
@@ -167,15 +192,18 @@ export function LibraryPage({ user }: LibraryPageProps) {
 
   return (
     <div className="space-y-8">
-      {/* Page Heading */}
-      <header className="flex flex-wrap items-end justify-between gap-4 border-b border-rule pb-5">
+      {/* Pocket ID PageHeader */}
+      <header className="flex flex-wrap items-end justify-between gap-4 border-b border-border pb-5">
         <div className="space-y-1">
           <div className="flex items-center gap-2.5 flex-wrap">
-            <h1 className="font-serif text-3xl sm:text-4xl font-medium tracking-[-0.02em] text-ink">
+            <h1 className="font-display text-3xl sm:text-[34px] tracking-[-0.02em] text-fg leading-tight">
               {headingTitle}
             </h1>
+            <span className="rounded-md bg-fill-muted px-2 py-0.5 font-mono text-xs text-fg-muted tabular-nums">
+              {total}
+            </span>
             {activeShelf?.is_shared && (
-              <span className="inline-flex items-center gap-1 rounded-full bg-gilt-soft px-2.5 py-0.5 text-xs font-medium text-gilt">
+              <span className="inline-flex items-center gap-1 rounded-full border border-border bg-surface-sunken px-2.5 py-0.5 text-xs font-medium text-fg-muted">
                 <Users className="h-3 w-3" />
                 Shared shelf
               </span>
@@ -184,94 +212,110 @@ export function LibraryPage({ user }: LibraryPageProps) {
               <button
                 type="button"
                 onClick={() => updateParam('series', '')}
-                className="inline-flex items-center gap-1 rounded-full border border-rule bg-card px-2.5 py-0.5 text-xs text-ink-muted hover:text-ink cursor-pointer"
+                className="inline-flex items-center gap-1 rounded-full border border-border bg-surface-raised px-2.5 py-0.5 text-xs text-fg-muted hover:text-fg cursor-pointer"
               >
                 Series filter
                 <X className="h-3 w-3" />
               </button>
             )}
           </div>
-          <p className="text-sm text-ink-muted">
-            <span className="font-mono tabular-nums">{total}</span>{' '}
-            {total === 1 ? 'volume' : 'volumes'}
+          <p className="text-sm text-fg-muted">
             {activeShelf
-              ? ' on this shelf'
+              ? `${total} ${total === 1 ? 'volume' : 'volumes'} on this shelf`
               : seriesFilter
-                ? ' in this series'
+                ? `${total} ${total === 1 ? 'volume' : 'volumes'} in this series`
                 : unmatchedFilter
-                  ? ' without a Hardcover match'
-                  : ' cataloged'}
+                  ? `${total} ${total === 1 ? 'volume' : 'volumes'} without a Hardcover match`
+                  : `${total} ${total === 1 ? 'volume' : 'volumes'} in your catalog`}
           </p>
         </div>
 
-        {activeShelf && activeShelf.owner_user_id === user.id && (
-          <button
-            type="button"
-            onClick={() => {
-              if (window.confirm(`Delete shelf "${activeShelf.name}"? Books remain in your library.`)) {
-                deleteShelfMutation.mutate(activeShelf.id)
-              }
-            }}
-            className="inline-flex items-center gap-1.5 rounded-md border border-rule bg-card px-3 py-1.5 text-xs font-medium text-ink-muted hover:border-wax/40 hover:text-wax transition-colors cursor-pointer"
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-            Delete shelf
-          </button>
-        )}
-      </header>
-
-      {/* Continue Reading Horizontal Strip */}
-      {showContinueReading && (
-        <section className="space-y-3.5">
-          <div className="flex items-baseline justify-between">
-            <h2 className="font-serif text-xl font-medium text-ink">Continue reading</h2>
+        <div className="flex items-center gap-2">
+          {activeShelf && activeShelf.owner_user_id === user.id && (
             <button
               type="button"
-              onClick={() => updateParam('status', 'reading')}
-              className="text-xs font-medium text-cloth hover:underline cursor-pointer"
+              onClick={() => {
+                if (
+                  window.confirm(
+                    `Delete shelf "${activeShelf.name}"? Books remain in your library.`,
+                  )
+                ) {
+                  deleteShelfMutation.mutate(activeShelf.id)
+                }
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface-raised px-3 py-2 text-xs font-medium text-fg-muted hover:border-danger-border hover:bg-danger-soft hover:text-danger-fg transition-colors cursor-pointer"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Delete shelf
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setUploadOpen(true)}
+            className="inline-flex items-center gap-2 rounded-lg bg-primary px-3.5 py-2 text-sm font-medium text-primary-fg hover:bg-primary-hover transition-colors cursor-pointer"
+          >
+            <Upload className="h-4 w-4" />
+            Upload EPUB
+          </button>
+        </div>
+      </header>
+
+      {/* Continue Reading Strip */}
+      {showContinueReading && (
+        <section className="space-y-3">
+          <div className="flex items-baseline justify-between">
+            <h2 className="font-display text-lg text-fg">Continue reading</h2>
+            <button
+              type="button"
+              onClick={() => selectSegment('reading')}
+              className="text-xs font-medium text-fg-muted hover:text-fg transition-colors cursor-pointer"
             >
               View all in progress
             </button>
           </div>
 
-          <div className="shelf-scroll flex gap-4 overflow-x-auto pb-3 -mx-1 px-1">
+          <div className="shelf-scroll flex gap-3.5 overflow-x-auto pb-2 -mx-1 px-1">
             {continueBooks.map((item) => {
               const pct = normalizePercent(item.reading_progress?.percentage)
               return (
                 <Link
                   key={item.book.id}
                   to={`/books/${item.book.id}`}
-                  className="group flex w-72 sm:w-80 shrink-0 items-center gap-4 rounded-lg border border-rule bg-card p-3.5 hover:border-rule-strong transition-colors"
+                  className="group flex w-72 sm:w-80 shrink-0 items-center gap-3.5 rounded-xl border border-border bg-surface-raised p-3 hover:border-border-strong transition-colors"
                 >
                   <BookCover
-                    src={item.book.cover_path ? coverUrl(item.book.id, item.book.metadata_rev) : null}
+                    src={
+                      item.book.cover_path
+                        ? coverUrl(item.book.id, item.book.metadata_rev, item.book.updated_at)
+                        : null
+                    }
                     title={item.book.title}
                     author={formatAuthors(item.book)}
                     size="sm"
                   />
                   <div className="min-w-0 flex-1 space-y-2">
                     <div>
-                      <p className="font-serif text-base font-medium text-ink leading-snug line-clamp-1 group-hover:text-cloth transition-colors">
+                      <p className="text-sm font-semibold text-fg leading-snug line-clamp-1 group-hover:underline">
                         {item.book.title}
                       </p>
-                      <p className="text-xs text-ink-muted truncate">{formatAuthors(item.book)}</p>
+                      <p className="text-xs text-fg-muted truncate">{formatAuthors(item.book)}</p>
                     </div>
 
-                    <div className="space-y-1">
+                    <div className="space-y-1.5">
                       <div className="flex items-center justify-between text-[11px]">
-                        <span className="font-mono font-medium text-cloth tabular-nums">
+                        <span className="font-mono font-medium text-fg tabular-nums">
                           {formatPercent(item.reading_progress?.percentage)}
                         </span>
                         {item.reading_progress?.device && (
-                          <span className="inline-flex items-center gap-1 text-ink-faint truncate max-w-[130px]">
+                          <span className="inline-flex items-center gap-1 text-fg-subtle truncate max-w-[135px]">
                             <Tablet className="h-3 w-3 shrink-0" />
                             <span className="truncate">{item.reading_progress.device}</span>
                           </span>
                         )}
                       </div>
-                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface">
+                      <div className="h-1 w-full overflow-hidden rounded-full bg-fill-muted">
                         <div
-                          className="h-full rounded-full bg-cloth transition-all"
+                          className="h-full rounded-full bg-fg transition-all"
                           style={{ width: `${Math.max(pct, 2)}%` }}
                         />
                       </div>
@@ -284,71 +328,59 @@ export function LibraryPage({ user }: LibraryPageProps) {
         </section>
       )}
 
-      {/* Search, Filters & Controls */}
-      <section className="space-y-5">
-        <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
-          <div className="relative flex-1 max-w-md">
-            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-faint" />
-            <input
-              type="text"
-              value={searchInput}
-              onChange={(e) => setSearchInput(e.target.value)}
-              placeholder="Search titles, authors, or series..."
-              className="w-full rounded-md border border-rule bg-card py-2 pl-9 pr-8 text-sm text-ink placeholder:text-ink-faint focus:border-cloth focus:outline-none"
-            />
-            {searchInput && (
-              <button
-                type="button"
-                onClick={() => {
-                  setSearchInput('')
-                  updateParam('q', '')
-                }}
-                aria-label="Clear search"
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-ink-faint hover:text-ink cursor-pointer"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            )}
+      {/* Compact Filter Bar */}
+      <section className="space-y-6">
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+          <div className="inline-flex flex-wrap rounded-lg border border-border bg-surface-sunken p-0.5 self-start">
+            {SEGMENT_TABS.map((opt) => {
+              const active = activeSegment === opt.value
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => selectSegment(opt.value)}
+                  className={`rounded-md px-3 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-surface-raised text-fg shadow-xs ring-1 ring-border'
+                      : 'text-fg-muted hover:text-fg'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              )
+            })}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5">
-            <div className="inline-flex rounded-md border border-rule bg-card p-0.5">
-              {STATUS_OPTIONS.map((opt) => {
-                const active = statusFilter === opt.value
-                return (
-                  <button
-                    key={opt.label}
-                    type="button"
-                    onClick={() => updateParam('status', opt.value)}
-                    className={`rounded px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
-                      active ? 'bg-cloth text-white' : 'text-ink-muted hover:text-ink'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                )
-              })}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative flex-1 min-w-[200px] sm:w-64 sm:flex-none">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-fg-subtle" />
+              <input
+                type="text"
+                value={searchInput}
+                onChange={(e) => setSearchInput(e.target.value)}
+                placeholder="Filter titles, authors, series..."
+                className="w-full rounded-lg border border-border bg-surface py-1.5 pl-8 pr-8 text-xs text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
+              />
+              {searchInput && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchInput('')
+                    updateParam('q', '')
+                  }}
+                  aria-label="Clear search"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-fg-subtle hover:text-fg cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
             </div>
-
-            <button
-              type="button"
-              aria-pressed={unmatchedFilter}
-              onClick={() => updateParam('unmatched', unmatchedFilter ? '' : 'true')}
-              className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
-                unmatchedFilter
-                  ? 'border-gilt bg-gilt-soft text-gilt'
-                  : 'border-rule bg-card text-ink-muted hover:border-rule-strong hover:text-ink'
-              }`}
-            >
-              <Sparkles className="h-3.5 w-3.5" />
-              No Hardcover Match
-            </button>
 
             <select
               aria-label="Sort books"
               value={sort}
               onChange={(e) => updateParam('sort', e.target.value)}
-              className="rounded-md border border-rule bg-card px-3 py-1.5 text-xs font-medium text-ink focus:border-cloth focus:outline-none"
+              className="rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs font-medium text-fg focus:border-border-strong focus:outline-none"
             >
               {SORT_OPTIONS.map((opt) => (
                 <option key={opt.value} value={opt.value}>
@@ -357,26 +389,30 @@ export function LibraryPage({ user }: LibraryPageProps) {
               ))}
             </select>
 
-            <div className="inline-flex rounded-md border border-rule bg-card p-0.5">
+            <div className="inline-flex rounded-lg border border-border bg-surface-sunken p-0.5">
               <button
                 type="button"
                 onClick={() => toggleView('grid')}
                 aria-label="Grid view"
-                className={`rounded p-1.5 transition-colors cursor-pointer ${
-                  viewMode === 'grid' ? 'bg-surface text-ink' : 'text-ink-faint hover:text-ink'
+                className={`rounded-md p-1.5 transition-colors cursor-pointer ${
+                  viewMode === 'grid'
+                    ? 'bg-surface-raised text-fg shadow-xs ring-1 ring-border'
+                    : 'text-fg-subtle hover:text-fg'
                 }`}
               >
-                <LayoutGrid className="h-4 w-4" />
+                <LayoutGrid className="h-3.5 w-3.5" />
               </button>
               <button
                 type="button"
                 onClick={() => toggleView('list')}
                 aria-label="List view"
-                className={`rounded p-1.5 transition-colors cursor-pointer ${
-                  viewMode === 'list' ? 'bg-surface text-ink' : 'text-ink-faint hover:text-ink'
+                className={`rounded-md p-1.5 transition-colors cursor-pointer ${
+                  viewMode === 'list'
+                    ? 'bg-surface-raised text-fg shadow-xs ring-1 ring-border'
+                    : 'text-fg-subtle hover:text-fg'
                 }`}
               >
-                <List className="h-4 w-4" />
+                <List className="h-3.5 w-3.5" />
               </button>
             </div>
           </div>
@@ -384,29 +420,29 @@ export function LibraryPage({ user }: LibraryPageProps) {
 
         {/* Catalog Grid or List */}
         {booksQuery.isLoading ? (
-          <div className="flex items-center justify-center py-20 text-sm text-ink-muted gap-2">
+          <div className="flex items-center justify-center py-20 text-sm text-fg-muted gap-2">
             <Loader2 className="h-4 w-4 animate-spin" />
             Loading catalog...
           </div>
         ) : booksQuery.isError ? (
-          <div className="rounded-lg border border-wax/30 bg-wax-soft p-5 text-sm text-wax">
+          <div className="rounded-xl border border-danger-border bg-danger-soft p-5 text-sm text-danger-fg">
             Could not load books: {booksQuery.error.message}
           </div>
         ) : books.length === 0 ? (
-          <div className="rounded-lg border border-dashed border-rule-strong bg-surface/40 px-6 py-16 text-center space-y-4">
-            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-card border border-rule text-ink-muted">
+          <div className="rounded-xl border border-dashed border-border bg-surface-sunken/50 px-6 py-16 text-center space-y-4">
+            <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-full border border-border bg-surface-raised text-fg-muted">
               <BookOpen className="h-5 w-5" />
             </div>
             <div className="space-y-1 max-w-sm mx-auto">
-              <h3 className="font-serif text-xl font-medium text-ink">
+              <h3 className="font-display text-xl text-fg">
                 {urlQuery || statusFilter || shelfId || seriesFilter || unmatchedFilter
                   ? 'No matching books'
-                  : 'Your shelves are empty'}
+                  : 'Your library is empty'}
               </h3>
-              <p className="text-sm text-ink-muted">
+              <p className="text-sm text-fg-muted">
                 {urlQuery || statusFilter || shelfId || seriesFilter || unmatchedFilter
                   ? 'Try clearing a filter or searching by another title or author.'
-                  : 'Upload an EPUB file, import an existing folder in Settings, or search MAM in Acquire.'}
+                  : 'Upload an EPUB file, import an existing folder in Settings, or search in Acquire.'}
               </p>
             </div>
             <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
@@ -414,7 +450,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
                 <button
                   type="button"
                   onClick={() => navigate('/')}
-                  className="rounded-md border border-rule bg-card px-3.5 py-2 text-xs font-medium text-ink hover:bg-surface cursor-pointer"
+                  className="rounded-lg border border-border bg-surface-raised px-3.5 py-2 text-xs font-medium text-fg hover:bg-fill-hover cursor-pointer"
                 >
                   Reset filters
                 </button>
@@ -422,7 +458,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
               <button
                 type="button"
                 onClick={() => setUploadOpen(true)}
-                className="inline-flex items-center gap-1.5 rounded-md bg-cloth px-3.5 py-2 text-xs font-medium text-white hover:bg-cloth-hover cursor-pointer"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3.5 py-2 text-xs font-medium text-primary-fg hover:bg-primary-hover cursor-pointer"
               >
                 <Upload className="h-3.5 w-3.5" />
                 Upload EPUB
@@ -430,7 +466,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
             </div>
           </div>
         ) : viewMode === 'grid' ? (
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-x-6 gap-y-9">
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-x-5 gap-y-8">
             {books.map((item) => (
               <BookGridCard
                 key={item.book.id}
@@ -440,7 +476,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
             ))}
           </div>
         ) : (
-          <div className="divide-y divide-rule rounded-lg border border-rule bg-card overflow-hidden">
+          <div className="divide-y divide-border rounded-xl border border-border bg-surface-raised overflow-hidden">
             {books.map((item) => (
               <BookListRow
                 key={item.book.id}
@@ -471,12 +507,18 @@ function BookGridCard({ detail, onMarkRead }: { detail: BookDetail; onMarkRead: 
   return (
     <article className="group flex flex-col">
       <div className="relative">
-        <Link to={`/books/${book.id}`} className="block focus:outline-none">
+        <Link
+          to={`/books/${book.id}`}
+          className="block rounded-[6px] focus:outline-none focus:ring-2 focus:ring-primary/30"
+        >
           <BookCover
-            src={book.cover_path ? coverUrl(book.id, book.metadata_rev) : null}
+            src={
+              book.cover_path ? coverUrl(book.id, book.metadata_rev, book.updated_at) : null
+            }
             title={book.title}
             author={formatAuthors(book)}
             size="md"
+            className="transition-transform duration-200 group-hover:-translate-y-0.5"
           />
         </Link>
 
@@ -485,20 +527,20 @@ function BookGridCard({ detail, onMarkRead }: { detail: BookDetail; onMarkRead: 
           <Link
             to={`/?series=${encodeURIComponent(book.series_name)}`}
             title={`${book.series_name} ${formatSeriesIndex(book.series_index)}`}
-            className="absolute top-2 left-2 max-w-[85%] truncate rounded bg-paper/92 dark:bg-card/92 px-2 py-0.5 text-[11px] font-medium text-ink shadow-sm border border-rule/70 hover:border-cloth transition-colors"
+            className="absolute top-2 left-2 max-w-[82%] truncate rounded-md border border-border bg-surface-raised/92 px-2 py-0.5 text-[11px] font-medium text-fg backdrop-blur-xs hover:border-border-strong transition-colors"
           >
             {book.series_name}
             {book.series_index != null ? ` ${formatSeriesIndex(book.series_index)}` : ''}
           </Link>
         )}
 
-        {/* Finished seal */}
+        {/* Finished indicator */}
         {isFinished && (
           <span
             title="Finished"
-            className="absolute top-2 right-2 flex h-6 w-6 items-center justify-center rounded-full bg-cloth text-white shadow-sm"
+            className="absolute top-2 right-2 flex h-5 w-5 items-center justify-center rounded-full bg-success-solid text-white shadow-xs"
           >
-            <Check className="h-3.5 w-3.5" />
+            <Check className="h-3 w-3" />
           </span>
         )}
 
@@ -507,7 +549,7 @@ function BookGridCard({ detail, onMarkRead }: { detail: BookDetail; onMarkRead: 
           <a
             href={downloadBookUrl(book.id, 'standard')}
             title="Download EPUB"
-            className="pointer-events-auto inline-flex items-center gap-1 rounded bg-paper/95 dark:bg-card/95 px-2 py-1 text-[11px] font-medium text-ink shadow-sm border border-rule hover:border-cloth"
+            className="pointer-events-auto inline-flex items-center gap-1 rounded-md border border-border bg-surface-raised/95 px-2 py-1 text-[11px] font-medium text-fg backdrop-blur-xs hover:bg-fill-hover"
           >
             <Download className="h-3 w-3" />
             EPUB
@@ -517,7 +559,7 @@ function BookGridCard({ detail, onMarkRead }: { detail: BookDetail; onMarkRead: 
               type="button"
               onClick={onMarkRead}
               title="Mark as read"
-              className="pointer-events-auto inline-flex items-center gap-1 rounded bg-cloth/95 px-2 py-1 text-[11px] font-medium text-white shadow-sm hover:bg-cloth cursor-pointer"
+              className="pointer-events-auto inline-flex items-center gap-1 rounded-md bg-primary px-2 py-1 text-[11px] font-medium text-primary-fg hover:bg-primary-hover cursor-pointer"
             >
               <Check className="h-3 w-3" />
               Mark read
@@ -525,24 +567,24 @@ function BookGridCard({ detail, onMarkRead }: { detail: BookDetail; onMarkRead: 
           )}
         </div>
 
-        {/* Thin reading progress bar along bottom edge */}
+        {/* Discreet reading progress bar along bottom edge */}
         {(isReading || (pct > 0 && !isFinished)) && (
-          <div className="absolute inset-x-0 bottom-0 h-1 bg-black/25 rounded-b-[4px] overflow-hidden">
-            <div className="h-full bg-gilt" style={{ width: `${Math.max(pct, 3)}%` }} />
+          <div className="absolute inset-x-0 bottom-0 h-1 bg-black/30 rounded-b-[6px] overflow-hidden">
+            <div className="h-full bg-white" style={{ width: `${Math.max(pct, 3)}%` }} />
           </div>
         )}
       </div>
 
-      <div className="mt-3 space-y-0.5">
+      <div className="mt-2.5 space-y-0.5">
         <Link
           to={`/books/${book.id}`}
-          className="font-serif text-[15px] font-medium leading-snug text-ink line-clamp-2 hover:text-cloth transition-colors"
+          className="text-sm font-medium leading-snug text-fg line-clamp-2 hover:underline"
         >
           {book.title}
         </Link>
-        <p className="text-xs text-ink-muted truncate">{formatAuthors(book)}</p>
+        <p className="text-xs text-fg-muted truncate">{formatAuthors(book)}</p>
         {(isReading || isFinished) && (
-          <p className="pt-0.5 font-mono text-[11px] text-ink-faint tabular-nums">
+          <p className="pt-0.5 font-mono text-[11px] text-fg-subtle tabular-nums">
             {isFinished ? 'Finished' : formatPercent(progress?.percentage)}
             {progress?.device ? ` · ${progress.device}` : ''}
           </p>
@@ -558,10 +600,10 @@ function BookListRow({ detail, onMarkRead }: { detail: BookDetail; onMarkRead: (
   const pct = normalizePercent(progress?.percentage)
 
   return (
-    <div className="flex items-center gap-4 px-4 py-3 hover:bg-surface/45 transition-colors">
+    <div className="flex items-center gap-4 px-4 py-3 hover:bg-fill-row-hover transition-colors">
       <Link to={`/books/${book.id}`} className="shrink-0">
         <BookCover
-          src={book.cover_path ? coverUrl(book.id, book.metadata_rev) : null}
+          src={book.cover_path ? coverUrl(book.id, book.metadata_rev, book.updated_at) : null}
           title={book.title}
           author={formatAuthors(book)}
           size="xs"
@@ -572,20 +614,20 @@ function BookListRow({ detail, onMarkRead }: { detail: BookDetail; onMarkRead: (
         <div className="flex items-baseline gap-2 flex-wrap">
           <Link
             to={`/books/${book.id}`}
-            className="font-serif text-base font-medium text-ink hover:text-cloth truncate"
+            className="text-sm font-medium text-fg hover:underline truncate"
           >
             {book.title}
           </Link>
           {book.series_name && (
             <Link
               to={`/?series=${encodeURIComponent(book.series_name)}`}
-              className="text-xs text-gilt hover:underline"
+              className="text-xs text-fg-muted hover:text-fg hover:underline"
             >
               {book.series_name} {formatSeriesIndex(book.series_index)}
             </Link>
           )}
         </div>
-        <p className="text-xs text-ink-muted truncate">
+        <p className="text-xs text-fg-muted truncate">
           {formatAuthors(book)}
           {book.published_year ? ` · ${book.published_year}` : ''}
           {book.page_count ? ` · ${book.page_count} pages` : ''}
@@ -593,18 +635,18 @@ function BookListRow({ detail, onMarkRead }: { detail: BookDetail; onMarkRead: (
       </div>
 
       <div className="hidden sm:flex items-center gap-3 w-36 shrink-0">
-        <div className="flex-1 h-1.5 rounded-full bg-surface overflow-hidden">
+        <div className="flex-1 h-1 rounded-full bg-fill-muted overflow-hidden">
           <div
-            className={`h-full rounded-full ${isFinished ? 'bg-cloth' : 'bg-gilt'}`}
+            className={`h-full rounded-full ${isFinished ? 'bg-success-solid' : 'bg-fg'}`}
             style={{ width: `${isFinished ? 100 : pct}%` }}
           />
         </div>
-        <span className="font-mono text-xs text-ink-muted w-11 text-right tabular-nums">
+        <span className="font-mono text-xs text-fg-muted w-11 text-right tabular-nums">
           {formatPercent(progress?.percentage)}
         </span>
       </div>
 
-      <span className="hidden md:block text-xs text-ink-faint w-20 text-right shrink-0">
+      <span className="hidden md:block font-mono text-xs text-fg-subtle w-20 text-right shrink-0 tabular-nums">
         {formatRelativeTime(progress?.updated_at ?? book.created_at)}
       </span>
 
@@ -614,7 +656,7 @@ function BookListRow({ detail, onMarkRead }: { detail: BookDetail; onMarkRead: (
             type="button"
             onClick={onMarkRead}
             title="Mark as read"
-            className="rounded-md border border-rule bg-paper p-1.5 text-ink-muted hover:border-cloth hover:text-cloth cursor-pointer"
+            className="rounded-lg border border-border bg-surface p-1.5 text-fg-muted hover:border-border-strong hover:text-fg cursor-pointer"
           >
             <Check className="h-3.5 w-3.5" />
           </button>
@@ -622,7 +664,7 @@ function BookListRow({ detail, onMarkRead }: { detail: BookDetail; onMarkRead: (
         <a
           href={downloadBookUrl(book.id, 'standard')}
           title="Download EPUB"
-          className="rounded-md border border-rule bg-paper p-1.5 text-ink-muted hover:border-cloth hover:text-cloth"
+          className="rounded-lg border border-border bg-surface p-1.5 text-fg-muted hover:border-border-strong hover:text-fg"
         >
           <Download className="h-3.5 w-3.5" />
         </a>

@@ -1,8 +1,12 @@
 import type { Book, BookFile, Variant } from './types'
 
-export function coverUrl(bookId: string, rev?: number): string {
+export function coverUrl(bookId: string, rev?: number, updatedAt?: string): string {
   const base = `/api/v1/books/${encodeURIComponent(bookId)}/cover`
-  return rev !== undefined ? `${base}?rev=${rev}` : base
+  const params = new URLSearchParams()
+  if (rev !== undefined) params.set('rev', String(rev))
+  if (updatedAt) params.set('v', updatedAt)
+  const qs = params.toString()
+  return qs ? `${base}?${qs}` : base
 }
 
 export function downloadBookUrl(bookId: string, variant: Variant = 'standard'): string {

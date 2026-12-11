@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from 'react-router'
-import { BookOpen, Loader2, Moon, Sun } from 'lucide-react'
+import { Loader2, Moon, Sun } from 'lucide-react'
 import { api } from '../lib/api'
 import { useTheme } from '../lib/theme'
 
@@ -63,44 +63,37 @@ export function AuthPage({ mode }: AuthPageProps) {
   const errorMessage = validationError || (mutation.isError ? mutation.error.message : null)
 
   return (
-    <div className="min-h-screen bg-paper text-ink flex flex-col">
+    <div className="min-h-screen bg-canvas text-fg flex flex-col">
       <div className="flex items-center justify-between px-6 py-5">
-        <div className="flex items-baseline gap-2">
-          <span className="font-serif text-2xl font-medium tracking-[-0.02em] text-ink">
-            spine
-          </span>
-          <span className="h-1.5 w-1.5 rounded-full bg-cloth" />
-        </div>
+        <span className="font-display text-xl tracking-[-0.02em] text-fg">Spine</span>
         <button
           type="button"
           onClick={toggleTheme}
-          className="inline-flex items-center gap-1.5 rounded-md border border-rule bg-card px-3 py-1.5 text-xs font-medium text-ink-muted hover:text-ink transition-colors cursor-pointer"
+          aria-label="Toggle theme"
+          className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface-raised px-3 py-1.5 text-xs font-medium text-fg-muted hover:bg-fill-hover hover:text-fg transition-colors cursor-pointer"
         >
           {theme === 'dark' ? (
             <>
-              <Sun className="h-3.5 w-3.5 text-gilt" />
-              Warm Paper
+              <Sun className="h-3.5 w-3.5" />
+              Light
             </>
           ) : (
             <>
-              <Moon className="h-3.5 w-3.5 text-gilt" />
-              E-Ink Dark
+              <Moon className="h-3.5 w-3.5" />
+              Dark
             </>
           )}
         </button>
       </div>
 
       <div className="flex-1 flex items-center justify-center px-5 pb-16">
-        <div className="w-full max-w-md">
-          <div className="rounded-lg border border-rule bg-card p-7 sm:p-9 shadow-[0_8px_30px_-14px_rgba(28,25,23,0.12)]">
-            <div className="mb-6 space-y-2">
-              <div className="inline-flex h-10 w-10 items-center justify-center rounded-md bg-cloth-soft text-cloth">
-                <BookOpen className="h-5 w-5" />
-              </div>
-              <h1 className="font-serif text-2xl sm:text-[28px] font-medium tracking-[-0.015em] text-ink">
+        <div className="w-full max-w-sm">
+          <div className="rounded-xl border border-border bg-surface-raised p-7 sm:p-8 space-y-6">
+            <div className="space-y-1.5">
+              <h1 className="font-display text-2xl sm:text-[26px] tracking-[-0.02em] text-fg">
                 {mode === 'setup' ? 'Create your library' : 'Sign in to Spine'}
               </h1>
-              <p className="text-sm text-ink-muted leading-relaxed">
+              <p className="text-sm text-fg-muted leading-relaxed">
                 {mode === 'setup'
                   ? 'Set up the administrator account for your personal ebook catalog and sync hub.'
                   : 'Access your reading shelves, Hardcover editions, and device sync settings.'}
@@ -108,14 +101,17 @@ export function AuthPage({ mode }: AuthPageProps) {
             </div>
 
             {errorMessage && (
-              <div className="mb-5 rounded-md border border-wax/30 bg-wax-soft px-3.5 py-2.5 text-sm text-wax">
+              <div className="rounded-lg border border-danger-border bg-danger-soft px-3.5 py-2.5 text-sm text-danger-fg">
                 {errorMessage}
               </div>
             )}
 
             <form onSubmit={handleSubmit} className="space-y-4">
               <div>
-                <label className="block text-xs font-medium text-ink-muted mb-1.5" htmlFor="auth-user">
+                <label
+                  className="block text-xs font-medium text-fg-muted mb-1.5"
+                  htmlFor="auth-user"
+                >
                   Username
                 </label>
                 <input
@@ -127,14 +123,14 @@ export function AuthPage({ mode }: AuthPageProps) {
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
                   placeholder="reader"
-                  className="w-full rounded-md border border-rule bg-paper px-3.5 py-2.5 text-sm text-ink placeholder:text-ink-faint focus:border-cloth focus:outline-none"
+                  className="w-full rounded-lg border border-border bg-surface px-3.5 py-2 text-sm text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
                 />
               </div>
 
               {mode === 'setup' && (
                 <div>
                   <label
-                    className="block text-xs font-medium text-ink-muted mb-1.5"
+                    className="block text-xs font-medium text-fg-muted mb-1.5"
                     htmlFor="auth-display"
                   >
                     Display name
@@ -145,13 +141,16 @@ export function AuthPage({ mode }: AuthPageProps) {
                     value={displayName}
                     onChange={(e) => setDisplayName(e.target.value)}
                     placeholder="Alex"
-                    className="w-full rounded-md border border-rule bg-paper px-3.5 py-2.5 text-sm text-ink placeholder:text-ink-faint focus:border-cloth focus:outline-none"
+                    className="w-full rounded-lg border border-border bg-surface px-3.5 py-2 text-sm text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
                   />
                 </div>
               )}
 
               <div>
-                <label className="block text-xs font-medium text-ink-muted mb-1.5" htmlFor="auth-pass">
+                <label
+                  className="block text-xs font-medium text-fg-muted mb-1.5"
+                  htmlFor="auth-pass"
+                >
                   Password
                 </label>
                 <input
@@ -162,14 +161,14 @@ export function AuthPage({ mode }: AuthPageProps) {
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="••••••••"
-                  className="w-full rounded-md border border-rule bg-paper px-3.5 py-2.5 text-sm text-ink placeholder:text-ink-faint focus:border-cloth focus:outline-none"
+                  className="w-full rounded-lg border border-border bg-surface px-3.5 py-2 text-sm text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
                 />
               </div>
 
               {mode === 'setup' && (
                 <div>
                   <label
-                    className="block text-xs font-medium text-ink-muted mb-1.5"
+                    className="block text-xs font-medium text-fg-muted mb-1.5"
                     htmlFor="auth-confirm"
                   >
                     Confirm password
@@ -182,7 +181,7 @@ export function AuthPage({ mode }: AuthPageProps) {
                     value={confirmPassword}
                     onChange={(e) => setConfirmPassword(e.target.value)}
                     placeholder="••••••••"
-                    className="w-full rounded-md border border-rule bg-paper px-3.5 py-2.5 text-sm text-ink placeholder:text-ink-faint focus:border-cloth focus:outline-none"
+                    className="w-full rounded-lg border border-border bg-surface px-3.5 py-2 text-sm text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
                   />
                 </div>
               )}
@@ -190,7 +189,7 @@ export function AuthPage({ mode }: AuthPageProps) {
               <button
                 type="submit"
                 disabled={mutation.isPending}
-                className="mt-2 flex w-full items-center justify-center gap-2 rounded-md bg-cloth px-4 py-2.5 text-sm font-medium text-white hover:bg-cloth-hover disabled:opacity-60 transition-colors cursor-pointer"
+                className="mt-2 flex w-full items-center justify-center gap-2 rounded-lg bg-primary px-4 py-2.5 text-sm font-medium text-primary-fg hover:bg-primary-hover disabled:opacity-60 transition-colors cursor-pointer"
               >
                 {mutation.isPending && <Loader2 className="h-4 w-4 animate-spin" />}
                 {mode === 'setup' ? 'Create administrator account' : 'Sign in'}

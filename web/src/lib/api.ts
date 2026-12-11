@@ -7,6 +7,8 @@ import type {
   BookDetail,
   Bookmark,
   BooksListParams,
+  CoverCandidate,
+  CoverSearchResponse,
   Download,
   HardcoverBook,
   HardcoverImportStatusResponse,
@@ -280,6 +282,26 @@ export const api = {
       body: fd,
     })
   },
+
+  searchBookCovers: (
+    bookId: string,
+    params: { q?: string; source?: string } = {},
+  ): Promise<CoverSearchResponse> =>
+    request<{ candidates?: CoverCandidate[] | null; errors?: string[] | null }>(
+      `/api/v1/books/${encodeURIComponent(bookId)}/covers/search${buildQuery({
+        q: params.q,
+        source: params.source,
+      })}`,
+    ).then((res) => ({
+      candidates: res.candidates ?? [],
+      errors: res.errors ?? [],
+    })),
+
+  setBookCoverFromUrl: (bookId: string, url: string) =>
+    request<BookDetail>(`/api/v1/books/${encodeURIComponent(bookId)}/cover/url`, {
+      method: 'POST',
+      body: JSON.stringify({ url }),
+    }),
 
   replaceBookFile: (bookId: string, file: File) => {
     const fd = new FormData()
