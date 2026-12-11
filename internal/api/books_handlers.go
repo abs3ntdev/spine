@@ -173,6 +173,10 @@ func (s *Server) handleUploadBook(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusUnprocessableEntity, library.ErrInvalidEPUB.Error())
 			return
 		}
+		if errors.Is(err, library.ErrShelfNotFound) {
+			writeError(w, http.StatusNotFound, library.ErrShelfNotFound.Error())
+			return
+		}
 		s.log.Error("import uploaded epub", "filename", header.Filename, "error", err)
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("failed to import book: %v", err))
 		return

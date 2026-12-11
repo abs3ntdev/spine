@@ -235,17 +235,24 @@ func TestAccessShelfImportAndFilter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := &config.Config{LibraryDir: t.TempDir(), CoversDir: t.TempDir()}
+	cfg := &config.Config{LibraryDir: t.TempDir(), CoversDir: t.TempDir(), CacheDir: t.TempDir()}
 	lib := library.NewService(pool, cfg, nil, nil)
 	shelf, err := lib.CreateShelf(ctx, owner.ID, "Private", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	importBook := func(title string, uploader *uuid.UUID) error {
+	makeBook := func(t *testing.T, title string) string {
+		t.Helper()
 		src := filepath.Join(t.TempDir(), title+".epub")
-		buildSyntheticEPUB(t, src, title, "Author", makeColorPNG(t, 64, 64), map[string][]byte{
-			"text/ch1.xhtml": []byte("<p>One</p>"), "text/ch2.xhtml": []byte("<p>Two</p>"),
-		})
+		chapters := map[string][]byte{
+			"text/ch1.xhtml": []byte(`<html xmlns="http://www.w3.org/1999/xhtml"><body><p>One</p></body></html>`),
+			"text/ch2.xhtml": []byte(`<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Two</p></body></html>`),
+		}
+		buildSyntheticEPUB(t, src, title, "Author", makeColorPNG(t, 64, 64), chapters)
+		return src
+	}
+	importBook := func(title string, uploader *uuid.UUID) error {
+		src := makeBook(t, title)
 		// Workers have no session; the uploader is the only authority for shelf access.
 		_, err := lib.ImportEPUB(ctx, library.ImportParams{SourcePath: src, UploadedBy: uploader, ShelfID: &shelf.ID})
 		return err
@@ -253,6 +260,22 @@ func TestAccessShelfImportAndFilter(t *testing.T) {
 	if err := importBook("Denied", &other.ID); !errors.Is(err, library.ErrShelfNotFound) {
 		t.Errorf("private shelf import: %v", err)
 	}
+	t.Run("private shelf upload", func(t *testing.T) {
+		server := api.NewServer(api.ServerParams{Config: cfg, Pool: pool, Auth: svc, Library: lib})
+		ts := httptest.NewServer(server.Router())
+		defer ts.Close()
+		client := newCookieClient(t)
+		login := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/auth/login", map[string]string{
+			"username": other.Username, "password": "other-secret",
+		}, nil)
+		defer login.Body.Close()
+		assertStatus(t, login, http.StatusOK)
+
+		target := ts.URL + "/api/v1/books/upload?shelf_id=" + shelf.ID.String()
+		resp := uploadEPUB(t, client, target, makeBook(t, "Upload"), "upload.epub")
+		defer resp.Body.Close()
+		assertStatus(t, resp, http.StatusNotFound)
+	})
 	books, err := lib.ListBooks(ctx, library.ListBooksFilter{UserID: owner.ID})
 	if err != nil {
 		t.Fatal(err)
