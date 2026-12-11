@@ -442,3 +442,42 @@ export interface CoverSearchResponse {
   candidates: CoverCandidate[]
   errors: string[]
 }
+
+export interface SyncEvent {
+  id: number
+  book_id?: string | null
+  book_title: string
+  document_hash: string
+  device: string
+  device_id: string
+  percentage: number
+  progress_locator: string
+  accepted: boolean
+  reject_reason: string
+  created_at: string
+}
+
+export interface BulkBooksRequest {
+  book_ids: string[]
+  action: 'add_to_shelf' | 'remove_from_shelf' | 'set_status' | 'delete'
+  shelf_id?: string
+  status?: 'unread' | 'reading' | 'finished'
+}
+
+export interface MissingSeriesBook {
+  hardcover_id: number
+  position?: number
+  title: string
+  authors: string[]
+  release_year?: number
+  pages?: number
+  cover_url: string
+}
+
+export interface MissingSeriesResponse {
+  series_name: string
+  hardcover_series_id: number
+  total_in_series: number
+  owned_count: number
+  missing: MissingSeriesBook[]
+}

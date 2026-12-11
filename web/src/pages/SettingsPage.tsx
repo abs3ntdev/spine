@@ -1,7 +1,10 @@
-import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
+import { Link } from 'react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
+  Activity,
   AlertCircle,
+  AlertTriangle,
   BookOpen,
   Check,
   CheckCircle2,
@@ -15,6 +18,7 @@ import {
   RotateCcw,
   Search,
   Shield,
+  ShieldAlert,
   Sparkles,
   Tablet,
   Trash2,
@@ -32,10 +36,10 @@ import {
   formatRelativeTime,
 } from '../lib/format'
 import type {
-  BookDetail,
   HardcoverImportStatusResponse,
   RiverJob,
   ScanCandidate,
+  SyncEvent,
   UnlinkedKOSyncProgress,
   User,
 } from '../lib/types'
@@ -107,10 +111,9 @@ export function SettingsPage({ user }: SettingsPageProps) {
 
   const unlinkedItems = unlinkedQuery.data?.items ?? []
 
-  const libraryBooksQuery = useQuery({
-    queryKey: ['books', 'link-options'],
-    queryFn: () => api.listBooks({ limit: 500 }),
-    enabled: unlinkedItems.length > 0,
+  const syncEventsQuery = useQuery({
+    queryKey: ['sync', 'events', 'recent'],
+    queryFn: () => api.listSyncEvents({ limit: 25 }),
   })
 
   const adminHealthQuery = useQuery({
@@ -227,6 +230,7 @@ export function SettingsPage({ user }: SettingsPageProps) {
     onSuccess: () => {
       setUnlinkedBanner('Linked sideloaded progress to your library volume.')
       void qc.invalidateQueries({ queryKey: ['kosync', 'unlinked'] })
+      void qc.invalidateQueries({ queryKey: ['sync', 'events'] })
       void qc.invalidateQueries({ queryKey: ['books'] })
       void qc.invalidateQueries({ queryKey: ['series'] })
       void qc.invalidateQueries({ queryKey: ['book'] })
@@ -327,7 +331,7 @@ export function SettingsPage({ user }: SettingsPageProps) {
 
   const me = meQuery.data
   const shelves = shelvesQuery.data ?? []
-  const libraryBooks = libraryBooksQuery.data?.books ?? []
+  const syncEvents = syncEventsQuery.data ?? []
   const adminJobs = adminJobsQuery.data?.jobs ?? []
   const hardcoverConnected = Boolean(
     hcStatusQuery.isSuccess ? hcStatusQuery.data.connected : me?.user.hardcover_connected,
@@ -620,8 +624,6 @@ export function SettingsPage({ user }: SettingsPageProps) {
             <UnlinkedKOSyncRow
               key={item.document_hash}
               item={item}
-              books={libraryBooks}
-              booksLoading={libraryBooksQuery.isLoading}
               linking={
                 linkUnlinkedMutation.isPending &&
                 linkUnlinkedMutation.variables?.hash === item.document_hash
@@ -636,6 +638,69 @@ export function SettingsPage({ user }: SettingsPageProps) {
               onDelete={() => deleteUnlinkedMutation.mutate(item.document_hash)}
             />
           ))
+        )}
+      </SettingsCard>
+
+      {/* 2B. RECENT DEVICE SYNCS */}
+      <SettingsCard
+        title="Recent device syncs"
+        description="Latest reading progress updates received from KOReader, CrossPoint, and web."
+        badge={
+          syncEvents.length > 0 ? (
+            <span className="rounded-md bg-fill-muted px-2 py-0.5 font-mono text-[11px] text-fg-muted tabular-nums">
+              {syncEvents.length}
+            </span>
+          ) : undefined
+        }
+        action={
+          <button
+            type="button"
+            disabled={syncEventsQuery.isFetching}
+            onClick={() => void syncEventsQuery.refetch()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface px-3 py-1.5 text-xs font-medium text-fg-muted hover:border-border-strong hover:text-fg transition-colors cursor-pointer"
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${syncEventsQuery.isFetching ? 'animate-spin' : ''}`}
+            />
+            Refresh
+          </button>
+        }
+      >
+        {syncEventsQuery.isLoading ? (
+          <div className="p-6 text-sm text-fg-muted flex items-center gap-2">
+            <Loader2 className="h-4 w-4 animate-spin" />
+            Loading recent device syncs...
+          </div>
+        ) : syncEventsQuery.isError ? (
+          <div className="p-6">
+            <p className="rounded-lg border border-danger-border bg-danger-soft px-3.5 py-2.5 text-sm text-danger-fg">
+              Could not load recent device syncs: {syncEventsQuery.error.message}
+            </p>
+          </div>
+        ) : syncEvents.length === 0 ? (
+          <div className="px-6 py-6 text-sm text-fg-muted flex items-center gap-2">
+            <Activity className="h-4 w-4 text-fg-subtle shrink-0" />
+            <span>No device sync events recorded yet.</span>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-border bg-surface-sunken font-medium text-fg-muted">
+                  <th className="px-4 py-2.5">Status</th>
+                  <th className="px-4 py-2.5">Book</th>
+                  <th className="px-4 py-2.5">Device</th>
+                  <th className="px-4 py-2.5 text-right">Progress</th>
+                  <th className="px-4 py-2.5 text-right">Time</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border">
+                {syncEvents.map((ev) => (
+                  <SyncEventTableRow key={ev.id} ev={ev} />
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
       </SettingsCard>
 
@@ -1525,50 +1590,150 @@ function guessQueryFromScanCandidate(candidate: ScanCandidate): string {
     .trim()
 }
 
+function SyncEventTableRow({ ev }: { ev: SyncEvent }) {
+  const isWarningReject =
+    !ev.accepted &&
+    (ev.reject_reason?.toLowerCase().includes('0') ||
+      ev.reject_reason?.toLowerCase().includes('zero') ||
+      ev.reject_reason?.toLowerCase().includes('guard') ||
+      ev.reject_reason?.toLowerCase().includes('stale') ||
+      ev.reject_reason?.toLowerCase().includes('back'))
+
+  return (
+    <tr className="hover:bg-fill-row-hover">
+      <td className="px-4 py-2.5 whitespace-nowrap">
+        {ev.accepted ? (
+          <span
+            title="Accepted"
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-fg-muted"
+          >
+            <span className="h-2 w-2 rounded-full bg-success-solid shrink-0" />
+            Accepted
+          </span>
+        ) : (
+          <span
+            title={ev.reject_reason || 'Blocked'}
+            className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium ${
+              isWarningReject
+                ? 'border-warning-border bg-warning-soft text-warning-fg'
+                : 'border-danger-border bg-danger-soft text-danger-fg'
+            }`}
+          >
+            {isWarningReject ? (
+              <ShieldAlert className="h-3 w-3 shrink-0" />
+            ) : (
+              <AlertTriangle className="h-3 w-3 shrink-0" />
+            )}
+            <span className="max-w-[160px] truncate">{ev.reject_reason || 'Blocked'}</span>
+          </span>
+        )}
+      </td>
+
+      <td className="px-4 py-2.5 max-w-[260px]">
+        {ev.book_id ? (
+          <Link
+            to={`/books/${ev.book_id}`}
+            className="block truncate font-medium text-fg hover:underline"
+            title={ev.book_title || 'View book'}
+          >
+            {ev.book_title || 'Untitled book'}
+          </Link>
+        ) : (
+          <span className="text-fg-muted whitespace-nowrap">
+            Unlinked (
+            <code
+              title={ev.document_hash}
+              className="font-mono text-[11px] text-fg"
+            >
+              {ev.document_hash.slice(0, 8)}
+            </code>
+            )
+          </span>
+        )}
+      </td>
+
+      <td className="px-4 py-2.5 whitespace-nowrap">
+        <span className="inline-flex items-center rounded-md border border-border bg-surface-sunken px-2 py-0.5 text-[11px] font-medium text-fg-muted">
+          {ev.device || ev.device_id || 'Web'}
+        </span>
+      </td>
+
+      <td
+        title={ev.progress_locator || undefined}
+        className="px-4 py-2.5 text-right whitespace-nowrap"
+      >
+        <span className="font-mono text-xs font-medium text-fg tabular-nums">
+          {formatPercent(ev.percentage)}
+        </span>
+      </td>
+
+      <td
+        title={formatDateTime(ev.created_at)}
+        className="px-4 py-2.5 text-right font-mono text-xs text-fg-subtle tabular-nums whitespace-nowrap"
+      >
+        {formatRelativeTime(ev.created_at) || '—'}
+      </td>
+    </tr>
+  )
+}
+
 function UnlinkedKOSyncRow({
   item,
-  books,
-  booksLoading,
   linking,
   deleting,
   onLink,
   onDelete,
 }: {
   item: UnlinkedKOSyncProgress
-  books: BookDetail[]
-  booksLoading: boolean
   linking: boolean
   deleting: boolean
   onLink: (bookId: string) => void
   onDelete: () => void
 }) {
-  const [filter, setFilter] = useState('')
-  const [selectedBookId, setSelectedBookId] = useState(item.suggested_book_id ?? '')
+  const [linkQuery, setLinkQuery] = useState('')
+  const [debouncedQuery, setDebouncedQuery] = useState('')
+  const [pickerActive, setPickerActive] = useState(false)
+  const [selectedBook, setSelectedBook] = useState<{
+    id: string
+    title: string
+    authors?: string
+  } | null>(() =>
+    item.suggested_book_id
+      ? {
+          id: item.suggested_book_id,
+          title: item.suggested_book_title || 'Suggested match',
+        }
+      : null,
+  )
 
   useEffect(() => {
-    if (item.suggested_book_id && !selectedBookId) {
-      setSelectedBookId(item.suggested_book_id)
+    if (item.suggested_book_id && !selectedBook) {
+      setSelectedBook({
+        id: item.suggested_book_id,
+        title: item.suggested_book_title || 'Suggested match',
+      })
     }
     // Only pre-fill when a suggestion becomes available and user hasn't picked one yet
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [item.suggested_book_id])
+  }, [item.suggested_book_id, item.suggested_book_title])
 
-  const filteredBooks = useMemo(() => {
-    const q = filter.trim().toLowerCase()
-    if (!q) return books
-    return books.filter((b) => {
-      const title = b.book.title.toLowerCase()
-      const authors = formatAuthors(b.book).toLowerCase()
-      return title.includes(q) || authors.includes(q)
-    })
-  }, [books, filter])
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedQuery(linkQuery.trim())
+    }, 200)
+    return () => window.clearTimeout(timer)
+  }, [linkQuery])
 
-  const effectiveBookId =
-    selectedBookId && filteredBooks.some((b) => b.book.id === selectedBookId)
-      ? selectedBookId
-      : ''
+  const bookSearchQuery = useQuery({
+    queryKey: ['books', 'unlinked-link-picker', debouncedQuery],
+    queryFn: () => api.listBooks({ q: debouncedQuery || undefined, limit: 15 }),
+    enabled: pickerActive || debouncedQuery.length > 0,
+  })
+
+  const searchResults = bookSearchQuery.data?.books ?? []
+  const showResults = pickerActive || linkQuery.trim().length > 0
   const isSuggestedSelected =
-    Boolean(item.suggested_book_id) && effectiveBookId === item.suggested_book_id
+    Boolean(item.suggested_book_id) && selectedBook?.id === item.suggested_book_id
 
   return (
     <div className="px-6 py-4 space-y-3">
@@ -1635,56 +1800,135 @@ function UnlinkedKOSyncRow({
         </button>
       </div>
 
-      <div className="flex flex-col sm:flex-row gap-2">
-        <div className="relative sm:w-48">
-          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-fg-subtle" />
-          <input
-            type="text"
-            value={filter}
-            onChange={(e) => setFilter(e.target.value)}
-            placeholder="Filter books..."
-            aria-label="Filter library books"
-            className="w-full rounded-lg border border-border bg-surface py-1.5 pl-8 pr-2.5 text-xs text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
-          />
+      {/* Selected target + lazy live-search picker */}
+      <div className="space-y-2">
+        <div className="flex flex-col sm:flex-row gap-2">
+          <div className="relative flex-1 min-w-0">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-fg-subtle" />
+            <input
+              type="text"
+              value={linkQuery}
+              onFocus={() => setPickerActive(true)}
+              onChange={(e) => {
+                setLinkQuery(e.target.value)
+                setPickerActive(true)
+              }}
+              placeholder="Search library book to link..."
+              aria-label="Search library book to link"
+              disabled={linking}
+              className="w-full rounded-lg border border-border bg-surface py-1.5 pl-8 pr-8 text-xs text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none disabled:opacity-50"
+            />
+            {(linkQuery || pickerActive) && (
+              <button
+                type="button"
+                aria-label="Close book search"
+                onClick={() => {
+                  setLinkQuery('')
+                  setPickerActive(false)
+                }}
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-fg-subtle hover:text-fg cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+
+          <button
+            type="button"
+            disabled={!selectedBook || linking}
+            onClick={() => selectedBook && onLink(selectedBook.id)}
+            className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-primary px-3 py-1.5 text-xs font-medium text-primary-fg hover:bg-primary-hover disabled:opacity-50 transition-colors cursor-pointer shrink-0"
+          >
+            {linking ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Link2 className="h-3.5 w-3.5" />
+            )}
+            Link to book
+          </button>
         </div>
 
-        <select
-          aria-label="Choose a book to link"
-          value={effectiveBookId}
-          onChange={(e) => setSelectedBookId(e.target.value)}
-          disabled={booksLoading || linking}
-          className={`flex-1 min-w-0 rounded-lg border bg-surface px-2.5 py-1.5 text-xs text-fg focus:border-border-strong focus:outline-none ${
-            isSuggestedSelected ? 'border-border-strong' : 'border-border'
-          }`}
-        >
-          <option value="">
-            {booksLoading
-              ? 'Loading library...'
-              : filteredBooks.length === 0
-                ? 'No matching books'
-                : `Select a book (${filteredBooks.length})...`}
-          </option>
-          {filteredBooks.map((b) => (
-            <option key={b.book.id} value={b.book.id}>
-              {b.book.id === item.suggested_book_id ? '★ ' : ''}
-              {b.book.title} · {formatAuthors(b.book)}
-            </option>
-          ))}
-        </select>
+        {selectedBook && (
+          <div className="flex items-center justify-between gap-2 rounded-lg border border-border-strong bg-surface-sunken px-3 py-1.5 text-xs">
+            <div className="flex items-center gap-2 min-w-0">
+              {isSuggestedSelected ? (
+                <Sparkles className="h-3.5 w-3.5 text-success-fg shrink-0" />
+              ) : (
+                <Check className="h-3.5 w-3.5 text-fg shrink-0" />
+              )}
+              <span className="font-medium text-fg truncate">{selectedBook.title}</span>
+              {selectedBook.authors && (
+                <span className="text-fg-muted truncate hidden sm:inline">
+                  · {selectedBook.authors}
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setSelectedBook(null)}
+              aria-label="Clear selected book"
+              className="rounded p-0.5 text-fg-subtle hover:bg-fill-hover hover:text-fg cursor-pointer shrink-0"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        )}
 
-        <button
-          type="button"
-          disabled={!effectiveBookId || linking}
-          onClick={() => onLink(effectiveBookId)}
-          className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-primary px-3 py-1.5 text-xs font-medium text-primary-fg hover:bg-primary-hover disabled:opacity-50 transition-colors cursor-pointer shrink-0"
-        >
-          {linking ? (
-            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-          ) : (
-            <Link2 className="h-3.5 w-3.5" />
-          )}
-          Link to book
-        </button>
+        {showResults && (
+          <div className="rounded-lg border border-border bg-surface overflow-hidden">
+            {bookSearchQuery.isFetching && searchResults.length === 0 ? (
+              <div className="flex items-center gap-2 px-3 py-2.5 text-xs text-fg-muted">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                Searching library...
+              </div>
+            ) : bookSearchQuery.isError ? (
+              <p className="px-3 py-2.5 text-xs text-danger-fg">
+                {bookSearchQuery.error.message}
+              </p>
+            ) : searchResults.length === 0 ? (
+              <p className="px-3 py-2.5 text-xs text-fg-muted">
+                No matching books found{debouncedQuery ? ` for “${debouncedQuery}”` : ''}.
+              </p>
+            ) : (
+              <div className="max-h-52 overflow-y-auto divide-y divide-border">
+                {searchResults.map((b) => {
+                  const isSelected = selectedBook?.id === b.book.id
+                  const authors = formatAuthors(b.book)
+                  return (
+                    <button
+                      key={b.book.id}
+                      type="button"
+                      onClick={() => {
+                        setSelectedBook({
+                          id: b.book.id,
+                          title: b.book.title,
+                          authors,
+                        })
+                        setLinkQuery('')
+                        setPickerActive(false)
+                      }}
+                      className={`flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs transition-colors cursor-pointer ${
+                        isSelected ? 'bg-fill-selected' : 'hover:bg-fill-row-hover'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <p className="font-medium text-fg truncate">
+                          {b.book.id === item.suggested_book_id ? '★ ' : ''}
+                          {b.book.title}
+                        </p>
+                        <p className="text-[11px] text-fg-muted truncate">
+                          {authors}
+                          {b.book.published_year ? ` · ${b.book.published_year}` : ''}
+                        </p>
+                      </div>
+                      {isSelected && <Check className="h-3.5 w-3.5 text-fg shrink-0" />}
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </div>
   )

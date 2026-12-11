@@ -9,6 +9,7 @@ import {
   BookOpen,
   Check,
   CheckCircle2,
+  ChevronDown,
   ChevronRight,
   Clock,
   Download,
@@ -41,6 +42,7 @@ import {
   formatDateTime,
   formatDuration,
   formatPercent,
+  formatRelativeTime,
   formatSeriesIndex,
   normalizePercent,
 } from '../lib/format'
@@ -152,6 +154,7 @@ export function BookDetailPage() {
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [customPct, setCustomPct] = useState<string>('')
   const [activeTab, setActiveTab] = useState<SyncTab>('highlights')
+  const [syncHistoryOpen, setSyncHistoryOpen] = useState(false)
   const [statusBanner, setStatusBanner] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
 
@@ -170,6 +173,12 @@ export function BookDetailPage() {
     queryKey: ['book', id, 'events'],
     queryFn: () => api.getProgressEvents(id!),
     enabled: Boolean(id),
+  })
+
+  const syncHistoryQuery = useQuery({
+    queryKey: ['sync', 'events', 'book', id],
+    queryFn: () => api.listSyncEvents({ book_id: id!, limit: 10 }),
+    enabled: Boolean(id) && syncHistoryOpen,
   })
 
   const annotationsQuery = useQuery({
@@ -201,6 +210,7 @@ export function BookDetailPage() {
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['book', id] })
       void qc.invalidateQueries({ queryKey: ['book', id, 'events'] })
+      void qc.invalidateQueries({ queryKey: ['sync', 'events'] })
       void qc.invalidateQueries({ queryKey: ['books'] })
       void qc.invalidateQueries({ queryKey: ['series'] })
       void qc.invalidateQueries({ queryKey: ['reading-log'] })
@@ -264,6 +274,7 @@ export function BookDetailPage() {
       void qc.invalidateQueries({ queryKey: ['book', id, 'annotations'] })
       void qc.invalidateQueries({ queryKey: ['book', id, 'bookmarks'] })
       void qc.invalidateQueries({ queryKey: ['book', id, 'events'] })
+      void qc.invalidateQueries({ queryKey: ['sync', 'events'] })
       void qc.invalidateQueries({ queryKey: ['books'] })
     },
     onError: (err) => {
@@ -334,6 +345,7 @@ export function BookDetailPage() {
   const piccoFile = findVariantFile(files, 'picco')
   const shelves = shelvesQuery.data ?? []
   const events = eventsQuery.data ?? []
+  const recentSyncEvents = syncHistoryQuery.data ?? []
   const annotations = annotationsQuery.data ?? []
   const bookmarks = bookmarksQuery.data ?? []
   const sessions = sessionsQuery.data?.sessions ?? []
@@ -849,6 +861,114 @@ export function BookDetailPage() {
                   Reset
                 </button>
               </div>
+            </div>
+
+            {/* Collapsible lazy-loaded Sync history */}
+            <div className="border-t border-border pt-3">
+              <button
+                type="button"
+                aria-expanded={syncHistoryOpen}
+                onClick={() => setSyncHistoryOpen((prev) => !prev)}
+                className="flex w-full items-center justify-between gap-2 rounded-lg px-1 py-1 text-left text-xs font-medium text-fg-muted hover:text-fg transition-colors cursor-pointer"
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <History className="h-3.5 w-3.5 text-fg-subtle" />
+                  <span>Sync history</span>
+                  {syncHistoryQuery.isSuccess && (
+                    <span className="rounded-md bg-fill-muted px-1.5 py-0.5 font-mono text-[10px] text-fg-muted tabular-nums">
+                      {recentSyncEvents.length}
+                    </span>
+                  )}
+                </span>
+                <ChevronDown
+                  className={`h-3.5 w-3.5 text-fg-subtle transition-transform ${
+                    syncHistoryOpen ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+
+              {syncHistoryOpen && (
+                <div className="mt-2.5">
+                  {syncHistoryQuery.isLoading ? (
+                    <div className="flex items-center gap-2 py-3 text-xs text-fg-muted">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      Loading sync history...
+                    </div>
+                  ) : syncHistoryQuery.isError ? (
+                    <p className="rounded-lg border border-danger-border bg-danger-soft px-3 py-2 text-xs text-danger-fg">
+                      Could not load sync history: {syncHistoryQuery.error.message}
+                    </p>
+                  ) : recentSyncEvents.length === 0 ? (
+                    <p className="rounded-lg border border-border bg-surface-sunken px-3 py-2.5 text-xs text-fg-muted">
+                      No recent sync events recorded for this book yet.
+                    </p>
+                  ) : (
+                    <ul className="divide-y divide-border rounded-lg border border-border bg-surface-sunken/60 overflow-hidden">
+                      {recentSyncEvents.map((ev) => {
+                        const isWarningReject =
+                          !ev.accepted &&
+                          (ev.reject_reason?.toLowerCase().includes('0') ||
+                            ev.reject_reason?.toLowerCase().includes('zero') ||
+                            ev.reject_reason?.toLowerCase().includes('guard') ||
+                            ev.reject_reason?.toLowerCase().includes('stale') ||
+                            ev.reject_reason?.toLowerCase().includes('back'))
+                        return (
+                          <li
+                            key={ev.id}
+                            className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              {ev.accepted ? (
+                                <span
+                                  title="Accepted"
+                                  className="h-2 w-2 rounded-full bg-success-solid shrink-0"
+                                />
+                              ) : (
+                                <span
+                                  title={ev.reject_reason || 'Blocked'}
+                                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium shrink-0 ${
+                                    isWarningReject
+                                      ? 'border-warning-border bg-warning-soft text-warning-fg'
+                                      : 'border-danger-border bg-danger-soft text-danger-fg'
+                                  }`}
+                                >
+                                  {ev.reject_reason || 'Blocked'}
+                                </span>
+                              )}
+                              <span className="inline-flex items-center rounded-md border border-border bg-surface px-1.5 py-0.5 text-[11px] font-medium text-fg-muted shrink-0">
+                                {ev.device || ev.device_id || 'Web'}
+                              </span>
+                              {ev.progress_locator && (
+                                <code
+                                  title={ev.progress_locator}
+                                  className="hidden sm:block max-w-[180px] truncate font-mono text-[10px] text-fg-subtle"
+                                >
+                                  {ev.progress_locator}
+                                </code>
+                              )}
+                            </div>
+
+                            <div className="flex items-center gap-3 shrink-0">
+                              <span
+                                title={ev.progress_locator || undefined}
+                                className="font-mono font-medium text-fg tabular-nums"
+                              >
+                                {formatPercent(ev.percentage)}
+                              </span>
+                              <span
+                                title={formatDateTime(ev.created_at)}
+                                className="font-mono text-[11px] text-fg-subtle tabular-nums"
+                              >
+                                {formatRelativeTime(ev.created_at) || '—'}
+                              </span>
+                            </div>
+                          </li>
+                        )
+                      })}
+                    </ul>
+                  )}
+                </div>
+              )}
             </div>
           </section>
 

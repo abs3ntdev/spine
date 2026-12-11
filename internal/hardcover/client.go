@@ -21,13 +21,35 @@ const (
 	defaultTimeout    = 20 * time.Second
 	bookCacheTTL      = 10 * time.Minute
 	searchCacheTTL    = 3 * time.Minute
+	seriesCacheTTL    = 15 * time.Minute
 	maxCoverBodyBytes = 20 << 20 // 20 MiB
 )
 
 var (
-	ErrMissingToken = errors.New("hardcover API token is not configured")
-	ErrBookNotFound = errors.New("hardcover book not found")
+	ErrMissingToken   = errors.New("hardcover API token is not configured")
+	ErrBookNotFound   = errors.New("hardcover book not found")
+	ErrSeriesNotFound = errors.New("hardcover series not found")
 )
+
+// SeriesBookEntry represents a canonical book in a Hardcover series.
+type SeriesBookEntry struct {
+	HardcoverID int64    `json:"hardcover_id"`
+	Position    *float64 `json:"position,omitempty"`
+	Title       string   `json:"title"`
+	Authors     []string `json:"authors"`
+	ReleaseYear *int     `json:"release_year,omitempty"`
+	Pages       *int     `json:"pages,omitempty"`
+	CoverURL    string   `json:"cover_url"`
+}
+
+// SeriesInfo represents a Hardcover series and its canonical non-compilation entries.
+type SeriesInfo struct {
+	ID         int64             `json:"id"`
+	Name       string            `json:"name"`
+	Slug       string            `json:"slug"`
+	BooksCount int               `json:"books_count"`
+	Books      []SeriesBookEntry `json:"books"`
+}
 
 // Client talks to the Hardcover GraphQL API with short-TTL in-memory caching.
 type Client struct {
@@ -37,6 +59,7 @@ type Client struct {
 	http         *resty.Client
 	bookCache    *otter.Cache[int64, model.HardcoverBook]
 	searchCache  *otter.Cache[string, []model.HardcoverBook]
+	seriesCache  *otter.Cache[string, SeriesInfo]
 }
 
 // NewClient creates a Hardcover API client backed by resty v3 and otter v2 caches.
@@ -61,6 +84,10 @@ func NewClient(endpoint, defaultToken string, log *slog.Logger) *Client {
 		MaximumSize:      500,
 		ExpiryCalculator: otter.ExpiryWriting[string, []model.HardcoverBook](searchCacheTTL),
 	})
+	seriesCache := otter.Must(&otter.Options[string, SeriesInfo]{
+		MaximumSize:      500,
+		ExpiryCalculator: otter.ExpiryWriting[string, SeriesInfo](seriesCacheTTL),
+	})
 
 	return &Client{
 		endpoint:     ep,
@@ -69,6 +96,7 @@ func NewClient(endpoint, defaultToken string, log *slog.Logger) *Client {
 		http:         httpClient,
 		bookCache:    bookCache,
 		searchCache:  searchCache,
+		seriesCache:  seriesCache,
 	}
 }
 
@@ -262,6 +290,152 @@ query GetBook($id: Int!) {
 	c.bookCache.Set(bookID, cloneBook(*book))
 	copied := cloneBook(*book)
 	return &copied, nil
+}
+
+// GetSeriesByBookID resolves a Hardcover series starting from a known book ID,
+// preferring the series matching preferredSeriesName when a book belongs to multiple series.
+func (c *Client) GetSeriesByBookID(ctx context.Context, token string, bookID int64, preferredSeriesName string) (*SeriesInfo, error) {
+	if bookID <= 0 {
+		return nil, fmt.Errorf("invalid hardcover book id: %d", bookID)
+	}
+
+	pref := strings.TrimSpace(preferredSeriesName)
+	cacheKey := fmt.Sprintf("book:%d:%s", bookID, strings.ToLower(pref))
+	if cached, ok := c.seriesCache.GetIfPresent(cacheKey); ok {
+		copied := cloneSeriesInfo(cached)
+		return &copied, nil
+	}
+
+	const query = `
+query GetSeriesByBookID($id: Int!) {
+  books_by_pk(id: $id) {
+    id
+    book_series {
+      series {
+        id
+        name
+        slug
+        books_count
+        book_series(
+          distinct_on: position
+          order_by: [{position: asc}, {book: {users_count: desc}}]
+          where: {
+            book: {canonical_id: {_is_null: true}, is_partial_book: {_eq: false}},
+            compilation: {_eq: false}
+          }
+        ) {
+          position
+          book {
+            id
+            title
+            release_year
+            pages
+            image { url }
+            contributions(limit: 3) {
+              author { name }
+            }
+          }
+        }
+      }
+    }
+  }
+}`
+
+	data, err := c.doGraphQL(ctx, token, query, map[string]any{
+		"id": bookID,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	info, err := parseSeriesByBookIDResponse(data, pref)
+	if err != nil {
+		return nil, err
+	}
+	if info == nil {
+		return nil, ErrSeriesNotFound
+	}
+
+	c.seriesCache.Set(cacheKey, cloneSeriesInfo(*info))
+	copied := cloneSeriesInfo(*info)
+	return &copied, nil
+}
+
+// GetSeriesByName looks up a Hardcover series by name (exact case-insensitive match first,
+// falling back to substring match) and returns its canonical non-compilation books.
+func (c *Client) GetSeriesByName(ctx context.Context, token, name string) (*SeriesInfo, error) {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return nil, ErrSeriesNotFound
+	}
+
+	cacheKey := fmt.Sprintf("name:%s", strings.ToLower(trimmed))
+	if cached, ok := c.seriesCache.GetIfPresent(cacheKey); ok {
+		copied := cloneSeriesInfo(cached)
+		return &copied, nil
+	}
+
+	info, err := c.querySeriesByPattern(ctx, token, trimmed, trimmed)
+	if err != nil {
+		return nil, err
+	}
+	if info == nil {
+		info, err = c.querySeriesByPattern(ctx, token, "%"+trimmed+"%", trimmed)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if info == nil {
+		return nil, ErrSeriesNotFound
+	}
+
+	c.seriesCache.Set(cacheKey, cloneSeriesInfo(*info))
+	copied := cloneSeriesInfo(*info)
+	return &copied, nil
+}
+
+func (c *Client) querySeriesByPattern(ctx context.Context, token, pattern, preferredName string) (*SeriesInfo, error) {
+	const query = `
+query GetSeriesByName($pattern: String!) {
+  series(
+    where: { name: { _ilike: $pattern } }
+    order_by: { books_count: desc_nulls_last }
+    limit: 5
+  ) {
+    id
+    name
+    slug
+    books_count
+    book_series(
+      distinct_on: position
+      order_by: [{position: asc}, {book: {users_count: desc}}]
+      where: {
+        book: {canonical_id: {_is_null: true}, is_partial_book: {_eq: false}},
+        compilation: {_eq: false}
+      }
+    ) {
+      position
+      book {
+        id
+        title
+        release_year
+        pages
+        image { url }
+        contributions(limit: 3) {
+          author { name }
+        }
+      }
+    }
+  }
+}`
+
+	data, err := c.doGraphQL(ctx, token, query, map[string]any{
+		"pattern": pattern,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return parseSeriesByNameResponse(data, preferredName)
 }
 
 // GetWantToRead returns the user's Hardcover Want-to-Read shelf (status_id = 1).

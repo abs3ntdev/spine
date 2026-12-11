@@ -28,7 +28,11 @@ export function AcquirePage() {
   const [searchParams, setSearchParams] = useSearchParams()
 
   const initialTab = (searchParams.get('tab') as AcquireTab) || 'search'
-  const initialQuery = searchParams.get('q') || ''
+  const urlQuery = searchParams.get('q') || ''
+  const rawHardcoverId = searchParams.get('hardcover_id')
+  const parsedHardcoverId = rawHardcoverId ? Number.parseInt(rawHardcoverId, 10) : NaN
+  const urlHardcoverId =
+    Number.isInteger(parsedHardcoverId) && parsedHardcoverId > 0 ? parsedHardcoverId : null
 
   const [tab, setTab] = useState<AcquireTab>(
     initialTab === 'wtr' || initialTab === 'downloads' ? initialTab : 'search',
@@ -41,8 +45,8 @@ export function AcquirePage() {
   const [anchoredEditionId, setAnchoredEditionId] = useState<number | undefined>(undefined)
 
   // Step 2: MAM / Prowlarr search
-  const [mamInput, setMamInput] = useState(initialQuery)
-  const [mamQuery, setMamQuery] = useState(initialQuery)
+  const [mamInput, setMamInput] = useState(urlQuery)
+  const [mamQuery, setMamQuery] = useState(urlQuery)
   const [targetShelfId, setTargetShelfId] = useState('')
   const [queuedGuids, setQueuedGuids] = useState<Record<string, boolean>>({})
 
@@ -50,13 +54,36 @@ export function AcquirePage() {
   const [reviewDownload, setReviewDownload] = useState<Download | null>(null)
 
   useEffect(() => {
-    const q = searchParams.get('q')
-    if (q && q !== mamQuery) {
-      setMamInput(q)
-      setMamQuery(q)
+    if (urlQuery) {
+      setMamInput(urlQuery)
+      setMamQuery(urlQuery)
       setTab('search')
     }
-  }, [searchParams, mamQuery])
+  }, [urlQuery])
+
+  const urlHardcoverBookQuery = useQuery({
+    queryKey: ['hardcover', 'book', urlHardcoverId],
+    queryFn: () => api.getHardcoverBook(urlHardcoverId!),
+    enabled: Boolean(urlHardcoverId),
+    retry: false,
+  })
+
+  useEffect(() => {
+    const book = urlHardcoverBookQuery.data
+    if (!book || book.id !== urlHardcoverId) return
+    setAnchoredBook(book)
+    setAnchoredEditionId(book.default_edition_id ?? undefined)
+    setTab('search')
+    if (!urlQuery && !mamQuery) {
+      const firstAuthor = book.authors?.[0]?.name ?? ''
+      const fallbackQuery = [book.title, firstAuthor].filter(Boolean).join(' ')
+      if (fallbackQuery) {
+        setMamInput(fallbackQuery)
+        setMamQuery(fallbackQuery)
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [urlHardcoverBookQuery.data, urlHardcoverId])
 
   const statusQuery = useQuery({
     queryKey: ['acquire', 'status'],
@@ -75,12 +102,14 @@ export function AcquirePage() {
     enabled: hcQuery.length > 0,
   })
 
+  const effectiveHardcoverId = anchoredBook?.id ?? urlHardcoverId ?? undefined
+
   const mamSearchQuery = useQuery({
-    queryKey: ['acquire', 'search', mamQuery, anchoredBook?.id],
+    queryKey: ['acquire', 'search', mamQuery, effectiveHardcoverId],
     queryFn: () =>
       api.acquireSearch({
         q: mamQuery,
-        hardcover_id: anchoredBook?.id,
+        hardcover_id: effectiveHardcoverId,
       }),
     enabled: mamQuery.length > 0,
   })
@@ -110,7 +139,7 @@ export function AcquirePage() {
         indexer_name: release.indexer_name,
         prowlarr_guid: release.guid,
         download_url: release.download_url,
-        hardcover_id: anchoredBook?.id,
+        hardcover_id: effectiveHardcoverId,
         hardcover_edition_id: anchoredEditionId ?? anchoredBook?.default_edition_id ?? undefined,
         hardcover_title: anchoredBook?.title,
         target_shelf_id: targetShelfId || undefined,
@@ -264,12 +293,17 @@ export function AcquirePage() {
                   clean series info, cover art, and description.
                 </p>
               </div>
-              {anchoredBook && (
+              {(anchoredBook || urlHardcoverId) && (
                 <button
                   type="button"
                   onClick={() => {
                     setAnchoredBook(null)
                     setAnchoredEditionId(undefined)
+                    if (searchParams.has('hardcover_id')) {
+                      const next = new URLSearchParams(searchParams)
+                      next.delete('hardcover_id')
+                      setSearchParams(next, { replace: true })
+                    }
                   }}
                   className="inline-flex items-center gap-1 text-xs font-medium text-fg-muted hover:text-danger-fg cursor-pointer"
                 >
@@ -278,6 +312,22 @@ export function AcquirePage() {
                 </button>
               )}
             </div>
+
+            {urlHardcoverId && !anchoredBook && urlHardcoverBookQuery.isLoading && (
+              <div className="flex items-center gap-2 rounded-lg border border-border bg-surface-sunken px-3.5 py-2.5 text-xs text-fg-muted">
+                <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                Loading Hardcover metadata #{urlHardcoverId}...
+              </div>
+            )}
+
+            {urlHardcoverId && !anchoredBook && urlHardcoverBookQuery.isError && (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-warning-border bg-warning-soft px-3.5 py-2 text-xs text-warning-fg">
+                <span>
+                  Anchored to Hardcover #{urlHardcoverId} (could not load full metadata:{' '}
+                  {urlHardcoverBookQuery.error.message})
+                </span>
+              </div>
+            )}
 
             {anchoredBook && (
               <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-border-strong bg-surface-sunken p-3.5">

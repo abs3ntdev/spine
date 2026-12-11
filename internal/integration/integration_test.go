@@ -1449,6 +1449,243 @@ func TestEndToEndPostgres18(t *testing.T) {
 		missingSearchResp.Body.Close()
 		assertStatus(t, missingSearchResp, http.StatusNotFound)
 	})
+
+	// 12. Migration v3 scale indexes + QoL endpoints (sync events, bulk book actions, series missing).
+	t.Run("scale_indexes_and_qol_endpoints", func(t *testing.T) {
+		bookID := uploadedDetail.Book.ID
+
+		// Verify key v3 scale indexes exist in pg_indexes.
+		for _, idxName := range []string{
+			"idx_books_created_at_id",
+			"idx_books_sort_title_id",
+			"idx_books_authors_sort_title",
+			"idx_books_unmatched_created",
+			"idx_reading_progress_user_status",
+			"idx_shelf_books_book_id",
+			"idx_progress_events_user_created",
+		} {
+			var count int
+			if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'public' AND indexname = $1`, idxName).Scan(&count); err != nil {
+				t.Fatalf("check index %s: %v", idxName, err)
+			}
+			if count != 1 {
+				t.Fatalf("expected index %s to exist after migration v3, got count=%d", idxName, count)
+			}
+		}
+
+		// A. GET /api/v1/sync/events returns Alice's progress events and isolates Bob's.
+		type syncEvent struct {
+			ID              int64      `json:"id"`
+			BookID          *uuid.UUID `json:"book_id"`
+			BookTitle       string     `json:"book_title"`
+			DocumentHash    string     `json:"document_hash"`
+			Device          string     `json:"device"`
+			DeviceID        string     `json:"device_id"`
+			Percentage      float64    `json:"percentage"`
+			ProgressLocator string     `json:"progress_locator"`
+			Accepted        bool       `json:"accepted"`
+			RejectReason    string     `json:"reject_reason"`
+			CreatedAt       time.Time  `json:"created_at"`
+		}
+		type syncEventsOut struct {
+			Events []syncEvent `json:"events"`
+		}
+
+		allEvResp := doReq(t, adminClient, http.MethodGet, ts.URL+"/api/v1/sync/events?limit=10", nil, nil)
+		defer allEvResp.Body.Close()
+		assertStatus(t, allEvResp, http.StatusOK)
+		var aliceAll syncEventsOut
+		decodeJSON(t, allEvResp.Body, &aliceAll)
+		if len(aliceAll.Events) == 0 {
+			t.Fatalf("expected non-empty sync events for alice")
+		}
+		if len(aliceAll.Events) > 10 {
+			t.Fatalf("expected at most 10 events, got %d", len(aliceAll.Events))
+		}
+
+		bookEvResp := doReq(t, adminClient, http.MethodGet, ts.URL+"/api/v1/sync/events?book_id="+bookID.String(), nil, nil)
+		defer bookEvResp.Body.Close()
+		assertStatus(t, bookEvResp, http.StatusOK)
+		var aliceBook syncEventsOut
+		decodeJSON(t, bookEvResp.Body, &aliceBook)
+		if len(aliceBook.Events) == 0 {
+			t.Fatalf("expected sync events for alice filtered by book_id %s", bookID)
+		}
+		for _, ev := range aliceBook.Events {
+			if ev.BookID == nil || *ev.BookID != bookID {
+				t.Fatalf("expected every event book_id=%s, got %+v", bookID, ev)
+			}
+			if ev.BookTitle != uploadedDetail.Book.Title {
+				t.Fatalf("expected book_title %q, got %q", uploadedDetail.Book.Title, ev.BookTitle)
+			}
+		}
+
+		// Bob has no progress events -> must return 0 events and serialize as [].
+		bobEvResp := doReq(t, spouseClient, http.MethodGet, ts.URL+"/api/v1/sync/events", nil, nil)
+		defer bobEvResp.Body.Close()
+		assertStatus(t, bobEvResp, http.StatusOK)
+		bobRaw, err := io.ReadAll(bobEvResp.Body)
+		if err != nil {
+			t.Fatalf("read bob sync events: %v", err)
+		}
+		if !bytes.Contains(bobRaw, []byte(`"events":[]`)) {
+			t.Fatalf("expected bob sync events to serialize as [], got: %s", string(bobRaw))
+		}
+
+		// Invalid book_id -> 400.
+		badEvResp := doReq(t, adminClient, http.MethodGet, ts.URL+"/api/v1/sync/events?book_id=not-a-uuid", nil, nil)
+		badEvResp.Body.Close()
+		assertStatus(t, badEvResp, http.StatusBadRequest)
+
+		// B. POST /api/v1/books/bulk: add_to_shelf, remove_from_shelf, set_status, and validation.
+		createBulkShelf := doJSON(t, adminClient, http.MethodPost, ts.URL+"/api/v1/shelves", map[string]any{
+			"name":      "Bulk Test Shelf",
+			"is_shared": false,
+		}, nil)
+		defer createBulkShelf.Body.Close()
+		assertStatus(t, createBulkShelf, http.StatusCreated)
+		var bulkShelf model.Shelf
+		decodeJSON(t, createBulkShelf.Body, &bulkShelf)
+
+		// Invalid bulk requests return 400.
+		for _, payload := range []map[string]any{
+			{"book_ids": []string{}, "action": "delete"},
+			{"book_ids": []string{"bad-uuid"}, "action": "delete"},
+			{"book_ids": []string{bookID.String()}, "action": "unknown"},
+			{"book_ids": []string{bookID.String()}, "action": "add_to_shelf"},
+			{"book_ids": []string{bookID.String()}, "action": "set_status", "status": "bogus"},
+		} {
+			badBulk := doJSON(t, adminClient, http.MethodPost, ts.URL+"/api/v1/books/bulk", payload, nil)
+			badBulk.Body.Close()
+			assertStatus(t, badBulk, http.StatusBadRequest)
+		}
+
+		// Bob cannot bulk-add to Alice's private shelf -> 404.
+		bobBulkShelf := doJSON(t, spouseClient, http.MethodPost, ts.URL+"/api/v1/books/bulk", map[string]any{
+			"book_ids": []string{bookID.String()},
+			"action":   "add_to_shelf",
+			"shelf_id": bulkShelf.ID.String(),
+		}, nil)
+		bobBulkShelf.Body.Close()
+		assertStatus(t, bobBulkShelf, http.StatusNotFound)
+
+		// Alice bulk-adds book (with duplicate ID in payload) -> affected=1.
+		addBulkResp := doJSON(t, adminClient, http.MethodPost, ts.URL+"/api/v1/books/bulk", map[string]any{
+			"book_ids": []string{bookID.String(), bookID.String()},
+			"action":   "add_to_shelf",
+			"shelf_id": bulkShelf.ID.String(),
+		}, nil)
+		defer addBulkResp.Body.Close()
+		assertStatus(t, addBulkResp, http.StatusOK)
+		var addBulkOut struct {
+			Affected int `json:"affected"`
+		}
+		decodeJSON(t, addBulkResp.Body, &addBulkOut)
+		if addBulkOut.Affected != 1 {
+			t.Fatalf("expected bulk add_to_shelf affected=1, got %d", addBulkOut.Affected)
+		}
+
+		// Verify book appears on bulkShelf.
+		shelfBooksResp := doReq(t, adminClient, http.MethodGet, ts.URL+"/api/v1/books?shelf_id="+bulkShelf.ID.String(), nil, nil)
+		defer shelfBooksResp.Body.Close()
+		assertStatus(t, shelfBooksResp, http.StatusOK)
+		var shelfBooksOut struct {
+			Total int `json:"total"`
+		}
+		decodeJSON(t, shelfBooksResp.Body, &shelfBooksOut)
+		if shelfBooksOut.Total != 1 {
+			t.Fatalf("expected 1 book on bulk shelf after add_to_shelf, got %d", shelfBooksOut.Total)
+		}
+
+		// Bulk remove_from_shelf -> affected=1 and shelf is empty again.
+		remBulkResp := doJSON(t, adminClient, http.MethodPost, ts.URL+"/api/v1/books/bulk", map[string]any{
+			"book_ids": []string{bookID.String()},
+			"action":   "remove_from_shelf",
+			"shelf_id": bulkShelf.ID.String(),
+		}, nil)
+		defer remBulkResp.Body.Close()
+		assertStatus(t, remBulkResp, http.StatusOK)
+		var remBulkOut struct {
+			Affected int `json:"affected"`
+		}
+		decodeJSON(t, remBulkResp.Body, &remBulkOut)
+		if remBulkOut.Affected != 1 {
+			t.Fatalf("expected bulk remove_from_shelf affected=1, got %d", remBulkOut.Affected)
+		}
+
+		shelfBooksAfter := doReq(t, adminClient, http.MethodGet, ts.URL+"/api/v1/books?shelf_id="+bulkShelf.ID.String(), nil, nil)
+		defer shelfBooksAfter.Body.Close()
+		assertStatus(t, shelfBooksAfter, http.StatusOK)
+		var shelfBooksAfterOut struct {
+			Total int `json:"total"`
+		}
+		decodeJSON(t, shelfBooksAfter.Body, &shelfBooksAfterOut)
+		if shelfBooksAfterOut.Total != 0 {
+			t.Fatalf("expected 0 books on bulk shelf after remove_from_shelf, got %d", shelfBooksAfterOut.Total)
+		}
+
+		// Bulk set_status: reading (preserves existing 0.65 percentage), then finished (1.0), then unread (0.0).
+		setReadingResp := doJSON(t, adminClient, http.MethodPost, ts.URL+"/api/v1/books/bulk", map[string]any{
+			"book_ids": []string{bookID.String()},
+			"action":   "set_status",
+			"status":   "reading",
+		}, nil)
+		defer setReadingResp.Body.Close()
+		assertStatus(t, setReadingResp, http.StatusOK)
+		var setReadingOut struct {
+			Affected int `json:"affected"`
+		}
+		decodeJSON(t, setReadingResp.Body, &setReadingOut)
+		if setReadingOut.Affected != 1 {
+			t.Fatalf("expected bulk set_status(reading) affected=1, got %d", setReadingOut.Affected)
+		}
+		rpAfterReading, err := libSvc.GetReadingProgress(ctx, adminMe.User.ID, bookID)
+		if err != nil || rpAfterReading == nil {
+			t.Fatalf("GetReadingProgress after bulk reading failed: %v", err)
+		}
+		if rpAfterReading.Status != model.ProgressStatusReading || math.Abs(rpAfterReading.Percentage-0.65) > 1e-6 || rpAfterReading.FinishedAt != nil {
+			t.Fatalf("expected bulk reading to preserve 0.65 and clear finished_at, got %+v", rpAfterReading)
+		}
+
+		setFinishedResp := doJSON(t, adminClient, http.MethodPost, ts.URL+"/api/v1/books/bulk", map[string]any{
+			"book_ids": []string{bookID.String()},
+			"action":   "set_status",
+			"status":   "finished",
+		}, nil)
+		defer setFinishedResp.Body.Close()
+		assertStatus(t, setFinishedResp, http.StatusOK)
+		rpAfterFinished, err := libSvc.GetReadingProgress(ctx, adminMe.User.ID, bookID)
+		if err != nil || rpAfterFinished == nil {
+			t.Fatalf("GetReadingProgress after bulk finished failed: %v", err)
+		}
+		if rpAfterFinished.Status != model.ProgressStatusFinished || math.Abs(rpAfterFinished.Percentage-1.0) > 1e-6 || rpAfterFinished.FinishedAt == nil {
+			t.Fatalf("expected bulk finished to set 1.0 and finished_at, got %+v", rpAfterFinished)
+		}
+
+		setUnreadResp := doJSON(t, adminClient, http.MethodPost, ts.URL+"/api/v1/books/bulk", map[string]any{
+			"book_ids": []string{bookID.String()},
+			"action":   "set_status",
+			"status":   "unread",
+		}, nil)
+		defer setUnreadResp.Body.Close()
+		assertStatus(t, setUnreadResp, http.StatusOK)
+		rpAfterUnread, err := libSvc.GetReadingProgress(ctx, adminMe.User.ID, bookID)
+		if err != nil || rpAfterUnread == nil {
+			t.Fatalf("GetReadingProgress after bulk unread failed: %v", err)
+		}
+		if rpAfterUnread.Status != model.ProgressStatusUnread || rpAfterUnread.Percentage != 0 || rpAfterUnread.FinishedAt != nil {
+			t.Fatalf("expected bulk unread to set 0 and clear finished_at, got %+v", rpAfterUnread)
+		}
+
+		// C. GET /api/v1/series/missing returns 400 when name is blank or Hardcover token is missing.
+		blankSeriesResp := doReq(t, adminClient, http.MethodGet, ts.URL+"/api/v1/series/missing?name=", nil, nil)
+		blankSeriesResp.Body.Close()
+		assertStatus(t, blankSeriesResp, http.StatusBadRequest)
+
+		noTokenSeriesResp := doReq(t, adminClient, http.MethodGet, ts.URL+"/api/v1/series/missing?name="+url.QueryEscape("First Law World"), nil, nil)
+		noTokenSeriesResp.Body.Close()
+		assertStatus(t, noTokenSeriesResp, http.StatusBadRequest)
+	})
 }
 
 // --- Database isolation helper ---

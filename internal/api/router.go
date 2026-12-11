@@ -139,8 +139,9 @@ func (s *Server) Router() chi.Router {
 			r.Get("/me/koplugin.zip", s.handleDownloadKOPlugin)
 			r.Post("/me/koplugin.zip", s.handleDownloadKOPlugin)
 
-			// Reading Log
+			// Reading Log & Sync Events
 			r.Get("/reading-log", s.handleGetReadingLog)
+			r.Get("/sync/events", s.handleListSyncEvents)
 
 			// Admin
 			r.Route("/admin", func(r chi.Router) {
@@ -156,6 +157,7 @@ func (s *Server) Router() chi.Router {
 			// Books
 			r.Get("/books", s.handleListBooks)
 			r.Post("/books/upload", s.handleUploadBook)
+			r.Post("/books/bulk", s.handleBulkBooks)
 			r.Get("/books/{id}", s.handleGetBook)
 			r.Patch("/books/{id}", s.handleUpdateBook)
 			r.Delete("/books/{id}", s.handleDeleteBook)
@@ -181,6 +183,7 @@ func (s *Server) Router() chi.Router {
 
 			// Series & Library Scan
 			r.Get("/series", s.handleListSeries)
+			r.Get("/series/missing", s.handleGetSeriesMissing)
 			r.Post("/library/scan", s.handleLibraryScan)
 			r.Post("/library/scan/import", s.handleLibraryScanImport)
 

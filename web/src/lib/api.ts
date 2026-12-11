@@ -7,6 +7,7 @@ import type {
   BookDetail,
   Bookmark,
   BooksListParams,
+  BulkBooksRequest,
   CoverCandidate,
   CoverSearchResponse,
   Download,
@@ -15,6 +16,8 @@ import type {
   HardcoverStatusResponse,
   HardcoverWTRItem,
   MeResponse,
+  MissingSeriesBook,
+  MissingSeriesResponse,
   ProgressEvent,
   ProwlarrRelease,
   ReadingLog,
@@ -26,6 +29,7 @@ import type {
   ScanCandidate,
   SeriesSummary,
   Shelf,
+  SyncEvent,
   UnlinkedKOSyncListResponse,
   UnlinkedKOSyncProgress,
   UpdateBookInput,
@@ -317,6 +321,20 @@ export const api = {
       method: 'DELETE',
     }),
 
+  bulkBooks: (body: BulkBooksRequest) =>
+    request<{ affected: number }>('/api/v1/books/bulk', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  listSyncEvents: (params: { book_id?: string; limit?: number } = {}): Promise<SyncEvent[]> =>
+    request<{ events?: SyncEvent[] | null }>(
+      `/api/v1/sync/events${buildQuery({
+        book_id: params.book_id,
+        limit: params.limit,
+      })}`,
+    ).then((res) => res.events ?? []),
+
   updateProgress: (
     bookId: string,
     body: { percentage: number; status?: string; force?: boolean },
@@ -386,6 +404,19 @@ export const api = {
   // Series
   listSeries: () =>
     request<{ series: SeriesSummary[] | null }>('/api/v1/series').then((res) => res.series ?? []),
+
+  getMissingSeriesBooks: (name: string): Promise<MissingSeriesResponse> =>
+    request<
+      Omit<MissingSeriesResponse, 'missing'> & {
+        missing?: MissingSeriesBook[] | null
+      }
+    >(`/api/v1/series/missing${buildQuery({ name })}`).then((res) => ({
+      ...res,
+      missing: (res.missing ?? []).map((item) => ({
+        ...item,
+        authors: item.authors ?? [],
+      })),
+    })),
 
   // Library Migration / Scan
   scanLibrary: (dir: string) =>

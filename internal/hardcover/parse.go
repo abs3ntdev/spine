@@ -807,3 +807,216 @@ func cloneBooks(in []model.HardcoverBook) []model.HardcoverBook {
 	}
 	return out
 }
+
+type rawSeriesEntryBook struct {
+	ID            flexInt64         `json:"id"`
+	Title         string            `json:"title"`
+	ReleaseYear   *int              `json:"release_year"`
+	Pages         *int              `json:"pages"`
+	Image         flexImageURL      `json:"image"`
+	Contributions []rawContribution `json:"contributions"`
+}
+
+type rawSeriesEntry struct {
+	Position *flexFloat64        `json:"position"`
+	Book     *rawSeriesEntryBook `json:"book"`
+}
+
+type rawSeriesDetail struct {
+	ID         flexInt64        `json:"id"`
+	Name       string           `json:"name"`
+	Slug       string           `json:"slug"`
+	BooksCount int              `json:"books_count"`
+	BookSeries []rawSeriesEntry `json:"book_series"`
+}
+
+func parseSeriesByBookIDResponse(data json.RawMessage, preferredSeriesName string) (*SeriesInfo, error) {
+	var resp struct {
+		Book *struct {
+			ID         flexInt64 `json:"id"`
+			BookSeries []struct {
+				Series *rawSeriesDetail `json:"series"`
+			} `json:"book_series"`
+		} `json:"books_by_pk"`
+	}
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return nil, fmt.Errorf("decode series by book id response: %w", err)
+	}
+	if resp.Book == nil || len(resp.Book.BookSeries) == 0 {
+		return nil, nil
+	}
+
+	candidates := make([]*rawSeriesDetail, 0, len(resp.Book.BookSeries))
+	for i := range resp.Book.BookSeries {
+		if resp.Book.BookSeries[i].Series != nil {
+			candidates = append(candidates, resp.Book.BookSeries[i].Series)
+		}
+	}
+	chosen := selectBestSeries(candidates, preferredSeriesName)
+	if chosen == nil {
+		return nil, nil
+	}
+	info := mapRawSeriesDetail(chosen)
+	return &info, nil
+}
+
+func parseSeriesByNameResponse(data json.RawMessage, preferredSeriesName string) (*SeriesInfo, error) {
+	var resp struct {
+		Series []rawSeriesDetail `json:"series"`
+	}
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return nil, fmt.Errorf("decode series by name response: %w", err)
+	}
+	if len(resp.Series) == 0 {
+		return nil, nil
+	}
+
+	candidates := make([]*rawSeriesDetail, 0, len(resp.Series))
+	for i := range resp.Series {
+		candidates = append(candidates, &resp.Series[i])
+	}
+	chosen := selectBestSeries(candidates, preferredSeriesName)
+	if chosen == nil {
+		return nil, nil
+	}
+	info := mapRawSeriesDetail(chosen)
+	return &info, nil
+}
+
+func selectBestSeries(candidates []*rawSeriesDetail, preferredName string) *rawSeriesDetail {
+	if len(candidates) == 0 {
+		return nil
+	}
+	pref := strings.TrimSpace(preferredName)
+	if pref != "" {
+		// 1. Exact case-insensitive match with books.
+		for _, c := range candidates {
+			if strings.EqualFold(strings.TrimSpace(c.Name), pref) && len(c.BookSeries) > 0 {
+				return c
+			}
+		}
+		// 2. Exact case-insensitive match even if books list is empty.
+		for _, c := range candidates {
+			if strings.EqualFold(strings.TrimSpace(c.Name), pref) {
+				return c
+			}
+		}
+		// 3. Substring match with books.
+		lowerPref := strings.ToLower(pref)
+		for _, c := range candidates {
+			lowerName := strings.ToLower(strings.TrimSpace(c.Name))
+			if lowerName != "" && (strings.Contains(lowerName, lowerPref) || strings.Contains(lowerPref, lowerName)) && len(c.BookSeries) > 0 {
+				return c
+			}
+		}
+	}
+	// 4. First candidate with non-empty books.
+	for _, c := range candidates {
+		if len(c.BookSeries) > 0 {
+			return c
+		}
+	}
+	return candidates[0]
+}
+
+func mapRawSeriesDetail(rs *rawSeriesDetail) SeriesInfo {
+	books := make([]SeriesBookEntry, 0, len(rs.BookSeries))
+	seenBookIDs := make(map[int64]struct{}, len(rs.BookSeries))
+
+	for _, entry := range rs.BookSeries {
+		if entry.Book == nil {
+			continue
+		}
+		id := int64(entry.Book.ID)
+		title := strings.TrimSpace(entry.Book.Title)
+		if id <= 0 && title == "" {
+			continue
+		}
+		if id > 0 {
+			if _, dup := seenBookIDs[id]; dup {
+				continue
+			}
+			seenBookIDs[id] = struct{}{}
+		}
+
+		authors := make([]string, 0, len(entry.Book.Contributions))
+		seenAuthors := make(map[string]struct{}, len(entry.Book.Contributions))
+		for _, c := range entry.Book.Contributions {
+			if c.Author == nil {
+				continue
+			}
+			name := strings.TrimSpace(c.Author.Name)
+			if name == "" {
+				continue
+			}
+			key := strings.ToLower(name)
+			if _, dup := seenAuthors[key]; dup {
+				continue
+			}
+			seenAuthors[key] = struct{}{}
+			authors = append(authors, name)
+		}
+
+		item := SeriesBookEntry{
+			HardcoverID: id,
+			Title:       title,
+			Authors:     authors,
+			CoverURL:    string(entry.Book.Image),
+		}
+		if entry.Position != nil {
+			pos := float64(*entry.Position)
+			item.Position = &pos
+		}
+		if entry.Book.ReleaseYear != nil && *entry.Book.ReleaseYear > 0 {
+			y := *entry.Book.ReleaseYear
+			item.ReleaseYear = &y
+		}
+		if entry.Book.Pages != nil && *entry.Book.Pages > 0 {
+			p := *entry.Book.Pages
+			item.Pages = &p
+		}
+
+		books = append(books, item)
+	}
+
+	booksCount := rs.BooksCount
+	if booksCount <= 0 {
+		booksCount = len(books)
+	}
+
+	return SeriesInfo{
+		ID:         int64(rs.ID),
+		Name:       strings.TrimSpace(rs.Name),
+		Slug:       strings.TrimSpace(rs.Slug),
+		BooksCount: booksCount,
+		Books:      books,
+	}
+}
+
+func cloneSeriesInfo(s SeriesInfo) SeriesInfo {
+	out := s
+	if s.Books != nil {
+		out.Books = make([]SeriesBookEntry, len(s.Books))
+		for i, b := range s.Books {
+			copied := b
+			if b.Position != nil {
+				p := *b.Position
+				copied.Position = &p
+			}
+			if b.ReleaseYear != nil {
+				y := *b.ReleaseYear
+				copied.ReleaseYear = &y
+			}
+			if b.Pages != nil {
+				pg := *b.Pages
+				copied.Pages = &pg
+			}
+			if b.Authors != nil {
+				copied.Authors = make([]string, len(b.Authors))
+				copy(copied.Authors, b.Authors)
+			}
+			out.Books[i] = copied
+		}
+	}
+	return out
+}

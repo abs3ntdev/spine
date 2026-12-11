@@ -3,12 +3,14 @@ package hardcover
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -563,5 +565,255 @@ func TestPushProgress_UpdateExistingReadSucceedsWithoutFallback(t *testing.T) {
 	defer mu.Unlock()
 	if len(queries) != 2 {
 		t.Fatalf("expected exactly 2 GraphQL calls (insert_user_book + update_user_book_read), got %d", len(queries))
+	}
+}
+
+func TestGetSeriesByBookID(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		var body struct {
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode graphql request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		for _, wantFragment := range []string{
+			"distinct_on: position",
+			"order_by: [{position: asc}, {book: {users_count: desc}}]",
+			"canonical_id: {_is_null: true}",
+			"is_partial_book: {_eq: false}",
+			"compilation: {_eq: false}",
+		} {
+			if !strings.Contains(body.Query, wantFragment) {
+				t.Errorf("query missing expected Hardcover filter %q: %s", wantFragment, body.Query)
+			}
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		idVal, _ := body.Variables["id"].(float64)
+		if int64(idVal) == 9999 {
+			_, _ = w.Write([]byte(`{"data":{"books_by_pk":null}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{
+			"data": {
+				"books_by_pk": {
+					"id": 101,
+					"book_series": [
+						{
+							"series": {
+								"id": 500,
+								"name": "The First Law",
+								"slug": "the-first-law",
+								"books_count": 3,
+								"book_series": [
+									{
+										"position": 1,
+										"book": {
+											"id": 101,
+											"title": "The Blade Itself",
+											"release_year": 2006,
+											"pages": 515,
+											"image": {"url": "https://assets.hardcover.app/blade.jpg"},
+											"contributions": [
+												{"author": {"name": "Joe Abercrombie"}},
+												{"author": {"name": "Joe Abercrombie"}}
+											]
+										}
+									}
+								]
+							}
+						},
+						{
+							"series": {
+								"id": 501,
+								"name": "First Law World",
+								"slug": "first-law-world",
+								"books_count": 10,
+								"book_series": [
+									{
+										"position": 1,
+										"book": {
+											"id": 101,
+											"title": "The Blade Itself",
+											"release_year": 2006,
+											"pages": 515,
+											"image": {"url": "https://assets.hardcover.app/blade.jpg"},
+											"contributions": [{"author": {"name": "Joe Abercrombie"}}]
+										}
+									},
+									{
+										"position": 6,
+										"book": {
+											"id": 106,
+											"title": "Red Country",
+											"release_year": 2012,
+											"pages": 468,
+											"image": {"url": "https://assets.hardcover.app/red-country.jpg"},
+											"contributions": [{"author": {"name": "Joe Abercrombie"}}]
+										}
+									}
+								]
+							}
+						}
+					]
+				}
+			}
+		}`))
+	}))
+	defer srv.Close()
+
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	client := NewClient(srv.URL, "test-token", log)
+
+	info, err := client.GetSeriesByBookID(context.Background(), "", 101, "first law world")
+	if err != nil {
+		t.Fatalf("GetSeriesByBookID failed: %v", err)
+	}
+	if info.ID != 501 || info.Name != "First Law World" || info.Slug != "first-law-world" || info.BooksCount != 10 {
+		t.Fatalf("unexpected series header: %+v", info)
+	}
+	if len(info.Books) != 2 {
+		t.Fatalf("expected 2 books in series, got %d", len(info.Books))
+	}
+	if info.Books[1].HardcoverID != 106 || info.Books[1].Title != "Red Country" {
+		t.Errorf("unexpected book[1]: %+v", info.Books[1])
+	}
+	if info.Books[1].Position == nil || *info.Books[1].Position != 6 {
+		t.Errorf("expected position 6, got %v", info.Books[1].Position)
+	}
+	if info.Books[1].ReleaseYear == nil || *info.Books[1].ReleaseYear != 2012 {
+		t.Errorf("expected release_year 2012, got %v", info.Books[1].ReleaseYear)
+	}
+	if info.Books[1].Pages == nil || *info.Books[1].Pages != 468 {
+		t.Errorf("expected pages 468, got %v", info.Books[1].Pages)
+	}
+	if info.Books[1].CoverURL != "https://assets.hardcover.app/red-country.jpg" {
+		t.Errorf("unexpected cover_url: %q", info.Books[1].CoverURL)
+	}
+	if len(info.Books[1].Authors) != 1 || info.Books[1].Authors[0] != "Joe Abercrombie" {
+		t.Errorf("unexpected authors: %+v", info.Books[1].Authors)
+	}
+
+	// Mutating returned slice must not corrupt cached copy, and second call must hit cache.
+	info.Books[0].Title = "Mutated"
+	cachedInfo, err := client.GetSeriesByBookID(context.Background(), "", 101, "First Law World")
+	if err != nil {
+		t.Fatalf("second GetSeriesByBookID failed: %v", err)
+	}
+	if cachedInfo.Books[0].Title != "The Blade Itself" {
+		t.Fatalf("cache was mutated: got %q", cachedInfo.Books[0].Title)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("expected 1 upstream GraphQL call due to cache, got %d", got)
+	}
+
+	// Unknown book returns ErrSeriesNotFound.
+	if _, err := client.GetSeriesByBookID(context.Background(), "", 9999, ""); !errors.Is(err, ErrSeriesNotFound) {
+		t.Fatalf("expected ErrSeriesNotFound for missing book, got %v", err)
+	}
+}
+
+func TestGetSeriesByName(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		patterns []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode graphql request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		pattern, _ := body.Variables["pattern"].(string)
+		mu.Lock()
+		patterns = append(patterns, pattern)
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		switch pattern {
+		case "Stormlight":
+			// Simulate exact lookup returning empty so fallback "%Stormlight%" runs.
+			_, _ = w.Write([]byte(`{"data":{"series":[]}}`))
+		case "%Stormlight%":
+			_, _ = w.Write([]byte(`{
+				"data": {
+					"series": [
+						{
+							"id": 777,
+							"name": "The Stormlight Archive",
+							"slug": "the-stormlight-archive",
+							"books_count": 5,
+							"book_series": [
+								{
+									"position": 1,
+									"book": {
+										"id": 201,
+										"title": "The Way of Kings",
+										"release_year": 2010,
+										"pages": 1007,
+										"image": {"url": "https://assets.hardcover.app/wok.jpg"},
+										"contributions": [{"author": {"name": "Brandon Sanderson"}}]
+									}
+								},
+								{
+									"position": 2.5,
+									"book": {
+										"id": 202,
+										"title": "Edgedancer",
+										"release_year": 2016,
+										"pages": 272,
+										"image": {"url": "https://assets.hardcover.app/edgedancer.jpg"},
+										"contributions": [{"author": {"name": "Brandon Sanderson"}}]
+									}
+								}
+							]
+						}
+					]
+				}
+			}`))
+		default:
+			_, _ = w.Write([]byte(`{"data":{"series":[]}}`))
+		}
+	}))
+	defer srv.Close()
+
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	client := NewClient(srv.URL, "test-token", log)
+
+	info, err := client.GetSeriesByName(context.Background(), "", "Stormlight")
+	if err != nil {
+		t.Fatalf("GetSeriesByName failed: %v", err)
+	}
+	if info.ID != 777 || info.Name != "The Stormlight Archive" || len(info.Books) != 2 {
+		t.Fatalf("unexpected series info: %+v", info)
+	}
+	if info.Books[1].Position == nil || *info.Books[1].Position != 2.5 {
+		t.Errorf("expected fractional position 2.5, got %v", info.Books[1].Position)
+	}
+
+	// Second call with different case hits cache without extra GraphQL requests.
+	if _, err := client.GetSeriesByName(context.Background(), "", "stormlight"); err != nil {
+		t.Fatalf("cached GetSeriesByName failed: %v", err)
+	}
+
+	mu.Lock()
+	gotPatterns := append([]string(nil), patterns...)
+	mu.Unlock()
+	if len(gotPatterns) != 2 || gotPatterns[0] != "Stormlight" || gotPatterns[1] != "%Stormlight%" {
+		t.Fatalf("unexpected query patterns: %+v", gotPatterns)
+	}
+
+	// Non-existent series returns ErrSeriesNotFound.
+	if _, err := client.GetSeriesByName(context.Background(), "", "No Such Series"); !errors.Is(err, ErrSeriesNotFound) {
+		t.Fatalf("expected ErrSeriesNotFound, got %v", err)
 	}
 }
