@@ -3,6 +3,7 @@ package epub
 import (
 	"archive/zip"
 	"bytes"
+	"cmp"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -48,6 +49,11 @@ type parsedOPF struct {
 	coverZipPath string
 	epub3        bool
 	uniqueID     string
+	packageISBN  string
+}
+
+func (p *parsedOPF) isPackageIdentifier(attrs []xml.Attr) bool {
+	return p.uniqueID != "" && attrVal(attrs, "id") == p.uniqueID
 }
 
 func openEPUBZip(name string) (*zip.ReadCloser, error) {
@@ -441,21 +447,18 @@ func parseOPF(data []byte, opfPath string) (*parsedOPF, error) {
 						out.meta.Language = text
 					}
 				case "identifier":
-					scheme := strings.ToLower(attrVal(t.Attr, "scheme"))
 					text, err := readElementText(dec)
 					if err != nil {
 						return nil, err
 					}
-					if text != "" {
-						if isbn := extractISBN13(text); isbn != "" {
-							if strings.Contains(scheme, "isbn") || strings.HasPrefix(isbn, "978") || strings.HasPrefix(isbn, "979") {
-								if out.meta.ISBN13 == "" {
-									out.meta.ISBN13 = isbn
-								}
-							} else if isbnFallback == "" {
-								isbnFallback = isbn
-							}
-						}
+					isbn, identified := identifierISBN(text, t.Attr)
+					switch {
+					case !identified:
+						isbnFallback = cmp.Or(isbnFallback, isbn)
+					case out.isPackageIdentifier(t.Attr):
+						out.packageISBN = isbn
+					case out.meta.ISBN13 == "":
+						out.meta.ISBN13 = isbn
 					}
 				case "meta":
 					name := strings.TrimSpace(attrVal(t.Attr, "name"))
@@ -522,9 +525,8 @@ func parseOPF(data []byte, opfPath string) (*parsedOPF, error) {
 		}
 	}
 
-	if out.meta.ISBN13 == "" {
-		out.meta.ISBN13 = isbnFallback
-	}
+	// A separate ISBN may correct the immutable package identifier.
+	out.meta.ISBN13 = cmp.Or(out.meta.ISBN13, out.packageISBN, isbnFallback)
 
 	// Resolve series (prefer EPUB3 belongs-to-collection, fall back to calibre:series).
 	if len(collections) > 0 {
@@ -851,23 +853,7 @@ func filterMetadataChildren(
 	meta Metadata,
 	updateCover bool,
 ) ([]string, bool) {
-	// Prefer the package identifier when it is itself an ISBN. Keep its id,
-	// scheme and refinements, and leave other kinds of identifiers untouched.
-	isbnIndex := -1
-	if meta.ISBN13 != "" {
-		for i, ch := range children {
-			if !ch.isISBN() {
-				continue
-			}
-			if isbnIndex < 0 {
-				isbnIndex = i
-			}
-			if parsed.uniqueID != "" && attrVal(ch.attrs, "id") == parsed.uniqueID {
-				isbnIndex = i
-				break
-			}
-		}
-	}
+	hasISBN := meta.ISBN13 != "" && meta.ISBN13 == parsed.packageISBN
 	droppedIDs := make(map[string]struct{})
 	dropFlags := make([]bool, len(children))
 
@@ -875,15 +861,22 @@ func filterMetadataChildren(
 		drop := false
 		switch ch.localName {
 		case "identifier":
-			if i == isbnIndex {
-				if extractISBN13(ch.text) != meta.ISBN13 {
-					open := ch.raw[:ch.openEnd]
-					close := ch.raw[strings.LastIndex(ch.raw, "</"):]
-					children[i].raw = open + "urn:isbn:" + escapeXMLText(meta.ISBN13) + close
-				}
-			} else if meta.ISBN13 != "" && ch.isISBN() {
-				drop = true
+			// IDPF font obfuscation derives its key from the package identifier.
+			if meta.ISBN13 == "" || parsed.isPackageIdentifier(ch.attrs) {
+				continue
 			}
+			isbn, identified := identifierISBN(ch.text, ch.attrs)
+			if !identified {
+				continue
+			}
+			if hasISBN {
+				drop = true
+			} else if isbn != meta.ISBN13 {
+				open := ch.raw[:ch.openEnd]
+				close := ch.raw[strings.LastIndex(ch.raw, "</"):]
+				children[i].raw = open + "urn:isbn:" + escapeXMLText(meta.ISBN13) + close
+			}
+			hasISBN = true
 		case "title":
 			drop = meta.Title != ""
 		case "creator":
@@ -937,20 +930,19 @@ func filterMetadataChildren(
 			kept = append(kept, ch.raw)
 		}
 	}
-	return kept, isbnIndex >= 0
+	return kept, hasISBN
 }
 
-func (ch rawChildElement) isISBN() bool {
-	if ch.localName != "identifier" {
-		return false
-	}
-	isbn := extractISBN13(ch.text)
+// Unmarked 13-digit values are a parsing fallback, not safe rewrite targets.
+func identifierISBN(text string, attrs []xml.Attr) (string, bool) {
+	isbn := extractISBN13(text)
 	if isbn == "" {
-		return false
+		return "", false
 	}
-	return strings.HasPrefix(isbn, "978") || strings.HasPrefix(isbn, "979") ||
-		strings.Contains(strings.ToLower(attrVal(ch.attrs, "scheme")), "isbn") ||
-		strings.Contains(strings.ToLower(ch.text), "isbn:")
+	identified := strings.HasPrefix(isbn, "978") || strings.HasPrefix(isbn, "979") ||
+		strings.Contains(strings.ToLower(attrVal(attrs, "scheme")), "isbn") ||
+		strings.Contains(strings.ToLower(text), "isbn:")
+	return isbn, identified
 }
 
 func writeManifest(out *bytes.Buffer, prefix string, children []rawChildElement, cover manifestItem, epub3 bool) error {

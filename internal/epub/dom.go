@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"golang.org/x/net/html"
+	"golang.org/x/text/encoding"
 	"golang.org/x/text/encoding/unicode"
 )
 
@@ -529,17 +530,26 @@ func hasWordTokenFold(s, target string) bool {
 	return false
 }
 
+// UTF16Decoder detects a UTF-16 BOM or opening '<' in the first two bytes
+// of an XML document. It returns nil for UTF-8.
+func UTF16Decoder(data []byte) *encoding.Decoder {
+	switch {
+	case bytes.HasPrefix(data, []byte{0xff, 0xfe}), bytes.HasPrefix(data, []byte{'<', 0}):
+		return unicode.UTF16(unicode.LittleEndian, unicode.UseBOM).NewDecoder()
+	case bytes.HasPrefix(data, []byte{0xfe, 0xff}), bytes.HasPrefix(data, []byte{0, '<'}):
+		return unicode.UTF16(unicode.BigEndian, unicode.UseBOM).NewDecoder()
+	}
+	return nil
+}
+
 // parseChapterHTML parses an EPUB XHTML document into an *html.Node tree,
 // expanding non-void XHTML self-closing tags (like <a id="x"/> or <title/>)
 // so golang.org/x/net/html matches XHTML/crengine/htmlparser2 structure.
 func parseChapterHTML(data []byte) *html.Node {
 	// Decode before expanding tags. HTML parsing and rune offsets require UTF-8.
-	switch {
-	case bytes.HasPrefix(data, []byte{0xff, 0xfe}), bytes.HasPrefix(data, []byte{'<', 0}):
-		data, _ = unicode.UTF16(unicode.LittleEndian, unicode.UseBOM).NewDecoder().Bytes(data)
-	case bytes.HasPrefix(data, []byte{0xfe, 0xff}), bytes.HasPrefix(data, []byte{0, '<'}):
-		data, _ = unicode.UTF16(unicode.BigEndian, unicode.UseBOM).NewDecoder().Bytes(data)
-	default:
+	if decoder := UTF16Decoder(data); decoder != nil {
+		data, _ = decoder.Bytes(data)
+	} else {
 		data = bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
 	}
 	expanded := expandSelfClosingXHTML(data)

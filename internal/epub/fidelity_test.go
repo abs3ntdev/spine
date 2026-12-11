@@ -128,6 +128,66 @@ func TestBakePrefixedPackage(t *testing.T) {
 	}
 }
 
+func TestBakeISBNPreservesPackageIdentifier(t *testing.T) {
+	const original = "9780441172719"
+	file := filepath.Join(t.TempDir(), "book.epub")
+	buildSyntheticEPUB(t, file, syntheticEPUBSpec{
+		isbn:     original,
+		chapters: map[string][]byte{"chapter.xhtml": []byte(fixtureChapter0)},
+	})
+	// Re-saving the original needs no duplicate; subsequent edits must reuse the separate ISBN.
+	for _, isbn := range []string{original, "9780593098233", "9780441478125", original} {
+		if err := BakeMetadata(file, file, Metadata{ISBN13: isbn}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := ParseMetadata(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.ISBN13 != isbn {
+			t.Errorf("parsed ISBN = %q, want %q", got.ISBN13, isbn)
+		}
+		zr, err := zip.OpenReader(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opf, err := readZipEntry(&zr.Reader, "OEBPS/content.opf")
+		zr.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc struct {
+			UID string `xml:"unique-identifier,attr"`
+			IDs []struct {
+				ID    string `xml:"id,attr"`
+				Value string `xml:",chardata"`
+			} `xml:"metadata>identifier"`
+		}
+		if err := xml.Unmarshal(opf, &doc); err != nil {
+			t.Fatal(err)
+		}
+		var packageID string
+		others := []string{}
+		for _, id := range doc.IDs {
+			if id.ID == doc.UID {
+				packageID = id.Value
+			} else {
+				others = append(others, id.Value)
+			}
+		}
+		if doc.UID != "bookid" || packageID != "urn:isbn:"+original {
+			t.Fatalf("package identifier changed: %+v", doc)
+		}
+		if isbn == original {
+			if len(doc.IDs) != 1 {
+				t.Errorf("duplicated original ISBN: %+v", doc.IDs)
+			}
+		} else if len(others) != 1 || others[0] != "urn:isbn:"+isbn {
+			t.Errorf("expected separate ISBN %q: %+v", isbn, doc.IDs)
+		}
+	}
+}
+
 func TestPiccoTransparentPNG(t *testing.T) {
 	img := image.NewNRGBA(image.Rect(0, 0, 300, 120))
 	for y := range 120 {
