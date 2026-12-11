@@ -120,6 +120,11 @@ func TestSanitizeFilename(t *testing.T) {
 		want    string
 	}{
 		{
+			name:  "UTF-8 byte limit with room for library collision suffix",
+			title: strings.Repeat("😀", 120),
+			want:  strings.Repeat("😀", 59) + ".epub",
+		},
+		{
 			name:    "invalid FAT32 chars in title",
 			authors: "Frank Herbert",
 			title:   "Dune: Messiah? / <Test>",
@@ -187,7 +192,8 @@ func TestBakeMetadataAndParseRoundTrip(t *testing.T) {
 	dst := filepath.Join(dir, "dst.epub")
 
 	origCover := makeTestPNG(t, 64, 64)
-	origChapter := []byte(`<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Chapter 1</h1><p>Original body text.</p></body></html>`)
+	origChapter := []byte(`<html xmlns="http://www.w3.org/1999/xhtml"><body><img src="../images/cover.png"/></body></html>`)
+	unrelated := makeTestJPEG(t, 32, 32)
 
 	buildSyntheticEPUB(t, src, syntheticEPUBSpec{
 		title:       "Old Title",
@@ -197,6 +203,7 @@ func TestBakeMetadataAndParseRoundTrip(t *testing.T) {
 		coverName:   "images/cover.png",
 		coverMIME:   "image/png",
 		coverData:   origCover,
+		extraImages: map[string][]byte{"images/cover.jpg": unrelated, "spine-cover.jpg": unrelated},
 		chapters: map[string][]byte{
 			"text/ch1.xhtml": origChapter,
 		},
@@ -238,6 +245,29 @@ func TestBakeMetadataAndParseRoundTrip(t *testing.T) {
 	if !bytes.Equal(gotChapter, origChapter) {
 		t.Fatalf("chapter content altered during BakeMetadata")
 	}
+	for name, want := range map[string][]byte{
+		"images/cover.png": origCover, "images/cover.jpg": unrelated, "spine-cover.jpg": unrelated,
+	} {
+		data, err := readZipEntry(&zr.Reader, "OEBPS/"+name)
+		if err != nil || !bytes.Equal(data, want) {
+			t.Errorf("lost or overwrote %s: %v", name, err)
+		}
+	}
+	opf, err := readZipEntry(&zr.Reader, "OEBPS/content.opf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg, err := parseOPF(opf, "OEBPS/content.opf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := pkg.manifestByID["cover-img"]
+	if old.Href != "images/cover.png" || old.MediaType != "image/png" || old.Properties != "" {
+		t.Fatalf("original image should remain in the manifest without the cover marker: %+v", old)
+	}
+	if pkg.coverItem == nil || pkg.coverItem.ID != pkg.metaCoverRef || pkg.coverItem.Properties != "cover-image" {
+		t.Fatalf("cover markers disagree: %s", opf)
+	}
 
 	// Parse back and assert every field matches.
 	got, err := ParseMetadata(dst)
@@ -247,6 +277,9 @@ func TestBakeMetadataAndParseRoundTrip(t *testing.T) {
 
 	if got.Title != target.Title {
 		t.Errorf("Title = %q, want %q", got.Title, target.Title)
+	}
+	if got.ISBN13 != target.ISBN13 {
+		t.Errorf("ISBN13 = %q, want %q", got.ISBN13, target.ISBN13)
 	}
 	if len(got.Authors) != len(target.Authors) || got.Authors[0] != target.Authors[0] || got.Authors[1] != target.Authors[1] {
 		t.Errorf("Authors = %v, want %v", got.Authors, target.Authors)

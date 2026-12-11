@@ -11,12 +11,14 @@ import (
 	"path/filepath"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
 	partialMD5Step = 1024
 	partialMD5Size = 1024
 	maxBaseRunes   = 120
+	maxBaseBytes   = 255 - len(" (12345678).epub") // Reserve the library's collision suffix.
 )
 
 // PartialMD5 computes the exact KOReader/CrossPoint partial MD5 hash of a file.
@@ -106,12 +108,13 @@ func SanitizeFilename(authorsText, title string) string {
 		base = "book"
 	}
 
-	runes := []rune(base)
-	if len(runes) > maxBaseRunes {
-		base = trimDotsAndSpaces(string(runes[:maxBaseRunes]))
-		if base == "" {
-			base = "book"
+	count := 0
+	for i, r := range base {
+		if count == maxBaseRunes || i+utf8.RuneLen(r) > maxBaseBytes {
+			base = trimDotsAndSpaces(base[:i])
+			break
 		}
+		count++
 	}
 
 	if isFAT32ReservedName(base) {
