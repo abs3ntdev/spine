@@ -68,10 +68,23 @@ func TestMonitorResumeAfterBookCommit(t *testing.T) {
 	f, err := os.Create(path)
 	check(t, err)
 	zw := zip.NewWriter(f)
-	entry, err := zw.Create("book.opf")
-	check(t, err)
-	_, err = fmt.Fprint(entry, `<package><metadata><title>Novel</title></metadata><manifest/><spine/></package>`)
-	check(t, err)
+	writeEntry := func(name, content string) {
+		t.Helper()
+		entry, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Store})
+		check(t, err)
+		_, err = fmt.Fprint(entry, content)
+		check(t, err)
+	}
+	writeEntry("mimetype", "application/epub+zip")
+	writeEntry("META-INF/container.xml", `<container><rootfiles>
+		<rootfile full-path="book.opf" media-type="application/oebps-package+xml"/>
+	</rootfiles></container>`)
+	writeEntry("book.opf", `<package>
+		<metadata><title>Novel</title></metadata>
+		<manifest><item id="chapter" href="chapter.xhtml" media-type="application/xhtml+xml"/></manifest>
+		<spine><itemref idref="chapter"/></spine>
+	</package>`)
+	writeEntry("chapter.xhtml", `<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Novel</p></body></html>`)
 	check(t, zw.Close())
 	check(t, f.Close())
 	qbit := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
