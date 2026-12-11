@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"log/slog"
 	"net/http"
@@ -314,18 +313,17 @@ func (s *Service) ListBooks(ctx context.Context, f ListBooksFilter) (*ListBooksR
 
 // GetBook fetches a single book record without user-specific progress.
 func (s *Service) GetBook(ctx context.Context, bookID uuid.UUID) (*model.Book, error) {
-	q, args, err := bqb.New(
-		`SELECT id, hardcover_id, hardcover_edition_id, title, sort_title,
-		        authors, authors_text, series_name, series_index, description,
-		        tags, isbn13, published_year, page_count, cover_path,
-		        locked_fields, metadata_rev, created_at, updated_at
-		 FROM books WHERE id = ?`,
-		bookID,
-	).ToPgsql()
-	if err != nil {
-		return nil, fmt.Errorf("build get book query: %w", err)
-	}
-	b, err := scanBook(s.pool.QueryRow(ctx, q, args...))
+	return readBook(s.pool.QueryRow(ctx, selectBook, bookID))
+}
+
+const selectBook = `SELECT id, hardcover_id, hardcover_edition_id, title, sort_title,
+        authors, authors_text, series_name, series_index, description,
+        tags, isbn13, published_year, page_count, cover_path,
+        locked_fields, metadata_rev, created_at, updated_at
+ FROM books WHERE id = $1`
+
+func readBook(row pgx.Row) (*model.Book, error) {
+	b, err := scanBook(row)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrBookNotFound
@@ -420,6 +418,10 @@ func (s *Service) ImportEPUB(ctx context.Context, p ImportParams) (*model.BookDe
 		return nil, errors.New("source path is required")
 	}
 
+	parsed, err := readEPUBMetadata(p.SourcePath)
+	if err != nil {
+		return nil, err
+	}
 	rawSHA256, err := epub.FileSHA256(p.SourcePath)
 	if err != nil {
 		return nil, fmt.Errorf("compute source sha256: %w", err)
@@ -438,12 +440,6 @@ func (s *Service) ImportEPUB(ctx context.Context, p ImportParams) (*model.BookDe
 		return nil, err
 	} else if dupErr != nil {
 		return nil, dupErr
-	}
-
-	parsed, err := epub.ParseMetadata(p.SourcePath)
-	if err != nil {
-		s.log.Warn("parse epub metadata failed; falling back to filename/overrides", "path", p.SourcePath, "error", err)
-		parsed = &epub.Metadata{}
 	}
 
 	// Merge metadata: explicit params > HardcoverBook > parsed EPUB > filename fallback.
@@ -570,58 +566,45 @@ func (s *Service) ImportEPUB(ctx context.Context, p ImportParams) (*model.BookDe
 	}
 
 	authorsText := AuthorsText(authors)
-	authorDir := SanitizeDirName(primaryAuthor(authors))
-	destDir := filepath.Join(s.cfg.LibraryDir, authorDir)
-	if err := os.MkdirAll(destDir, 0o755); err != nil {
-		return nil, fmt.Errorf("create author directory: %w", err)
-	}
-
-	sanitizedFileName := ensureEPUBExt(epub.SanitizeFilename(authorsText, title))
-	destPath := uniqueFilePath(destDir, sanitizedFileName, bookID)
-
-	bakeMeta := buildEPUBMetadata(title, authors, description, seriesName, seriesIndex, isbn13, parsed.Language, tags, coverData, coverMIME)
-	if err := epub.BakeMetadata(p.SourcePath, destPath, bakeMeta); err != nil {
-		s.log.Warn("bake metadata failed; copying raw epub instead", "src", p.SourcePath, "error", err)
-		if cpErr := copyFile(p.SourcePath, destPath); cpErr != nil {
-			return nil, fmt.Errorf("copy epub into library: %w", cpErr)
-		}
+	change := storageChange{s: s}
+	defer change.discard()
+	bakeMeta := buildEPUBMetadata(
+		title, authors, description, seriesName, seriesIndex, isbn13, parsed.Language, tags, coverData, coverMIME,
+	)
+	destPath, err := change.bake(bookID, p.SourcePath, bakeMeta)
+	if err != nil {
+		return nil, err
 	}
 
 	fileStat, err := os.Stat(destPath)
 	if err != nil {
-		_ = os.Remove(destPath)
 		return nil, fmt.Errorf("stat managed epub: %w", err)
 	}
 	sha256Hex, err := epub.FileSHA256(destPath)
 	if err != nil {
-		_ = os.Remove(destPath)
 		return nil, fmt.Errorf("compute managed sha256: %w", err)
 	}
 	bakedPartialMD5, err := epub.PartialMD5(destPath)
 	if err != nil {
-		_ = os.Remove(destPath)
 		return nil, fmt.Errorf("compute managed partial md5: %w", err)
 	}
-	managedFileName := filepath.Base(destPath)
+	managedFileName := epub.SanitizeFilename(authorsText, title)
 	managedFilenameMD5 := epub.FilenameMD5(managedFileName)
 
 	var coverRelPath string
 	if len(coverData) > 0 {
-		if coverRelPath, err = s.saveCoverFile(bookID, coverData, coverMIME); err != nil {
-			s.log.Warn("save cover image failed", "book_id", bookID, "error", err)
-			coverRelPath = ""
+		if coverRelPath, err = change.cover(bookID, coverData, coverMIME); err != nil {
+			return nil, fmt.Errorf("save cover image: %w", err)
 		}
 	}
 
 	authorsJSON, err := json.Marshal(authors)
 	if err != nil {
-		_ = os.Remove(destPath)
 		return nil, fmt.Errorf("marshal authors: %w", err)
 	}
 
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		_ = os.Remove(destPath)
 		return nil, fmt.Errorf("begin import tx: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
@@ -641,16 +624,12 @@ func (s *Service) ImportEPUB(ctx context.Context, p ImportParams) (*model.BookDe
 		coverRelPath,
 	).ToPgsql()
 	if err != nil {
-		_ = os.Remove(destPath)
 		return nil, fmt.Errorf("build insert book query: %w", err)
 	}
 
 	book, err := scanBook(tx.QueryRow(ctx, insertBookQ, insertBookArgs...))
 	if err != nil {
-		_ = os.Remove(destPath)
-		if coverRelPath != "" {
-			_ = os.Remove(s.GetCoverFilePath(&model.Book{CoverPath: coverRelPath}))
-		}
+		_ = tx.Rollback(ctx) // Release the connection before looking up the conflict.
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
 			if hardcoverID != nil {
@@ -675,7 +654,6 @@ func (s *Service) ImportEPUB(ctx context.Context, p ImportParams) (*model.BookDe
 		book.ID, model.VariantStandard, destPath, managedFileName, fileStat.Size(), sha256Hex,
 	).ToPgsql()
 	if err != nil {
-		_ = os.Remove(destPath)
 		return nil, fmt.Errorf("build insert book_file query: %w", err)
 	}
 
@@ -684,7 +662,6 @@ func (s *Service) ImportEPUB(ctx context.Context, p ImportParams) (*model.BookDe
 		&bf.ID, &bf.BookID, &bf.Variant, &bf.FilePath, &bf.FileName,
 		&bf.SizeBytes, &bf.SHA256, &bf.MetadataRev, &bf.CreatedAt,
 	); err != nil {
-		_ = os.Remove(destPath)
 		return nil, fmt.Errorf("insert book_file: %w", err)
 	}
 
@@ -716,7 +693,6 @@ func (s *Service) ImportEPUB(ctx context.Context, p ImportParams) (*model.BookDe
 
 	for _, h := range hashes {
 		if err := insertBookHashTx(ctx, tx, h.hash, book.ID, h.kind, model.VariantStandard, h.rev); err != nil {
-			_ = os.Remove(destPath)
 			return nil, err
 		}
 	}
@@ -730,18 +706,15 @@ func (s *Service) ImportEPUB(ctx context.Context, p ImportParams) (*model.BookDe
 			*p.ShelfID, book.ID, db.NullUUID(p.UploadedBy),
 		).ToPgsql()
 		if err != nil {
-			_ = os.Remove(destPath)
 			return nil, fmt.Errorf("build insert shelf_book query: %w", err)
 		}
 		if _, err := tx.Exec(ctx, sbQ, sbArgs...); err != nil {
-			_ = os.Remove(destPath)
 			return nil, fmt.Errorf("add imported book to shelf: %w", err)
 		}
 		shelfIDs = append(shelfIDs, *p.ShelfID)
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		_ = os.Remove(destPath)
+	if err := change.commit(ctx, tx); err != nil {
 		return nil, fmt.Errorf("commit import tx: %w", err)
 	}
 
@@ -756,12 +729,13 @@ func (s *Service) ImportEPUB(ctx context.Context, p ImportParams) (*model.BookDe
 // increments metadata_rev, re-bakes the managed EPUB, appends new hashes without removing
 // historical hashes, and invalidates any stale picco variant.
 func (s *Service) UpdateBook(ctx context.Context, userID, bookID uuid.UUID, p UpdateBookParams) (*model.BookDetail, error) {
-	book, err := s.GetBook(ctx, bookID)
+	tx, book, err := s.lockBook(ctx, bookID)
 	if err != nil {
 		return nil, err
 	}
+	defer tx.Rollback(ctx) //nolint:errcheck
 
-	stdFile, err := s.getBookFileRow(ctx, bookID, model.VariantStandard)
+	stdFile, err := getBookFileRow(ctx, tx, bookID, model.VariantStandard)
 	if err != nil {
 		return nil, err
 	}
@@ -789,8 +763,11 @@ func (s *Service) UpdateBook(ctx context.Context, userID, bookID uuid.UUID, p Up
 		if qErr != nil {
 			return nil, fmt.Errorf("build update locked_fields query: %w", qErr)
 		}
-		if _, execErr := s.pool.Exec(ctx, lockQ, lockArgs...); execErr != nil {
+		if _, execErr := tx.Exec(ctx, lockQ, lockArgs...); execErr != nil {
 			return nil, fmt.Errorf("update locked_fields: %w", execErr)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return nil, fmt.Errorf("commit locked_fields: %w", err)
 		}
 		return s.GetBookDetail(ctx, userID, bookID)
 	}
@@ -924,15 +901,15 @@ func (s *Service) UpdateBook(ctx context.Context, userID, bookID uuid.UUID, p Up
 	book.AuthorsText = AuthorsText(book.Authors)
 	newRev := book.MetadataRev + 1
 
+	change := storageChange{s: s, retired: []string{stdFile.FilePath}}
+	defer change.discard()
 	oldCoverPath := s.GetCoverFilePath(book)
 	if len(coverData) > 0 {
-		rel, err := s.saveCoverFile(book.ID, coverData, coverMIME)
+		rel, err := change.cover(book.ID, coverData, coverMIME)
 		if err != nil {
 			return nil, fmt.Errorf("save updated cover: %w", err)
 		}
-		if oldCoverPath != "" && oldCoverPath != s.GetCoverFilePath(&model.Book{CoverPath: rel}) {
-			_ = os.Remove(oldCoverPath)
-		}
+		change.retired = append(change.retired, oldCoverPath)
 		book.CoverPath = rel
 	} else if book.CoverPath != "" {
 		// Load existing cover bytes so re-baking retains the cover if needed.
@@ -942,36 +919,14 @@ func (s *Service) UpdateBook(ctx context.Context, userID, bookID uuid.UUID, p Up
 		}
 	}
 
-	// Re-bake managed EPUB into a temporary file, then place at canonical destination.
-	authorDir := SanitizeDirName(primaryAuthor(book.Authors))
-	destDir := filepath.Join(s.cfg.LibraryDir, authorDir)
-	if err := os.MkdirAll(destDir, 0o755); err != nil {
-		return nil, fmt.Errorf("create author directory: %w", err)
-	}
-
-	sanitizedFileName := ensureEPUBExt(epub.SanitizeFilename(book.AuthorsText, book.Title))
-	destPath := filepath.Join(destDir, sanitizedFileName)
-	if destPath != stdFile.FilePath {
-		destPath = uniqueFilePath(destDir, sanitizedFileName, book.ID)
-	}
-
-	tmpPath := filepath.Join(destDir, fmt.Sprintf(".%s.rev%d.tmp.epub", book.ID, newRev))
 	bakeMeta := buildEPUBMetadata(
 		book.Title, book.Authors, book.Description,
 		book.SeriesName, book.SeriesIndex, book.ISBN13, "", book.Tags,
 		coverData, coverMIME,
 	)
-	if err := epub.BakeMetadata(stdFile.FilePath, tmpPath, bakeMeta); err != nil {
-		_ = os.Remove(tmpPath)
+	destPath, err := change.bake(bookID, stdFile.FilePath, bakeMeta)
+	if err != nil {
 		return nil, fmt.Errorf("re-bake epub metadata: %w", err)
-	}
-
-	if err := os.Rename(tmpPath, destPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return nil, fmt.Errorf("replace managed epub: %w", err)
-	}
-	if destPath != stdFile.FilePath {
-		_ = os.Remove(stdFile.FilePath)
 	}
 
 	fileStat, err := os.Stat(destPath)
@@ -986,19 +941,13 @@ func (s *Service) UpdateBook(ctx context.Context, userID, bookID uuid.UUID, p Up
 	if err != nil {
 		return nil, fmt.Errorf("compute rebaked partial md5: %w", err)
 	}
-	managedFileName := filepath.Base(destPath)
+	managedFileName := epub.SanitizeFilename(book.AuthorsText, book.Title)
 	filenameMD5 := epub.FilenameMD5(managedFileName)
 
 	authorsJSON, err := json.Marshal(book.Authors)
 	if err != nil {
 		return nil, fmt.Errorf("marshal authors: %w", err)
 	}
-
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("begin update book tx: %w", err)
-	}
-	defer tx.Rollback(ctx) //nolint:errcheck
 
 	updBookQ, updBookArgs, err := bqb.New(
 		`UPDATE books SET
@@ -1062,25 +1011,11 @@ func (s *Service) UpdateBook(ctx context.Context, userID, bookID uuid.UUID, p Up
 		return nil, err
 	}
 
-	// Delete stale picco variant row so it regenerates cleanly on next request or job.
-	delPiccoQ, delPiccoArgs, err := bqb.New(
-		`DELETE FROM book_files WHERE book_id = ? AND variant = ? RETURNING file_path`,
-		book.ID, model.VariantPicco,
-	).ToPgsql()
-	if err != nil {
-		return nil, fmt.Errorf("build delete stale picco query: %w", err)
+	if err := change.invalidatePicco(ctx, tx, bookID); err != nil {
+		return nil, err
 	}
-	var stalePiccoPath string
-	if err := tx.QueryRow(ctx, delPiccoQ, delPiccoArgs...).Scan(&stalePiccoPath); err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return nil, fmt.Errorf("delete stale picco row: %w", err)
-	}
-
-	if err := tx.Commit(ctx); err != nil {
+	if err := change.commit(ctx, tx); err != nil {
 		return nil, fmt.Errorf("commit update book tx: %w", err)
-	}
-
-	if stalePiccoPath != "" {
-		_ = os.Remove(stalePiccoPath)
 	}
 
 	return s.GetBookDetail(ctx, userID, bookID)
@@ -1110,19 +1045,23 @@ func (s *Service) ReplaceBookEPUB(
 		return nil, errors.New("source path is required")
 	}
 
-	book, err := s.GetBook(ctx, bookID)
+	tx, book, err := s.lockBook(ctx, bookID)
 	if err != nil {
 		return nil, err
 	}
-	stdFile, err := s.getBookFileRow(ctx, bookID, model.VariantStandard)
+	defer tx.Rollback(ctx) //nolint:errcheck
+	stdFile, err := getBookFileRow(ctx, tx, bookID, model.VariantStandard)
 	if err != nil {
 		return nil, err
 	}
 
-	rawPartialMD5, _ := epub.PartialMD5(srcPath)
-	parsedLang := ""
-	if parsed, err := epub.ParseMetadata(srcPath); err == nil && parsed != nil {
-		parsedLang = parsed.Language
+	parsed, err := readEPUBMetadata(srcPath)
+	if err != nil {
+		return nil, err
+	}
+	rawPartialMD5, err := epub.PartialMD5(srcPath)
+	if err != nil {
+		return nil, fmt.Errorf("compute replacement partial md5: %w", err)
 	}
 
 	var coverData []byte
@@ -1135,41 +1074,19 @@ func (s *Service) ReplaceBookEPUB(
 	}
 
 	newRev := book.MetadataRev + 1
-	authorDir := SanitizeDirName(primaryAuthor(book.Authors))
-	destDir := filepath.Join(s.cfg.LibraryDir, authorDir)
-	if err := os.MkdirAll(destDir, 0o755); err != nil {
-		return nil, fmt.Errorf("create author directory: %w", err)
-	}
-
-	sanitizedFileName := ensureEPUBExt(epub.SanitizeFilename(book.AuthorsText, book.Title))
-	destPath := filepath.Join(destDir, sanitizedFileName)
-	if destPath != stdFile.FilePath {
-		destPath = uniqueFilePath(destDir, sanitizedFileName, book.ID)
-	}
-
-	tmpPath := filepath.Join(destDir, fmt.Sprintf(".%s.replace.rev%d.tmp.epub", book.ID, newRev))
+	change := storageChange{s: s, retired: []string{stdFile.FilePath}}
+	defer change.discard()
 	bakeMeta := buildEPUBMetadata(
 		book.Title, book.Authors, book.Description,
-		book.SeriesName, book.SeriesIndex, book.ISBN13, parsedLang, book.Tags,
+		book.SeriesName, book.SeriesIndex, book.ISBN13, parsed.Language, book.Tags,
 		coverData, coverMIME,
 	)
-	if err := epub.BakeMetadata(srcPath, tmpPath, bakeMeta); err != nil {
-		s.log.Warn("bake metadata during replace failed; copying raw epub instead", "src", srcPath, "error", err)
-		if cpErr := copyFile(srcPath, tmpPath); cpErr != nil {
-			_ = os.Remove(tmpPath)
-			return nil, fmt.Errorf("copy replacement epub: %w", cpErr)
-		}
-	}
-
-	// Capture the old snippet windows before overwriting the managed file.
+	// Capture the original snippet windows before retiring the previous revision.
 	// An unreadable original still permits verified locators or legacy text search.
 	oldDOM, _ := epub.OpenBookDOM(stdFile.FilePath)
-	if err := os.Rename(tmpPath, destPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return nil, fmt.Errorf("replace managed epub: %w", err)
-	}
-	if destPath != stdFile.FilePath {
-		_ = os.Remove(stdFile.FilePath)
+	destPath, err := change.bake(bookID, srcPath, bakeMeta)
+	if err != nil {
+		return nil, fmt.Errorf("bake replacement epub: %w", err)
 	}
 
 	fileStat, err := os.Stat(destPath)
@@ -1184,19 +1101,13 @@ func (s *Service) ReplaceBookEPUB(
 	if err != nil {
 		return nil, fmt.Errorf("compute replaced partial md5: %w", err)
 	}
-	managedFileName := filepath.Base(destPath)
+	managedFileName := epub.SanitizeFilename(book.AuthorsText, book.Title)
 	managedFilenameMD5 := epub.FilenameMD5(managedFileName)
 
-	newDOM, domErr := epub.OpenBookDOM(destPath)
-	if domErr != nil {
-		s.log.Warn("open replaced epub DOM for re-anchoring failed", "book_id", bookID, "path", destPath, "error", domErr)
-	}
-
-	tx, err := s.pool.Begin(ctx)
+	newDOM, err := epub.OpenBookDOM(destPath)
 	if err != nil {
-		return nil, fmt.Errorf("begin replace epub tx: %w", err)
+		return nil, epubInputError(err)
 	}
-	defer tx.Rollback(ctx) //nolint:errcheck
 
 	updBookQ, updBookArgs, err := bqb.New(
 		`UPDATE books SET metadata_rev = ?, updated_at = NOW() WHERE id = ?`,
@@ -1247,17 +1158,8 @@ func (s *Service) ReplaceBookEPUB(
 		}
 	}
 
-	// Delete stale picco variant so it regenerates from the new EPUB.
-	delPiccoQ, delPiccoArgs, err := bqb.New(
-		`DELETE FROM book_files WHERE book_id = ? AND variant = ? RETURNING file_path`,
-		book.ID, model.VariantPicco,
-	).ToPgsql()
-	if err != nil {
-		return nil, fmt.Errorf("build delete stale picco query: %w", err)
-	}
-	var stalePiccoPath string
-	if err := tx.QueryRow(ctx, delPiccoQ, delPiccoArgs...).Scan(&stalePiccoPath); err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return nil, fmt.Errorf("delete stale picco row: %w", err)
+	if err := change.invalidatePicco(ctx, tx, bookID); err != nil {
+		return nil, err
 	}
 
 	reanchoredProgress := 0
@@ -1334,12 +1236,8 @@ func (s *Service) ReplaceBookEPUB(
 		}
 	}
 
-	if err := tx.Commit(ctx); err != nil {
+	if err := change.commit(ctx, tx); err != nil {
 		return nil, fmt.Errorf("commit replace epub tx: %w", err)
-	}
-
-	if stalePiccoPath != "" {
-		_ = os.Remove(stalePiccoPath)
 	}
 
 	detail, err := s.GetBookDetail(ctx, userID, bookID)
@@ -1558,21 +1456,22 @@ func (s *Service) findDuplicateBook(ctx context.Context, sha256Hex, partialMD5 s
 
 // DeleteBook deletes a book from the catalog and removes its managed EPUB/cache/cover files.
 func (s *Service) DeleteBook(ctx context.Context, bookID uuid.UUID) error {
-	book, err := s.GetBook(ctx, bookID)
+	tx, book, err := s.lockBook(ctx, bookID)
 	if err != nil {
 		return err
 	}
+	defer tx.Rollback(ctx) //nolint:errcheck
 
-	filesByBook, err := s.fetchFilesForBooks(ctx, []uuid.UUID{bookID})
+	rows, err := tx.Query(ctx, `SELECT file_path FROM book_files WHERE book_id = $1`, bookID)
 	if err != nil {
 		return err
 	}
-
-	q, args, err := bqb.New(`DELETE FROM books WHERE id = ?`, bookID).ToPgsql()
+	paths, err := pgx.CollectRows(rows, pgx.RowTo[string])
 	if err != nil {
-		return fmt.Errorf("build delete book query: %w", err)
+		return err
 	}
-	tag, err := s.pool.Exec(ctx, q, args...)
+	change := storageChange{s: s, retired: append(paths, s.GetCoverFilePath(book))}
+	tag, err := tx.Exec(ctx, `DELETE FROM books WHERE id = $1`, bookID)
 	if err != nil {
 		return fmt.Errorf("delete book: %w", err)
 	}
@@ -1580,26 +1479,19 @@ func (s *Service) DeleteBook(ctx context.Context, bookID uuid.UUID) error {
 		return ErrBookNotFound
 	}
 
-	for _, f := range filesByBook[bookID] {
-		if f.FilePath != "" {
-			_ = os.Remove(f.FilePath)
-		}
-	}
-	if coverPath := s.GetCoverFilePath(book); coverPath != "" {
-		_ = os.Remove(coverPath)
-	}
-	return nil
+	return change.commit(ctx, tx)
 }
 
 // EnsurePiccoVariant ensures an up-to-date e-ink optimized EPUB variant exists in CacheDir,
 // updates book_files, and appends its KOSync partial MD5 hash to book_hashes.
 func (s *Service) EnsurePiccoVariant(ctx context.Context, bookID uuid.UUID) (*model.BookFile, error) {
-	book, err := s.GetBook(ctx, bookID)
+	tx, book, err := s.lockBook(ctx, bookID)
 	if err != nil {
 		return nil, err
 	}
+	defer tx.Rollback(ctx) //nolint:errcheck
 
-	existing, err := s.getBookFileRow(ctx, bookID, model.VariantPicco)
+	existing, err := getBookFileRow(ctx, tx, bookID, model.VariantPicco)
 	if err == nil && existing.MetadataRev == book.MetadataRev {
 		if _, statErr := os.Stat(existing.FilePath); statErr == nil {
 			return existing, nil
@@ -1608,24 +1500,22 @@ func (s *Service) EnsurePiccoVariant(ctx context.Context, bookID uuid.UUID) (*mo
 		return nil, err
 	}
 
-	stdFile, err := s.getBookFileRow(ctx, bookID, model.VariantStandard)
+	stdFile, err := getBookFileRow(ctx, tx, bookID, model.VariantStandard)
 	if err != nil {
 		return nil, err
 	}
 
-	if err := os.MkdirAll(s.cfg.CacheDir, 0o755); err != nil {
-		return nil, fmt.Errorf("create cache dir: %w", err)
+	change := storageChange{s: s}
+	defer change.discard()
+	if existing != nil {
+		change.retired = append(change.retired, existing.FilePath)
 	}
-
-	piccoPath := filepath.Join(s.cfg.CacheDir, fmt.Sprintf("%s_rev%d_picco.epub", book.ID, book.MetadataRev))
-	tmpPath := piccoPath + ".tmp"
-	if err := epub.OptimizeForPicco(stdFile.FilePath, tmpPath, 800); err != nil {
-		_ = os.Remove(tmpPath)
+	piccoPath, err := change.reserveEPUB(s.cfg.CacheDir, bookID)
+	if err != nil {
+		return nil, fmt.Errorf("reserve picco epub: %w", err)
+	}
+	if err := epub.OptimizeForPicco(stdFile.FilePath, piccoPath, 800); err != nil {
 		return nil, fmt.Errorf("optimize epub for picco: %w", err)
-	}
-	if err := os.Rename(tmpPath, piccoPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return nil, fmt.Errorf("finalize picco epub: %w", err)
 	}
 
 	stat, err := os.Stat(piccoPath)
@@ -1640,12 +1530,6 @@ func (s *Service) EnsurePiccoVariant(ctx context.Context, bookID uuid.UUID) (*mo
 	if err != nil {
 		return nil, fmt.Errorf("compute picco partial md5: %w", err)
 	}
-
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("begin picco tx: %w", err)
-	}
-	defer tx.Rollback(ctx) //nolint:errcheck
 
 	upQ, upArgs, err := bqb.New(
 		`INSERT INTO book_files (book_id, variant, file_path, file_name, size_bytes, sha256, metadata_rev)
@@ -1675,13 +1559,8 @@ func (s *Service) EnsurePiccoVariant(ctx context.Context, bookID uuid.UUID) (*mo
 		return nil, err
 	}
 
-	if err := tx.Commit(ctx); err != nil {
+	if err := change.commit(ctx, tx); err != nil {
 		return nil, fmt.Errorf("commit picco tx: %w", err)
-	}
-
-	// Clean up previous revision picco file if path changed.
-	if existing != nil && existing.FilePath != "" && existing.FilePath != piccoPath {
-		_ = os.Remove(existing.FilePath)
 	}
 
 	return &bf, nil
@@ -1882,6 +1761,14 @@ func (s *Service) ListSeries(ctx context.Context, userID uuid.UUID) ([]SeriesSum
 }
 
 func (s *Service) getBookFileRow(ctx context.Context, bookID uuid.UUID, variant string) (*model.BookFile, error) {
+	return getBookFileRow(ctx, s.pool, bookID, variant)
+}
+
+type rowQuerier interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+func getBookFileRow(ctx context.Context, qx rowQuerier, bookID uuid.UUID, variant string) (*model.BookFile, error) {
 	q, args, err := bqb.New(
 		`SELECT id, book_id, variant, file_path, file_name, size_bytes, sha256, metadata_rev, created_at
 		 FROM book_files WHERE book_id = ? AND variant = ?`,
@@ -1891,7 +1778,7 @@ func (s *Service) getBookFileRow(ctx context.Context, bookID uuid.UUID, variant 
 		return nil, fmt.Errorf("build get book_file query: %w", err)
 	}
 	var bf model.BookFile
-	err = s.pool.QueryRow(ctx, q, args...).Scan(
+	err = qx.QueryRow(ctx, q, args...).Scan(
 		&bf.ID, &bf.BookID, &bf.Variant, &bf.FilePath, &bf.FileName,
 		&bf.SizeBytes, &bf.SHA256, &bf.MetadataRev, &bf.CreatedAt,
 	)
@@ -1961,21 +1848,6 @@ func (s *Service) fetchShelfIDsForBooks(ctx context.Context, userID uuid.UUID, b
 		res[bookID] = append(res[bookID], shelfID)
 	}
 	return res, rows.Err()
-}
-
-func (s *Service) saveCoverFile(bookID uuid.UUID, data []byte, mime string) (string, error) {
-	if err := os.MkdirAll(s.cfg.CoversDir, 0o755); err != nil {
-		return "", fmt.Errorf("create covers dir: %w", err)
-	}
-	if mime == "" {
-		mime = http.DetectContentType(data)
-	}
-	fileName := bookID.String() + CoverExtFromMIME(mime)
-	fullPath := filepath.Join(s.cfg.CoversDir, fileName)
-	if err := os.WriteFile(fullPath, data, 0o644); err != nil {
-		return "", fmt.Errorf("write cover file: %w", err)
-	}
-	return fileName, nil
 }
 
 func insertBookHashTx(ctx context.Context, tx pgx.Tx, hash string, bookID uuid.UUID, kind, variant string, rev int) error {
@@ -2141,15 +2013,6 @@ func AuthorsText(authors []model.Author) string {
 	return strings.Join(names, ", ")
 }
 
-func primaryAuthor(authors []model.Author) string {
-	for _, a := range authors {
-		if n := strings.TrimSpace(a.Name); n != "" {
-			return n
-		}
-	}
-	return "Unknown Author"
-}
-
 var unsafeDirRe = regexp.MustCompile(`[<>:"/\\|?*\x00-\x1f]+`)
 
 // SanitizeDirName produces a filesystem-safe single directory name segment.
@@ -2178,28 +2041,6 @@ func CoverExtFromMIME(mime string) string {
 	default:
 		return ".jpg"
 	}
-}
-
-func ensureEPUBExt(name string) string {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return "book.epub"
-	}
-	if !strings.EqualFold(filepath.Ext(name), ".epub") {
-		return name + ".epub"
-	}
-	return name
-}
-
-func uniqueFilePath(dir, fileName string, bookID uuid.UUID) string {
-	candidate := filepath.Join(dir, fileName)
-	if _, err := os.Stat(candidate); errors.Is(err, os.ErrNotExist) {
-		return candidate
-	}
-	ext := filepath.Ext(fileName)
-	base := strings.TrimSuffix(fileName, ext)
-	shortID := bookID.String()[:8]
-	return filepath.Join(dir, fmt.Sprintf("%s (%s)%s", base, shortID, ext))
 }
 
 func buildEPUBMetadata(
@@ -2237,23 +2078,4 @@ func buildEPUBMetadata(
 		meta.ISBN13 = *isbn13
 	}
 	return meta
-}
-
-func copyFile(src, dst string) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-
-	out, err := os.Create(dst)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
-		_ = os.Remove(dst)
-		return err
-	}
-	return out.Close()
 }
