@@ -132,6 +132,10 @@ html {
   scrollbar-gutter: stable;
 }
 
+body:has(dialog[open]) {
+  overflow: hidden;
+}
+
 html,
 body {
   background-color: var(--canvas);

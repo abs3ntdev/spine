@@ -729,6 +729,9 @@ export function AcquirePage() {
       {/* TAB 3: DOWNLOADS */}
       {tab === 'downloads' && (
         <section className="space-y-4">
+          {deleteDownloadMutation.isError && (
+            <p role="alert" className="text-sm text-danger-fg">{deleteDownloadMutation.error.message}</p>
+          )}
           {downloadsQuery.isLoading ? (
             <div className="flex items-center justify-center py-16 text-sm text-fg-muted gap-2">
               <Loader2 className="h-4 w-4 animate-spin" />
@@ -834,6 +837,7 @@ export function AcquirePage() {
       )}
 
       <ReviewImportModal
+        key={reviewDownload?.id}
         download={reviewDownload}
         onClose={() => setReviewDownload(null)}
         shelves={shelves}

@@ -11,6 +11,7 @@ import {
   Unlock,
 } from 'lucide-react'
 import { api } from '../lib/api'
+import { invalidateBooks } from '../lib/bookCache'
 import { coverUrl as buildCoverUrl } from '../lib/format'
 import type { Book, UpdateBookInput } from '../lib/types'
 import { BookCover } from './BookCover'
@@ -134,9 +135,7 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
       if (updated?.book) {
         qc.setQueryData(['book', book.id], updated)
       }
-      void qc.invalidateQueries({ queryKey: ['book', book.id] })
-      void qc.invalidateQueries({ queryKey: ['books'] })
-      void qc.invalidateQueries({ queryKey: ['series'] })
+      invalidateBooks(qc, book.id)
       onClose()
     },
   })
@@ -153,9 +152,7 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
       if (updated?.book) {
         qc.setQueryData(['book', book.id], updated)
       }
-      void qc.invalidateQueries({ queryKey: ['book', book.id] })
-      void qc.invalidateQueries({ queryKey: ['books'] })
-      void qc.invalidateQueries({ queryKey: ['series'] })
+      invalidateBooks(qc, book.id)
     },
     onError: (err) => {
       setCoverUploadSuccess(null)

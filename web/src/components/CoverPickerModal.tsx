@@ -10,6 +10,7 @@ import {
   Search,
 } from 'lucide-react'
 import { api } from '../lib/api'
+import { invalidateBooks } from '../lib/bookCache'
 import { formatAuthors } from '../lib/format'
 import type { Book, BookDetail, CoverCandidate } from '../lib/types'
 import { Modal } from './Modal'
@@ -89,10 +90,7 @@ export function CoverPickerModal({ open, onClose, book, onApplied }: CoverPicker
     if (updated?.book) {
       qc.setQueryData(['book', book.id], updated)
     }
-    void qc.invalidateQueries({ queryKey: ['book', book.id] })
-    void qc.invalidateQueries({ queryKey: ['books'] })
-    void qc.invalidateQueries({ queryKey: ['series'] })
-    void qc.invalidateQueries({ queryKey: ['reading-log'] })
+    invalidateBooks(qc, book.id)
     onApplied?.(updated)
     if (sourceUrl) {
       setAppliedUrl(sourceUrl)

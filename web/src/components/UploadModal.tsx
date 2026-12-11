@@ -3,6 +3,7 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from 'react-router'
 import { AlertCircle, BookUp, FileText, Loader2, Upload } from 'lucide-react'
 import { ApiError, api } from '../lib/api'
+import { invalidateBooks } from '../lib/bookCache'
 import { formatBytes } from '../lib/format'
 import type { Shelf } from '../lib/types'
 import { HardcoverPicker, type HardcoverSelection } from './HardcoverPicker'
@@ -23,7 +24,11 @@ function guessQueryFromFilename(name: string): string {
     .trim()
 }
 
-export function UploadModal({ open, onClose, shelves, defaultShelfId = '' }: UploadModalProps) {
+export function UploadModal({ open, ...props }: UploadModalProps) {
+  return open ? <UploadForm {...props} /> : null
+}
+
+function UploadForm({ onClose, shelves, defaultShelfId = '' }: Omit<UploadModalProps, 'open'>) {
   const navigate = useNavigate()
   const qc = useQueryClient()
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -35,29 +40,22 @@ export function UploadModal({ open, onClose, shelves, defaultShelfId = '' }: Upl
   const [showHardcover, setShowHardcover] = useState(false)
   const [localError, setLocalError] = useState<string | null>(null)
 
-  const reset = () => {
-    setFile(null)
-    setDragging(false)
-    setShelfId(defaultShelfId)
-    setHcMatch(null)
-    setShowHardcover(false)
-    setLocalError(null)
-    uploadMutation.reset()
-  }
-
   const handleClose = () => {
     if (uploadMutation.isPending) return
-    reset()
     onClose()
   }
 
   const acceptFile = (incoming: File | undefined) => {
-    if (!incoming) return
+    if (!incoming || uploadMutation.isPending) return
     if (!incoming.name.toLowerCase().endsWith('.epub')) {
       setLocalError('Choose an .epub file to upload.')
       return
     }
     setLocalError(null)
+    if (file) {
+      setHcMatch(null)
+      setShowHardcover(false)
+    }
     uploadMutation.reset()
     setFile(incoming)
   }
@@ -79,10 +77,8 @@ export function UploadModal({ open, onClose, shelves, defaultShelfId = '' }: Upl
       })
     },
     onSuccess: (created) => {
-      void qc.invalidateQueries({ queryKey: ['books'] })
+      invalidateBooks(qc, created?.book?.id)
       void qc.invalidateQueries({ queryKey: ['shelves'] })
-      void qc.invalidateQueries({ queryKey: ['series'] })
-      reset()
       onClose()
       if (created?.book?.id) {
         navigate(`/books/${created.book.id}`)
@@ -97,7 +93,7 @@ export function UploadModal({ open, onClose, shelves, defaultShelfId = '' }: Upl
 
   return (
     <Modal
-      open={open}
+      open
       onClose={handleClose}
       title="Upload EPUB"
       subtitle="Add a book directly to the library. Standard and Picco variants are generated automatically."
@@ -153,6 +149,7 @@ export function UploadModal({ open, onClose, shelves, defaultShelfId = '' }: Upl
           <input
             ref={fileInputRef}
             type="file"
+            disabled={uploadMutation.isPending}
             accept=".epub,application/epub+zip"
             className="hidden"
             onChange={(e) => acceptFile(e.target.files?.[0])}

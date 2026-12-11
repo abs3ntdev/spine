@@ -1,34 +1,54 @@
+import { lazy, Suspense, useEffect, useState } from 'react'
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router'
-import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query'
+import { QueryClientProvider, useQuery } from '@tanstack/react-query'
 import { Loader2 } from 'lucide-react'
 import { AppShell } from './components/AppShell'
 import { api } from './lib/api'
 import { ThemeProvider } from './lib/theme'
-import { AcquirePage } from './pages/AcquirePage'
+import {
+  authClient,
+  createAccountClient,
+  refreshSession,
+  sessionKey,
+  sessionSignal,
+  unauthorized,
+} from './lib/session'
+import type { User } from './lib/types'
 import { AuthPage } from './pages/AuthPage'
-import { BookDetailPage } from './pages/BookDetailPage'
 import { LibraryPage } from './pages/LibraryPage'
-import { ReadingLogPage } from './pages/ReadingLogPage'
-import { SeriesPage } from './pages/SeriesPage'
-import { SettingsPage } from './pages/SettingsPage'
 
-const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: {
-      retry: 1,
-      staleTime: 20_000,
-      refetchOnWindowFocus: false,
-    },
-  },
-})
+const AcquirePage = lazy(() => import('./pages/AcquirePage').then((m) => ({ default: m.AcquirePage })))
+const BookDetailPage = lazy(() =>
+  import('./pages/BookDetailPage').then((m) => ({ default: m.BookDetailPage })),
+)
+const ReadingLogPage = lazy(() =>
+  import('./pages/ReadingLogPage').then((m) => ({ default: m.ReadingLogPage })),
+)
+const SeriesPage = lazy(() => import('./pages/SeriesPage').then((m) => ({ default: m.SeriesPage })))
+const SettingsPage = lazy(() =>
+  import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })),
+)
 
 function AuthGate() {
   const statusQuery = useQuery({
-    queryKey: ['auth', 'status'],
+    queryKey: sessionKey,
     queryFn: api.authStatus,
     retry: false,
-    staleTime: 60_000,
+    refetchOnWindowFocus: 'always',
   })
+
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === sessionSignal) refreshSession()
+    }
+    // React Query watches visibility; also cover switching browser windows.
+    window.addEventListener('focus', refreshSession)
+    window.addEventListener('storage', onStorage)
+    return () => {
+      window.removeEventListener('focus', refreshSession)
+      window.removeEventListener('storage', onStorage)
+    }
+  }, [])
 
   if (statusQuery.isLoading) {
     return (
@@ -42,7 +62,7 @@ function AuthGate() {
     )
   }
 
-  if (statusQuery.isError) {
+  if (statusQuery.isError && !unauthorized(statusQuery.error)) {
     return (
       <div className="min-h-screen bg-canvas text-fg flex items-center justify-center px-6">
         <div className="max-w-md w-full rounded-xl border border-border bg-surface-raised p-6 space-y-3 text-center">
@@ -60,7 +80,7 @@ function AuthGate() {
     )
   }
 
-  const data = statusQuery.data
+  const data = statusQuery.isError ? undefined : statusQuery.data
 
   if (data?.needs_setup) {
     return (
@@ -80,29 +100,35 @@ function AuthGate() {
     )
   }
 
-  const user = data.user
+  return <Account key={data.user.id} user={data.user} />
+}
 
+function Account({ user }: { user: User }) {
+  const [client] = useState(() => createAccountClient(user.id))
+  useEffect(() => () => client.clear(), [client])
   return (
-    <AppShell user={user}>
-      <Routes>
-        <Route path="/" element={<LibraryPage user={user} />} />
-        <Route path="/books/:id" element={<BookDetailPage />} />
-        <Route path="/series" element={<SeriesPage />} />
-        <Route path="/log" element={<ReadingLogPage />} />
-        <Route path="/acquire" element={<AcquirePage />} />
-        <Route path="/settings" element={<SettingsPage user={user} />} />
-        <Route path="/login" element={<Navigate to="/" replace />} />
-        <Route path="/setup" element={<Navigate to="/" replace />} />
-        <Route path="*" element={<Navigate to="/" replace />} />
-      </Routes>
-    </AppShell>
+    <QueryClientProvider client={client}>
+      <AppShell user={user}>
+        <Suspense fallback={<Loader2 aria-label="Loading" className="h-5 w-5 animate-spin text-fg-muted" />}>
+          <Routes>
+            <Route path="/" element={<LibraryPage user={user} />} />
+            <Route path="/books/:id" element={<BookDetailPage />} />
+            <Route path="/series" element={<SeriesPage />} />
+            <Route path="/log" element={<ReadingLogPage />} />
+            <Route path="/acquire" element={<AcquirePage />} />
+            <Route path="/settings" element={<SettingsPage user={user} />} />
+            <Route path="*" element={<Navigate to="/" replace />} />
+          </Routes>
+        </Suspense>
+      </AppShell>
+    </QueryClientProvider>
   )
 }
 
 export function App() {
   return (
     <ThemeProvider>
-      <QueryClientProvider client={queryClient}>
+      <QueryClientProvider client={authClient}>
         <BrowserRouter>
           <AuthGate />
         </BrowserRouter>

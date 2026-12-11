@@ -28,6 +28,8 @@ import {
 import { HardcoverPicker, type HardcoverSelection } from '../components/HardcoverPicker'
 import { Modal } from '../components/Modal'
 import { api } from '../lib/api'
+import { invalidateBooks } from '../lib/bookCache'
+import { refreshSession } from '../lib/session'
 import {
   formatAuthors,
   formatBytes,
@@ -155,7 +157,6 @@ export function SettingsPage({ user }: SettingsPageProps) {
   const [matchedHardcover, setMatchedHardcover] = useState<Record<string, HardcoverSelection>>({})
   const [matchingCandidate, setMatchingCandidate] = useState<ScanCandidate | null>(null)
   const [importShelfId, setImportShelfId] = useState('')
-  const [importSummary, setImportSummary] = useState<string | null>(null)
 
   // Admin create user form
   const [newUserUsername, setNewUserUsername] = useState('')
@@ -189,7 +190,7 @@ export function SettingsPage({ user }: SettingsPageProps) {
       setNewPassword('')
       setProfileSaved(true)
       void qc.invalidateQueries({ queryKey: ['me'] })
-      void qc.invalidateQueries({ queryKey: ['auth', 'status'] })
+      refreshSession()
       window.setTimeout(() => setProfileSaved(false), 3000)
     },
   })
@@ -218,9 +219,7 @@ export function SettingsPage({ user }: SettingsPageProps) {
     mutationFn: api.importHardcoverStatus,
     onSuccess: (res) => {
       setHcImportResult(res)
-      void qc.invalidateQueries({ queryKey: ['books'] })
-      void qc.invalidateQueries({ queryKey: ['series'] })
-      void qc.invalidateQueries({ queryKey: ['book'] })
+      invalidateBooks(qc)
     },
   })
 
@@ -230,10 +229,7 @@ export function SettingsPage({ user }: SettingsPageProps) {
     onSuccess: () => {
       setUnlinkedBanner('Linked sideloaded progress to your library volume.')
       void qc.invalidateQueries({ queryKey: ['kosync', 'unlinked'] })
-      void qc.invalidateQueries({ queryKey: ['sync', 'events'] })
-      void qc.invalidateQueries({ queryKey: ['books'] })
-      void qc.invalidateQueries({ queryKey: ['series'] })
-      void qc.invalidateQueries({ queryKey: ['book'] })
+      invalidateBooks(qc)
     },
   })
 
@@ -256,7 +252,6 @@ export function SettingsPage({ user }: SettingsPageProps) {
     mutationFn: () => api.scanLibrary(scanDir.trim()),
     onSuccess: (found) => {
       setCandidates(found)
-      setImportSummary(null)
       const initial: Record<string, boolean> = {}
       const validPaths = new Set<string>()
       for (const c of found) {
@@ -293,11 +288,8 @@ export function SettingsPage({ user }: SettingsPageProps) {
         })
       return api.importScannedLibrary(items)
     },
-    onSuccess: (res) => {
-      const count = res?.imported ?? res?.books?.length ?? selectedCount
-      setImportSummary(`Imported ${count} ${count === 1 ? 'book' : 'books'} into your library.`)
-      void qc.invalidateQueries({ queryKey: ['books'] })
-      void qc.invalidateQueries({ queryKey: ['series'] })
+    onSuccess: () => {
+      invalidateBooks(qc)
       void qc.invalidateQueries({ queryKey: ['shelves'] })
       if (scanDir.trim()) {
         scanMutation.mutate()
@@ -342,8 +334,12 @@ export function SettingsPage({ user }: SettingsPageProps) {
   const handleScan = (e: FormEvent) => {
     e.preventDefault()
     if (!scanDir.trim()) return
+    bulkImportMutation.reset()
     scanMutation.mutate()
   }
+
+  const imported = bulkImportMutation.data?.imported ?? bulkImportMutation.data?.books?.length
+  const importErrors = bulkImportMutation.data?.errors ?? []
 
   return (
     <div className="max-w-[960px] space-y-6">
@@ -382,6 +378,9 @@ export function SettingsPage({ user }: SettingsPageProps) {
           </button>
         }
       >
+        {rotateOpdsMutation.isError && (
+          <p role="alert" className="px-6 pt-4 text-sm text-danger-fg">{rotateOpdsMutation.error.message}</p>
+        )}
         {/* KOReader + CrossPoint Row */}
         <div className="grid gap-6 p-6 md:grid-cols-2">
           {/* KOReader Column */}
@@ -857,7 +856,7 @@ export function SettingsPage({ user }: SettingsPageProps) {
             </div>
             <button
               type="submit"
-              disabled={!scanDir.trim() || scanMutation.isPending}
+              disabled={!scanDir.trim() || scanMutation.isPending || bulkImportMutation.isPending}
               className="inline-flex items-center justify-center gap-2 rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-fg hover:bg-primary-hover disabled:opacity-50 transition-colors cursor-pointer"
             >
               {scanMutation.isPending ? (
@@ -877,10 +876,17 @@ export function SettingsPage({ user }: SettingsPageProps) {
             </p>
           )}
 
-          {importSummary && (
-            <p className="rounded-lg border border-success-border bg-success-soft px-3.5 py-2.5 text-sm text-success-fg">
-              {importSummary}
+          {imported != null && (
+            <p role="status" className={`rounded-lg border px-3.5 py-2.5 text-sm ${importErrors.length
+              ? 'border-border bg-surface text-fg'
+              : 'border-success-border bg-success-soft text-success-fg'}`}>
+              Imported {imported} {imported === 1 ? 'book' : 'books'} into your library.
             </p>
+          )}
+          {importErrors.length > 0 && (
+            <ul role="alert" className="rounded-lg border border-danger-border bg-danger-soft px-3.5 py-2.5 text-sm text-danger-fg">
+              {importErrors.map((error, i) => <li key={i}>{error}</li>)}
+            </ul>
           )}
 
           {bulkImportMutation.isError && (
@@ -933,7 +939,7 @@ export function SettingsPage({ user }: SettingsPageProps) {
 
                     <button
                       type="button"
-                      disabled={selectedCount === 0 || bulkImportMutation.isPending}
+                      disabled={selectedCount === 0 || bulkImportMutation.isPending || scanMutation.isPending}
                       onClick={() => bulkImportMutation.mutate()}
                       className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3 py-1.5 text-xs font-medium text-primary-fg hover:bg-primary-hover disabled:opacity-50 cursor-pointer"
                     >
@@ -1385,6 +1391,9 @@ export function SettingsPage({ user }: SettingsPageProps) {
           title="Household users"
           description="Each person gets their own reading progress, KOSync credentials, OPDS feed, and personal shelves while sharing the book catalog."
         >
+          {deleteUserMutation.isError && (
+            <p role="alert" className="px-6 pt-4 text-sm text-danger-fg">{deleteUserMutation.error.message}</p>
+          )}
           {usersQuery.isLoading ? (
             <div className="p-6 text-sm text-fg-muted flex items-center gap-2">
               <Loader2 className="h-4 w-4 animate-spin" />

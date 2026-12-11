@@ -21,6 +21,7 @@ import {
   X,
 } from 'lucide-react'
 import { api } from '../lib/api'
+import { setSession } from '../lib/session'
 import { useTheme } from '../lib/theme'
 import type { User } from '../lib/types'
 import { CommandPalette } from './CommandPalette'
@@ -129,10 +130,7 @@ export function AppShell({ user, children }: AppShellProps) {
 
   const logoutMutation = useMutation({
     mutationFn: api.logout,
-    onSuccess: () => {
-      qc.clear()
-      navigate('/login', { replace: true })
-    },
+    onSuccess: () => setSession(null),
   })
 
   const handleCreateShelf = (e: FormEvent) => {
@@ -468,6 +466,7 @@ export function AppShell({ user, children }: AppShellProps) {
             <button
               type="button"
               onClick={() => logoutMutation.mutate()}
+              disabled={logoutMutation.isPending}
               title={`Sign out (@${user.username})`}
               aria-label="Sign out"
               className="flex h-8 w-8 items-center justify-center rounded-lg text-fg-muted hover:bg-danger-soft hover:text-danger-fg transition-colors cursor-pointer"
@@ -505,6 +504,7 @@ export function AppShell({ user, children }: AppShellProps) {
               <button
                 type="button"
                 onClick={() => logoutMutation.mutate()}
+                disabled={logoutMutation.isPending}
                 title="Sign out"
                 aria-label="Sign out"
                 className="rounded-md p-1.5 text-fg-muted hover:bg-danger-soft hover:text-danger-fg transition-colors cursor-pointer"
@@ -520,6 +520,11 @@ export function AppShell({ user, children }: AppShellProps) {
 
   return (
     <div className="min-h-screen bg-canvas text-fg flex">
+      {logoutMutation.isError && (
+        <p role="alert" className="fixed top-4 right-4 z-50 rounded-lg border border-danger-border bg-danger-soft px-4 py-3 text-sm text-danger-fg">
+          Sign out failed: {logoutMutation.error.message}
+        </p>
+      )}
       {/* Desktop Collapsible Left Sidebar */}
       <aside
         className={`hidden lg:block shrink-0 transition-[width] duration-150 ${

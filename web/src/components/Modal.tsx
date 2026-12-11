@@ -1,4 +1,4 @@
-import { useEffect, type ReactNode } from 'react'
+import { useId, useLayoutEffect, useRef, type ComponentProps, type ReactNode } from 'react'
 import { X } from 'lucide-react'
 
 interface ModalProps {
@@ -18,6 +18,31 @@ const WIDTHS: Record<NonNullable<ModalProps['maxWidth']>, string> = {
   '2xl': 'max-w-4xl',
 }
 
+// Native modal dialogs keep focus and Escape on the topmost overlay. Let the
+// owner decide whether to close, e.g. while an upload is in progress.
+export function Overlay({ onDismiss, className, ...props }: ComponentProps<'dialog'> & {
+  onDismiss: () => void
+}) {
+  const ref = useRef<HTMLDialogElement>(null)
+  useLayoutEffect(() => {
+    const dialog = ref.current!
+    dialog.showModal()
+    return () => dialog.close()
+  }, [])
+
+  return (
+    <dialog
+      {...props}
+      ref={ref}
+      className={`fixed inset-0 h-full w-full max-h-none max-w-none bg-transparent text-fg backdrop:bg-transparent open:flex ${className}`}
+      onCancel={(event) => {
+        event.preventDefault()
+        onDismiss()
+      }}
+    />
+  )
+}
+
 export function Modal({
   open,
   onClose,
@@ -27,28 +52,15 @@ export function Modal({
   children,
   footer,
 }: ModalProps) {
-  useEffect(() => {
-    if (!open) return
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
-    }
-    window.addEventListener('keydown', onKeyDown)
-    const prevOverflow = document.body.style.overflow
-    document.body.style.overflow = 'hidden'
-    return () => {
-      window.removeEventListener('keydown', onKeyDown)
-      document.body.style.overflow = prevOverflow
-    }
-  }, [open, onClose])
+  const titleId = useId()
 
   if (!open) return null
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="modal-title"
+    <Overlay
+      onDismiss={onClose}
+      className="items-center justify-center p-4 sm:p-6"
+      aria-labelledby={titleId}
     >
       <div
         className="fixed inset-0 bg-black/50 dark:bg-black/75 backdrop-blur-[2px]"
@@ -60,7 +72,7 @@ export function Modal({
         <div className="flex items-start justify-between gap-4 border-b border-border px-6 py-4">
           <div className="min-w-0">
             <h2
-              id="modal-title"
+              id={titleId}
               className="font-display text-xl leading-snug text-fg tracking-[-0.01em]"
             >
               {title}
@@ -85,6 +97,6 @@ export function Modal({
           </div>
         )}
       </div>
-    </div>
+    </Overlay>
   )
 }
