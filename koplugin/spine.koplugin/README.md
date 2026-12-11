@@ -51,10 +51,13 @@ All-in-one, zero-config KOReader plugin for [Spine](https://github.com/abs3ntdev
 - **Configure Spine account**: Set Server URL, Username, Sync Password (stored locally as an MD5 hash), and optional OPDS URL.
 - **Add/update Spine OPDS catalog**: Manually add or update the `"Spine"` entry in KOReader's OPDS server list.
 - **Test connection**: Verify server reachability and credentials.
-- **Check for plugin update (v0.4.4)**: Check your Spine server for a newer version of `spine.koplugin`, stage and verify all plugin files (size, SHA-256, Lua syntax), atomically install the update, and prompt to restart KOReader.
+- **Check for plugin update**: Check your Spine server for a newer version of `spine.koplugin`, stage and verify all plugin files (size, SHA-256, Lua syntax), atomically install the update, and prompt to restart KOReader.
 - **Status & diagnostics**: View plugin version, connection state, sync shelf, download folder, and local book index summary.
 
 ## Privacy & Storage
 
 - Settings (`server_url`, `username`, `auth_key`, `download_dir`, `sync_shelf_slug`, `auto_sync_shelf`, etc.) are stored in KOReader's settings directory as `spine_sync.lua`.
-- Sync state (progress state & timestamps, annotation keys & revisions, cached file hashes, and uploaded session IDs) is stored in `spine_sync_state.lua`.
+- `spine_sync_state.lua` stores account-specific progress (including pending offline turns) and uploaded session IDs, plus a local file hash cache. Switching servers or users starts a new reading-session window; KOReader's statistics database has no account identifiers.
+- Each `.sdr` stores its server/user and book identity, annotation keys and revision. A new sidecar first syncs without sending deletions. The plugin skips sidecars owned by another account and, after an account change, unmarked sidecars with existing reading data. Use separate book copies for separate accounts.
+- Server byte limits still apply. When Spine echoes a truncated highlight or note, the plugin keeps the full local value. Keep the original `.sdr` to retain text beyond the server limit.
+- New downloads require a partial MD5 from Spine. The plugin verifies the staged file against it and the advertised size before renaming. Another edition with the same filename gets a checksum suffix instead of replacing the original.

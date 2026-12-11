@@ -105,7 +105,7 @@ if not ok_md5 then
     md5_mod = nil
 end
 
-local PLUGIN_VERSION = "0.4.4"
+local PLUGIN_VERSION = "0.4.5"
 local PLUGIN_SOURCE_PATH = debug and debug.getinfo and debug.getinfo(1, "S") and debug.getinfo(1, "S").source or ""
 local SESSION_GAP_SECONDS = 300 -- 5 minutes between consecutive page turns
 local MAX_SESSIONS_PER_BATCH = 20
@@ -733,10 +733,31 @@ local function uniqueKeys(list)
     return out
 end
 
-function SpineSync:init()
-    self._sync_in_progress = false
-    self._shelf_sync_in_progress = false
-    self._update_in_progress = false
+function SpineSync:activateAccount()
+    local identity = self:getServerURL() .. "\n" .. self:getUsername()
+    local ok, digest = pcall(md5Hex, identity)
+    local scope = ok and digest or identity
+    if self.scope == scope and self.state:readSetting("active_account") == scope then return end
+    if self.scope then
+        self:persistPendingPageTurn()
+        self:cancelScheduledTasks()
+    end
+    self.scope = scope
+    -- Only the original account can inherit pre-upgrade progress and sessions.
+    -- Never migrate global deletion keys: they don't identify a sidecar.
+    local first = self.state:readSetting("first_account")
+    local previous = self.state:readSetting("active_account")
+    if self:isConfigured() and previous ~= scope then
+        if previous then
+            -- KOReader statistics are device-wide and have no owner column.
+            self.state:saveSetting("session_start", os.time() + 1)
+        end
+        first = first or scope
+        self.state:saveSetting("first_account", first)
+        self.state:saveSetting("active_account", scope)
+        self.state:flush()
+    end
+    self.state_prefix = first == scope and "" or scope .. ":"
     self._last_auto_sync_ts = 0
     self._last_sweep_ts = 0
     self._last_shelf_sync_ts = 0
@@ -748,6 +769,12 @@ function SpineSync:init()
     self._periodic_pages_since_sync = {}
     self._last_chapter_by_doc = {}
     self._last_periodic_push_ts = {}
+end
+
+function SpineSync:init()
+    self._sync_in_progress = false
+    self._shelf_sync_in_progress = false
+    self._update_in_progress = false
     self._applying_remote_jump = false
     self._pending_net_task = nil
     self._pending_resume_task = nil
@@ -756,6 +783,7 @@ function SpineSync:init()
     self._browser_menus = {}
 
     self:loadSettings()
+    self:activateAccount()
     self:registerOpdsCatalog(false)
 
     if self.ui and self.ui.menu then
@@ -799,7 +827,9 @@ function SpineSync:loadSettings()
         end
 
         local current_key = trim(self.settings:readSetting("auth_key"))
-        if current_key == "" and type(bundled.password) == "string" and bundled.password ~= "" then
+        if current_key == "" and self:getServerURL() == normalizeServerURL(bundled.server_url)
+            and self:getUsername() == trim(bundled.username)
+            and type(bundled.password) == "string" and bundled.password ~= "" then
             local ok_hash, hashed = pcall(md5Hex, bundled.password)
             if ok_hash and hashed then
                 self.settings:saveSetting("auth_key", hashed)
@@ -1766,9 +1796,7 @@ function SpineSync:showConfigDialog()
                             return
                         end
 
-                        self.settings:saveSetting("server_url", new_url)
-                        self.settings:saveSetting("username", new_user)
-                        self.settings:saveSetting("opds_url", new_opds)
+                        local switched = new_url ~= self:getServerURL() or new_user ~= self:getUsername()
                         if new_pass ~= "" then
                             local ok_hash, hashed = pcall(md5Hex, new_pass)
                             if not ok_hash or not hashed then
@@ -1779,8 +1807,14 @@ function SpineSync:showConfigDialog()
                                 return
                             end
                             self.settings:saveSetting("auth_key", hashed)
+                        elseif switched then
+                            self.settings:saveSetting("auth_key", "")
                         end
+                        self.settings:saveSetting("server_url", new_url)
+                        self.settings:saveSetting("username", new_user)
+                        self.settings:saveSetting("opds_url", new_opds)
                         self.settings:flush()
+                        self:activateAccount()
                         if new_opds ~= "" then
                             self:registerOpdsCatalog(false)
                         end
@@ -1891,49 +1925,48 @@ function SpineSync:testConnection()
     end)
 end
 
--- State helpers (progress timestamps, annotation revisions, hash cache, doc keys)
-
-function SpineSync:getProgressTimestamp(doc_hash)
-    if type(doc_hash) ~= "string" or doc_hash == "" or not self.state then
-        return 0
+-- Keep account and document ownership with the data, not the filename.
+function SpineSync:ownsSidecar(ds, hash)
+    if not ds then return false end
+    local marker = ds:readSetting("spine_sync")
+    if marker ~= nil then
+        return type(marker) == "table" and marker.scope == self.scope and marker.document == hash
     end
-    local ts = 0
-    local map = self.state:readSetting("progress_ts")
-    if type(map) == "table" then
-        ts = tonumber(map[doc_hash]) or 0
+    if self.state:readSetting("session_start") then
+        -- After switching accounts do not adopt unmarked reading history.
+        local items = ds:readSetting("annotations")
+        if self.ui and ds == self.ui.doc_settings and next(self:getLocalAnnotationsList()) then return false end
+        if (type(items) == "table" and next(items)) or ds:readSetting("last_xpointer")
+            or ds:readSetting("last_page") or (tonumber(ds:readSetting("percent_finished")) or 0) > 0
+        then return false end
     end
-    local state_map = self.state:readSetting("progress_state")
-    if type(state_map) == "table" and type(state_map[doc_hash]) == "table" then
-        local state_ts = tonumber(state_map[doc_hash].timestamp) or 0
-        if state_ts > ts then
-            ts = state_ts
-        end
-    end
-    return ts
+    return true
 end
 
-function SpineSync:saveProgressTimestamp(doc_hash, ts)
-    if type(doc_hash) ~= "string" or doc_hash == "" or not self.state then
-        return
+-- DocSettings:flush returns the sidecar directory on success. Restore the
+-- live settings on failure so a later unrelated flush can't commit a retry.
+local function persistSidecar(ds, changes)
+    local previous = {}
+    for k in pairs(changes) do previous[k] = ds:readSetting(k) end
+    local ok, saved = pcall(function()
+        for k, v in pairs(changes) do ds:saveSetting(k, v) end
+        return ds:flush()
+    end)
+    if ok and saved then return true end
+    for k in pairs(changes) do
+        if previous[k] == nil and ds.delSetting then
+            ds:delSetting(k)
+        else
+            ds:saveSetting(k, previous[k])
+        end
     end
-    local ts_num = tonumber(ts)
-    if ts_num == nil then
-        ts_num = os.time()
-    end
-    local map = self.state:readSetting("progress_ts")
-    if type(map) ~= "table" then
-        map = {}
-    end
-    map[doc_hash] = ts_num
-    self.state:saveSetting("progress_ts", map)
+    return false
+end
 
-    local state_map = self.state:readSetting("progress_state")
-    if type(state_map) == "table" and type(state_map[doc_hash]) == "table" then
-        state_map[doc_hash].timestamp = ts_num
-        self.state:saveSetting("progress_state", state_map)
-    end
-
-    self.state:flush()
+function SpineSync:getProgressTimestamp(doc_hash)
+    local saved = self:getProgressState(doc_hash)
+    return math.max(saved.timestamp, saved.dirty and saved.last_page_turn_ts or 0,
+        self._dirty_progress_by_doc[doc_hash] and self._last_page_turn_by_doc[doc_hash] or 0)
 end
 
 function SpineSync:getProgressState(doc_hash)
@@ -1946,12 +1979,12 @@ function SpineSync:getProgressState(doc_hash)
         }
     end
     local legacy_ts = 0
-    local ts_map = self.state:readSetting("progress_ts")
+    local ts_map = self.state:readSetting(self.state_prefix .. "progress_ts")
     if type(ts_map) == "table" then
         legacy_ts = tonumber(ts_map[doc_hash]) or 0
     end
 
-    local state_map = self.state:readSetting("progress_state")
+    local state_map = self.state:readSetting(self.state_prefix .. "progress_state")
     local entry = type(state_map) == "table" and state_map[doc_hash] or nil
     if type(entry) == "table" then
         local entry_ts = tonumber(entry.timestamp) or 0
@@ -1964,6 +1997,8 @@ function SpineSync:getProgressState(doc_hash)
             percentage = pct ~= nil and clampPercentage(pct) or nil,
             timestamp = entry_ts,
             last_page_turn_ts = tonumber(entry.last_page_turn_ts) or 0,
+            dirty = entry.dirty == true or (entry.dirty == nil and (tonumber(entry.last_page_turn_ts) or 0) > entry_ts),
+            pending = entry.pending,
         }
     end
 
@@ -1985,16 +2020,7 @@ function SpineSync:saveProgressState(doc_hash, ts, progress, percentage, opts)
         ts_num = os.time()
     end
 
-    local ts_map = self.state:readSetting("progress_ts")
-    if type(ts_map) ~= "table" then
-        ts_map = {}
-    end
-    if ts_num > 0 or ts_map[doc_hash] == nil then
-        ts_map[doc_hash] = ts_num
-    end
-    self.state:saveSetting("progress_ts", ts_map)
-
-    local state_map = self.state:readSetting("progress_state")
+    local state_map = self.state:readSetting(self.state_prefix .. "progress_state")
     if type(state_map) ~= "table" then
         state_map = {}
     end
@@ -2014,8 +2040,10 @@ function SpineSync:saveProgressState(doc_hash, ts, progress, percentage, opts)
         percentage = next_pct,
         timestamp = ts_num,
         last_page_turn_ts = next_turn_ts,
+        dirty = false,
     }
-    self.state:saveSetting("progress_state", state_map)
+    self._dirty_progress_by_doc[doc_hash] = false
+    self.state:saveSetting(self.state_prefix .. "progress_state", state_map)
     self.state:flush()
 end
 
@@ -2027,45 +2055,23 @@ function SpineSync:persistPendingPageTurn(doc_hash)
         return
     end
     local turn_ts = tonumber(self._last_page_turn_by_doc and self._last_page_turn_by_doc[doc_hash])
-    if not turn_ts or turn_ts <= 0 then
+    if not turn_ts or turn_ts <= 0 or not self._dirty_progress_by_doc[doc_hash] then
         return
     end
-    local state_map = self.state:readSetting("progress_state")
+    local state_map = self.state:readSetting(self.state_prefix .. "progress_state")
     if type(state_map) ~= "table" then
         state_map = {}
     end
-    local entry = type(state_map[doc_hash]) == "table" and state_map[doc_hash] or nil
-    if entry and tonumber(entry.last_page_turn_ts) == turn_ts then
-        return
-    end
-    if not entry then
-        entry = {
-            timestamp = self:getProgressTimestamp(doc_hash),
-            last_page_turn_ts = turn_ts,
-        }
-    else
-        entry.last_page_turn_ts = turn_ts
-    end
+    local pending = self._dirty_progress_by_doc[doc_hash]
+    local entry = state_map[doc_hash] or { timestamp = self:getProgressState(doc_hash).timestamp }
+    if entry.dirty and entry.last_page_turn_ts == turn_ts and entry.pending == pending then return end
+    -- Keep the pending position separate from the last acknowledged position.
+    -- A replacement sidecar must not inherit this turn's timestamp for page 1.
+    entry.pending = pending
+    entry.last_page_turn_ts = turn_ts
+    entry.dirty = true
     state_map[doc_hash] = entry
-    self.state:saveSetting("progress_state", state_map)
-    self.state:flush()
-end
-
-function SpineSync:getAnnotationRevision(doc_hash)
-    local map = self.state:readSetting("annotations_rev")
-    if type(map) ~= "table" then
-        return 0
-    end
-    return tonumber(map[doc_hash]) or 0
-end
-
-function SpineSync:saveAnnotationRevision(doc_hash, rev)
-    local map = self.state:readSetting("annotations_rev")
-    if type(map) ~= "table" then
-        map = {}
-    end
-    map[doc_hash] = tonumber(rev) or 0
-    self.state:saveSetting("annotations_rev", map)
+    self.state:saveSetting(self.state_prefix .. "progress_state", state_map)
     self.state:flush()
 end
 
@@ -2104,34 +2110,6 @@ function SpineSync:saveHashCache(cache)
     self.state:flush()
 end
 
-function SpineSync:getDocSyncState(doc_hash)
-    local docs = self.state:readSetting("docs")
-    if type(docs) ~= "table" then
-        return { annotation_keys = {}, bookmark_keys = {} }
-    end
-    local entry = docs[doc_hash]
-    if type(entry) ~= "table" then
-        return { annotation_keys = {}, bookmark_keys = {} }
-    end
-    return {
-        annotation_keys = uniqueKeys(entry.annotation_keys),
-        bookmark_keys = uniqueKeys(entry.bookmark_keys),
-    }
-end
-
-function SpineSync:saveDocSyncState(doc_hash, annotation_keys, bookmark_keys)
-    local docs = self.state:readSetting("docs")
-    if type(docs) ~= "table" then
-        docs = {}
-    end
-    docs[doc_hash] = {
-        annotation_keys = uniqueKeys(annotation_keys),
-        bookmark_keys = uniqueKeys(bookmark_keys),
-    }
-    self.state:saveSetting("docs", docs)
-    self.state:flush()
-end
-
 -- Built-in Reading Progress Sync
 
 function SpineSync:pushCurrentProgress(opts)
@@ -2141,15 +2119,19 @@ function SpineSync:pushCurrentProgress(opts)
         return false, "no_document"
     end
 
+    if not self:ownsSidecar(self.ui.doc_settings, doc_hash) then return false, "foreign_sidecar" end
+    local saved = self:getProgressState(doc_hash)
+    local dirty = self._dirty_progress_by_doc[doc_hash] or saved.pending or saved.dirty
     local progress, percentage = self:getCurrentProgress()
+    if type(dirty) == "table" then
+        progress, percentage = dirty.progress, dirty.percentage
+    end
     if type(progress) ~= "string" or progress == "" then
         return false, "no_progress"
     end
 
-    local saved = self:getProgressState(doc_hash)
-
     if not opts.force then
-        if type(saved) == "table"
+        if not dirty
             and type(saved.progress) == "string"
             and saved.progress ~= ""
             and type(saved.percentage) == "number"
@@ -2172,7 +2154,7 @@ function SpineSync:pushCurrentProgress(opts)
             }
         end
 
-        if opts.auto and not self._dirty_progress_by_doc[doc_hash] then
+        if opts.auto and not dirty then
             logger.dbg("SpineSync: skipping auto progress push (not dirty):", doc_hash)
             return true, {
                 skipped = true,
@@ -2216,11 +2198,21 @@ function SpineSync:pushCurrentProgress(opts)
         return false, "Progress push failed (HTTP " .. tostring(status) .. ")"
     end
 
+    if resp.accepted == false then
+        -- The timestamp describes the winner, not our PUT. Only a successful
+        -- GET can pair it with a position. Keep the turn pending on failure.
+        self:persistPendingPageTurn(doc_hash)
+        local ok, result = self:pullCurrentProgress({ timeout = opts.timeout, quiet = true })
+        if not ok then return false, result end
+        if not result.updated and result.reason ~= "same_position" then
+            return false, "Progress rejected; remote position not applied"
+        end
+        return true, { skipped = true, reason = "reconciled", percentage = result.percentage or percentage }
+    end
     local ts = tonumber(resp.timestamp) or (push_ts > 0 and push_ts or os.time())
     self:saveProgressState(doc_hash, ts, progress, percentage, {
         last_page_turn_ts = push_ts,
     })
-    self._dirty_progress_by_doc[doc_hash] = false
     self._last_observed_by_doc[doc_hash] = {
         progress = progress,
         percentage = percentage,
@@ -2286,6 +2278,8 @@ function SpineSync:pullCurrentProgress(opts)
         return false, "no_document"
     end
 
+    local scope = self.scope
+    if not self:ownsSidecar(self.ui.doc_settings, doc_hash) then return false, "foreign_sidecar" end
     local url = self:getServerURL() .. "/syncs/progress/" .. doc_hash
     local status, resp, err = self:httpRequest("GET", url, nil, opts.timeout or 15)
     if err then
@@ -2320,11 +2314,19 @@ function SpineSync:pullCurrentProgress(opts)
     local differs = (remote_progress ~= "" and remote_progress ~= (local_progress or ""))
         or (math.abs(remote_pct - local_pct) >= PROGRESS_DIFF_THRESHOLD)
 
-    if not differs then
-        local synced_prog = (type(local_progress) == "string" and local_progress ~= "") and local_progress or remote_progress
-        local synced_pct = (type(local_progress) == "string" and local_progress ~= "") and local_pct or remote_pct
+    local function commitPosition(synced_prog, synced_pct)
+        local ds = self.ui.doc_settings
+        local changes = {
+            percent_finished = synced_pct,
+            spine_sync = ds:readSetting("spine_sync") or { scope = scope, document = doc_hash },
+        }
+        if self.ui.document.info and self.ui.document.info.has_pages then
+            changes.last_page = tonumber(synced_prog)
+        elseif synced_prog:match("^[/#]") then
+            changes.last_xpointer = synced_prog
+        end
+        if not persistSidecar(ds, changes) then return false end
         self:saveProgressState(doc_hash, remote_ts, synced_prog, synced_pct)
-        self._dirty_progress_by_doc[doc_hash] = false
         self._last_observed_by_doc[doc_hash] = {
             progress = synced_prog,
             percentage = synced_pct,
@@ -2332,6 +2334,13 @@ function SpineSync:pullCurrentProgress(opts)
         self._periodic_pages_since_sync[doc_hash] = 0
         local cur_pageno = self:getCurrentPageNumber(synced_prog)
         self._last_chapter_by_doc[doc_hash] = self:getCurrentChapterKey(cur_pageno, synced_prog)
+        return true
+    end
+
+    if not differs then
+        if not commitPosition(local_progress or remote_progress, local_pct) then
+            return false, "Could not save reading progress"
+        end
         return true, { updated = false, reason = "same_position" }
     end
 
@@ -2339,32 +2348,28 @@ function SpineSync:pullCurrentProgress(opts)
         and resp.device or _("another device")
     local pct_display = math.floor(remote_pct * 100 + 0.5)
 
+    local function stillCurrent()
+        return self.scope == scope and self:getDocumentHash() == doc_hash
+            and self:getProgressTimestamp(doc_hash) < remote_ts
+    end
     local function applyJump()
+        if not stillCurrent() then return false end
         local jumped = self:jumpToRemoteProgress(remote_progress, remote_pct)
+        if not jumped then return false end
         local synced_prog = remote_progress
         local synced_pct = remote_pct
-        if jumped then
-            local cur_prog, cur_pct = self:getCurrentProgress()
-            if type(cur_prog) == "string" and cur_prog ~= ""
-                and positionsDiffer(cur_prog, cur_pct, local_progress, local_pct)
-            then
-                synced_prog = cur_prog
-                synced_pct = cur_pct
-            end
+        local cur_prog, cur_pct = self:getCurrentProgress()
+        if type(cur_prog) == "string" and cur_prog ~= ""
+            and positionsDiffer(cur_prog, cur_pct, local_progress, local_pct)
+        then
+            synced_prog = cur_prog
+            synced_pct = cur_pct
         end
-        self:saveProgressState(doc_hash, remote_ts, synced_prog, synced_pct)
-        self._dirty_progress_by_doc[doc_hash] = false
-        self._last_observed_by_doc[doc_hash] = {
-            progress = synced_prog,
-            percentage = synced_pct,
-        }
-        self._periodic_pages_since_sync[doc_hash] = 0
-        local cur_pageno = self:getCurrentPageNumber(synced_prog)
-        self._last_chapter_by_doc[doc_hash] = self:getCurrentChapterKey(cur_pageno, synced_prog)
+        return commitPosition(synced_prog, synced_pct)
     end
 
     if self:isAutoApplyProgressEnabled() then
-        applyJump()
+        if not applyJump() then return false, "Could not apply remote progress" end
         if not opts.quiet then
             UIManager:show(InfoMessage:new{
                 text = string.format(_("Synced to %d%% from %s"), pct_display, remote_device),
@@ -2392,7 +2397,7 @@ function SpineSync:pullCurrentProgress(opts)
                 applyJump()
             end,
             cancel_callback = function()
-                self:saveProgressTimestamp(doc_hash, remote_ts)
+                if stillCurrent() then commitPosition(local_progress or "", local_pct) end
             end,
         })
     end
@@ -2421,15 +2426,9 @@ function SpineSync:getLocalAnnotationsList()
     return {}
 end
 
-function SpineSync:persistLocalAnnotations(annotations, refresh_ui)
+function SpineSync:refreshLocalAnnotations(annotations, refresh_ui)
     if self.ui and self.ui.annotation then
         self.ui.annotation.annotations = annotations
-    end
-    if self.ui and self.ui.doc_settings and type(self.ui.doc_settings.saveSetting) == "function" then
-        self.ui.doc_settings:saveSetting("annotations", annotations)
-        if type(self.ui.doc_settings.flush) == "function" then
-            pcall(self.ui.doc_settings.flush, self.ui.doc_settings)
-        end
     end
     if refresh_ui and self.ui then
         pcall(function()
@@ -2489,6 +2488,21 @@ function SpineSync:extractLocalPayload(annotations)
     end
 
     return out_annotations, out_bookmarks
+end
+
+-- Older servers echo TruncateUTF8(input, limit). Preserve the local suffix
+-- only for that exact byte prefix, not for unrelated edits or note clears.
+local function mergeText(original, remote, limit, bookmark)
+    if type(original) == "string" and #original > limit then
+        local value = bookmark and trim(original) or original
+        local n = limit
+        while n > 0 and (value:byte(n + 1) or 0) >= 128 and value:byte(n + 1) < 192 do
+            n = n - 1
+        end
+        local prefix = value:sub(1, n)
+        if remote == (bookmark and trim(prefix) or prefix) then return original end
+    end
+    return type(remote) == "string" and remote ~= "" and remote or nil
 end
 
 function SpineSync:applyRemoteChanges(annotations, resp)
@@ -2592,12 +2606,8 @@ function SpineSync:applyRemoteChanges(annotations, resp)
                 entry.pos0 = remote.pos0
                 entry.pos1 = remote.pos1
                 entry.page = entry.page or remote.pos0
-                entry.text = type(remote.text) == "string" and remote.text or ""
-                if type(remote.note) == "string" and remote.note ~= "" then
-                    entry.note = remote.note
-                else
-                    entry.note = nil
-                end
+                entry.text = mergeText(entry.text, remote.text, 4096) or ""
+                entry.note = mergeText(entry.note, remote.note, 5000)
                 entry.color = (type(remote.color) == "string" and remote.color ~= "")
                     and remote.color or (entry.color or "yellow")
                 entry.drawer = (type(remote.drawer) == "string" and remote.drawer ~= "")
@@ -2638,7 +2648,7 @@ function SpineSync:applyRemoteChanges(annotations, resp)
                 entry.page = remote.pos
                 entry.drawer = nil
                 if type(remote.note) == "string" and remote.note ~= "" then
-                    entry.note = remote.note
+                    entry.note = mergeText(entry.note or entry.text, remote.note, 500, true)
                     if type(entry.text) ~= "string" or entry.text == "" then
                         entry.text = remote.note
                     end
@@ -2692,15 +2702,21 @@ function SpineSync:syncCurrentDocument(opts)
         return false, "no_document"
     end
 
-    local annotations = self:getLocalAnnotationsList()
-    local doc_state = self:getDocSyncState(doc_hash)
+    local ok, result = self:syncAnnotations(doc_hash, self.ui.doc_settings, self:getLocalAnnotationsList(), opts, true)
+    if ok and result.matched then self._last_sync_by_doc[doc_hash] = os.time() end
+    return ok, result
+end
+
+function SpineSync:syncAnnotations(doc_hash, ds, annotations, opts, active)
+    if not self:ownsSidecar(ds, doc_hash) then return false, "foreign_sidecar" end
+    local doc_state = ds:readSetting("spine_sync") or {}
     local local_ann, local_bm = self:extractLocalPayload(annotations)
 
     local payload = {
         device_id = self:getDeviceID(),
-        known_annotation_keys = jsonArrayOrNil(doc_state.annotation_keys),
+        known_annotation_keys = jsonArrayOrNil(uniqueKeys(doc_state.annotation_keys)),
         annotations = jsonArrayOrNil(local_ann),
-        known_bookmark_keys = jsonArrayOrNil(doc_state.bookmark_keys),
+        known_bookmark_keys = jsonArrayOrNil(uniqueKeys(doc_state.bookmark_keys)),
         bookmarks = jsonArrayOrNil(local_bm),
     }
 
@@ -2721,17 +2737,24 @@ function SpineSync:syncCurrentDocument(opts)
         return true, { matched = false }
     end
 
-    local changed, stats = self:applyRemoteChanges(annotations, resp)
-    if changed then
-        self:persistLocalAnnotations(annotations, not opts.closing)
+    -- applyRemoteChanges mutates items as well as the array. Stage both so a
+    -- failed flush leaves the reader and its last durable baseline untouched.
+    local staged = {}
+    for i, item in ipairs(annotations) do
+        staged[i] = {}
+        for k, v in pairs(item) do staged[i][k] = v end
     end
-
-    local final_ann_keys, final_bm_keys = self:collectCurrentKeys(annotations)
-    self:saveDocSyncState(doc_hash, final_ann_keys, final_bm_keys)
-    if tonumber(resp.latest_revision) then
-        self:saveAnnotationRevision(doc_hash, tonumber(resp.latest_revision))
+    local changed, stats = self:applyRemoteChanges(staged, resp)
+    local ann_keys, bm_keys = self:collectCurrentKeys(staged)
+    local marker = {
+        scope = self.scope, document = doc_hash,
+        annotation_keys = ann_keys, bookmark_keys = bm_keys,
+        revision = tonumber(resp.latest_revision) or opts.revision or doc_state.revision,
+    }
+    if not persistSidecar(ds, { annotations = changed and staged or annotations, spine_sync = marker }) then
+        return false, "Could not save annotations"
     end
-    self._last_sync_by_doc[doc_hash] = os.time()
+    if active and changed then self:refreshLocalAnnotations(staged, not opts.closing) end
 
     stats.matched = true
     stats.uploaded_annotations = #local_ann
@@ -2800,49 +2823,34 @@ function SpineSync:syncClosedBookAnnotations(filepath, doc_hash, doc_settings, o
         annotations = {}
     end
 
-    local doc_state = self:getDocSyncState(doc_hash)
-    local local_ann, local_bm = self:extractLocalPayload(annotations)
+    return self:syncAnnotations(doc_hash, doc_settings, annotations, opts, false)
+end
 
-    local payload = {
-        device_id = self:getDeviceID(),
-        known_annotation_keys = jsonArrayOrNil(doc_state.annotation_keys),
-        annotations = jsonArrayOrNil(local_ann),
-        known_bookmark_keys = jsonArrayOrNil(doc_state.bookmark_keys),
-        bookmarks = jsonArrayOrNil(local_bm),
-    }
-
-    local url = self:getServerURL() .. "/api/v1/koreader/sync/" .. doc_hash
-    local status, resp, err = self:httpRequest("POST", url, payload, opts.timeout or 10)
-    if err then
-        return false, err
-    end
-    if status == 401 or status == 403 then
-        return false, "Authentication failed (HTTP " .. tostring(status) .. ")"
-    end
-    if status ~= 200 or type(resp) ~= "table" then
-        return false, "Sync failed (HTTP " .. tostring(status) .. ")"
-    end
-
-    if resp.matched == false then
-        return true, { matched = false }
-    end
-
-    local changed, stats = self:applyRemoteChanges(annotations, resp)
-    if changed then
-        doc_settings:saveSetting("annotations", annotations)
-        if type(doc_settings.flush) == "function" then
-            pcall(doc_settings.flush, doc_settings)
+function SpineSync:applyClosedProgress(ds, hash, remote, seeding)
+    if not self:ownsSidecar(ds, hash) then return false end
+    local ts = tonumber(remote.timestamp) or 0
+    local last_ts = self:getProgressTimestamp(hash)
+    local local_xp = ds:readSetting("last_xpointer")
+    local local_pct = clampPercentage(ds:readSetting("percent_finished"))
+    -- An empty replacement sidecar still needs a previously acknowledged
+    -- position. Never use an equal timestamp to displace a pending turn.
+    if ts <= last_ts then
+        if not seeding or local_xp or local_pct > 0 or ts < last_ts
+            or self:getProgressState(hash).dirty or self._dirty_progress_by_doc[hash] then
+            return false
         end
     end
-
-    local final_ann_keys, final_bm_keys = self:collectCurrentKeys(annotations)
-    self:saveDocSyncState(doc_hash, final_ann_keys, final_bm_keys)
-    if tonumber(resp.latest_revision) then
-        self:saveAnnotationRevision(doc_hash, tonumber(resp.latest_revision))
+    local xp = type(remote.progress) == "string" and remote.progress:match("^[/#].*") or nil
+    local pct = tonumber(remote.percentage) and clampPercentage(remote.percentage) or nil
+    if not xp and not (seeding and pct and pct > 0) then return false end
+    if pct and isRegressionGuardTriggered(local_pct, pct) then return false end
+    local marker = ds:readSetting("spine_sync") or { scope = self.scope, document = hash }
+    if not persistSidecar(ds, { spine_sync = marker, last_xpointer = xp, percent_finished = pct }) then
+        logger.warn("SpineSync: could not save closed book progress:", hash)
+        return false
     end
-
-    stats.matched = true
-    return true, stats
+    self:saveProgressState(hash, ts, xp, pct or local_pct)
+    return xp ~= local_xp or (pct and math.abs(pct - local_pct) >= PROGRESS_DIFF_THRESHOLD)
 end
 
 function SpineSync:syncInProgressBooks(opts)
@@ -2887,7 +2895,7 @@ function SpineSync:syncInProgressBooks(opts)
                         if cache_updated then
                             hash_cache_dirty = true
                         end
-                        if hash and not seen_hashes[hash] then
+                        if hash and not seen_hashes[hash] and self:ownsSidecar(ds, hash) then
                             seen_hashes[hash] = true
                             table.insert(candidates, {
                                 filepath = filepath,
@@ -2948,51 +2956,23 @@ function SpineSync:syncInProgressBooks(opts)
     for _, cand in ipairs(candidates) do
         local remote = books_by_hash[cand.hash]
         if type(remote) == "table" then
-            local remote_ts = tonumber(remote.timestamp) or 0
-            local remote_progress = type(remote.progress) == "string" and remote.progress or ""
-            local last_ts = self:getProgressTimestamp(cand.hash)
-
-            if remote_ts > last_ts and remote_progress ~= "" then
-                local ds = cand.doc_settings
-                local local_xp = ds:readSetting("last_xpointer")
-                if type(local_xp) ~= "string" then
-                    local_xp = ""
-                end
-                local local_pct = clampPercentage(ds:readSetting("percent_finished") or 0)
-                local has_remote_pct = tonumber(remote.percentage) ~= nil
-                local remote_pct = has_remote_pct and clampPercentage(remote.percentage) or local_pct
-
-                if not (has_remote_pct and isRegressionGuardTriggered(local_pct, remote_pct)) then
-                    local differs = (remote_progress ~= local_xp)
-                        or (has_remote_pct and math.abs(remote_pct - local_pct) >= PROGRESS_DIFF_THRESHOLD)
-                    if differs then
-                        ds:saveSetting("last_xpointer", remote_progress)
-                        if has_remote_pct then
-                            ds:saveSetting("percent_finished", remote_pct)
-                        end
-                        if type(ds.flush) == "function" then
-                            pcall(ds.flush, ds)
-                        end
-                        updated_progress = updated_progress + 1
-                    end
-                    self:saveProgressState(cand.hash, remote_ts, remote_progress, remote_pct)
-                    self._dirty_progress_by_doc[cand.hash] = false
-                end
+            if self:applyClosedProgress(cand.doc_settings, cand.hash, remote) then
+                updated_progress = updated_progress + 1
             end
 
             local remote_rev = tonumber(remote.latest_revision) or 0
-            local last_rev = self:getAnnotationRevision(cand.hash)
+            local marker = cand.doc_settings:readSetting("spine_sync")
+            local last_rev = marker and tonumber(marker.revision) or 0
             if remote_rev > last_rev then
                 local ok_ann, ann_err = self:syncClosedBookAnnotations(
                     cand.filepath,
                     cand.hash,
                     cand.doc_settings,
-                    { timeout = opts.timeout or 10 }
+                    { timeout = opts.timeout or 10, revision = remote_rev }
                 )
-                if ok_ann then
-                    self:saveAnnotationRevision(cand.hash, remote_rev)
+                if ok_ann and ann_err.matched then
                     updated_annotations = updated_annotations + 1
-                else
+                elseif not ok_ann then
                     logger.warn("SpineSync: closed book annotation sync failed:", cand.filepath, ann_err)
                 end
             end
@@ -3083,29 +3063,39 @@ function SpineSync:buildLocalBookIndex()
     }
 end
 
+local function bookDigest(book)
+    local digest = book.partial_md5
+    if type(digest) == "string" and #digest == 32 and digest:match("^%x+$") then return digest:lower() end
+end
+
 function SpineSync:findLocalBook(book, local_index)
     if type(book) ~= "table" then
         return nil
     end
     local idx = local_index or self:buildLocalBookIndex()
 
-    if type(book.partial_md5) == "string" and book.partial_md5 ~= "" then
-        local md5 = book.partial_md5:lower()
-        local by_h = idx.by_hash and idx.by_hash[md5]
-        if by_h and getFileStat(by_h) then
-            return by_h
-        end
+    local digest = bookDigest(book)
+    if book.partial_md5 and book.partial_md5 ~= "" and not digest then return nil end
+    local expected_size = tonumber(book.size_bytes)
+    local function matches(path)
+        local size = getFileStat(path)
+        if not size or size <= 0 or (expected_size and expected_size ~= size) then return false end
+        -- The index is only a hint: the file may have been replaced since
+        -- indexing, even with the same size and mtime.
+        return not digest or self:getFilePartialMD5(path, nil, {}) == digest
     end
+    local by_h = digest and idx.by_hash and idx.by_hash[digest]
+    if by_h and matches(by_h) then return by_h end
 
     local fname = sanitizeFilename(book.file_name, book.id)
     local by_f = idx.by_filename and idx.by_filename[fname:lower()]
-    if by_f and getFileStat(by_f) then
+    if by_f and matches(by_f) then
         return by_f
     end
 
     local download_dir = (idx and idx.download_dir) or self:getDownloadDir()
     local direct_path = download_dir .. "/" .. fname
-    if getFileStat(direct_path) then
+    if matches(direct_path) then
         if idx and idx.by_filename then
             idx.by_filename[fname:lower()] = direct_path
         end
@@ -3121,51 +3111,18 @@ function SpineSync:seedDownloadedBookState(dest_path, book, opts)
         return
     end
 
-    local ds = nil
-    local has_progress = type(book.progress) == "string" and book.progress ~= ""
-    local pct = tonumber(book.percentage)
-    local has_pct = pct ~= nil and pct > 0
-
-    if (has_progress or has_pct) and DocSettings and type(DocSettings.open) == "function" then
-        local ok_ds, opened = pcall(DocSettings.open, DocSettings, dest_path)
-        if ok_ds and opened then
-            ds = opened
-            local modified = false
-            if has_progress and (book.progress:sub(1, 1) == "/" or book.progress:sub(1, 1) == "#") then
-                ds:saveSetting("last_xpointer", book.progress)
-                modified = true
-            end
-            if has_pct then
-                ds:saveSetting("percent_finished", clampPercentage(pct))
-                modified = true
-            end
-            if modified and type(ds.flush) == "function" then
-                pcall(ds.flush, ds)
-            end
-            if modified
-                and type(book.partial_md5) == "string"
-                and #book.partial_md5 == 32
-                and book.partial_md5:match("^[0-9a-fA-F]+$")
-            then
-                self:saveProgressState(
-                    book.partial_md5:lower(),
-                    tonumber(book.timestamp) or 0,
-                    has_progress and book.progress or nil,
-                    pct ~= nil and clampPercentage(pct) or nil
-                )
-            end
-        else
-            logger.warn("SpineSync: could not open DocSettings to seed book:", dest_path, opened)
-        end
-    end
-
+    local hash = bookDigest(book)
+    if not DocSettings or not hash then return end
+    local ok_ds, ds = pcall(DocSettings.open, DocSettings, dest_path)
+    if not ok_ds or not ds or not self:ownsSidecar(ds, hash) then return end
+    self:applyClosedProgress(ds, hash, book, true)
     local latest_rev = tonumber(book.latest_revision) or 0
-    if latest_rev > 0 and type(book.partial_md5) == "string" and book.partial_md5 ~= "" then
+    if latest_rev > 0 then
         local ok_ann, ann_err = self:syncClosedBookAnnotations(
             dest_path,
-            book.partial_md5:lower(),
+            hash,
             ds,
-            { timeout = opts.ann_timeout or 10 }
+            { timeout = opts.ann_timeout or 10, revision = latest_rev }
         )
         if not ok_ann then
             logger.warn("SpineSync: pre-seed annotation sync failed:", dest_path, ann_err)
@@ -3185,29 +3142,56 @@ function SpineSync:downloadBookToDevice(book, local_index, opts)
         return existing, false, nil
     end
 
+    local expected = bookDigest(book)
+    if not expected then return nil, false, "Missing or invalid book checksum" end
     local download_dir = (idx and idx.download_dir) or self:getDownloadDir()
     local ok_dir, dir_err = ensureDir(download_dir)
     if not ok_dir then
         return nil, false, "Could not create download folder: " .. tostring(dir_err)
     end
 
+    local function occupied(name)
+        local path = download_dir .. "/" .. name
+        local indexed = idx.by_filename and idx.by_filename[name:lower()]
+        return (indexed and getFileStat(indexed)) or lfs.attributes(path, "mode")
+            or lfs.attributes(path:sub(1, -6) .. ".sdr", "mode")
+    end
     local filename = sanitizeFilename(book.file_name, book.id)
-    local dest_path = download_dir .. "/" .. filename
-    if getFileStat(dest_path) then
-        if idx and idx.by_filename then
-            idx.by_filename[filename:lower()] = dest_path
+    if occupied(filename) then
+        filename = filename:sub(1, -6) .. " (" .. expected .. ").epub"
+        local alternate = download_dir .. "/" .. filename
+        if occupied(filename) then
+            if self:getFilePartialMD5(alternate, nil, {}) == expected
+                and (not book.size_bytes or getFileStat(alternate) == tonumber(book.size_bytes)) then
+                return alternate, false, nil
+            end
+            return nil, false, "Book edition filename already in use"
         end
-        return dest_path, false, nil
     end
 
+    local dest_path = download_dir .. "/" .. filename
     local part_path = dest_path .. ".part"
     local url = self:getServerURL() .. "/api/v1/koreader/books/" .. urlEncode(book.id) .. "/download"
     local dl_status, dl_err = self:httpDownloadFile(url, part_path, opts.timeout)
-    if dl_err or not dl_status then
+    if dl_err or dl_status ~= 200 then
         pcall(os.remove, part_path)
         return nil, false, dl_err or "Download failed"
     end
 
+    -- Never derive the cache entry from server metadata. Hash the staged
+    -- bytes without a sidecar or a stale cache entry for a previous attempt.
+    local staged = {}
+    local computed_hash = self:getFilePartialMD5(part_path, nil, staged)
+    local stat = staged[part_path]
+    if computed_hash ~= expected or not stat or stat.size <= 0
+        or (book.size_bytes and tonumber(book.size_bytes) ~= stat.size) then
+        pcall(os.remove, part_path)
+        return nil, false, "Downloaded book failed checksum or size verification"
+    end
+    if occupied(filename) then
+        pcall(os.remove, part_path)
+        return nil, false, "Book destination changed during download"
+    end
     local ok_ren, ren_err = os.rename(part_path, dest_path)
     if not ok_ren then
         pcall(os.remove, part_path)
@@ -3215,39 +3199,12 @@ function SpineSync:downloadBookToDevice(book, local_index, opts)
     end
 
     local hash_cache = self:getHashCache()
-    local computed_hash, cache_updated = self:getFilePartialMD5(dest_path, nil, hash_cache)
-    local server_md5 = (type(book.partial_md5) == "string"
-        and #book.partial_md5 == 32
-        and book.partial_md5:match("^[0-9a-fA-F]+$"))
-        and book.partial_md5:lower() or nil
-
-    if not computed_hash and server_md5 then
-        local size, mtime = getFileStat(dest_path)
-        if size then
-            hash_cache[dest_path] = {
-                size = size,
-                mtime = mtime or 0,
-                hash = server_md5,
-            }
-            cache_updated = true
-            computed_hash = server_md5
-        end
-    end
-    if cache_updated then
-        self:saveHashCache(hash_cache)
-    end
-
-    if idx then
-        idx.by_filename = idx.by_filename or {}
-        idx.by_hash = idx.by_hash or {}
-        idx.by_filename[filename:lower()] = dest_path
-        if computed_hash then
-            idx.by_hash[computed_hash] = dest_path
-        end
-        if server_md5 then
-            idx.by_hash[server_md5] = dest_path
-        end
-    end
+    hash_cache[dest_path] = stat
+    self:saveHashCache(hash_cache)
+    idx.by_filename = idx.by_filename or {}
+    idx.by_hash = idx.by_hash or {}
+    idx.by_filename[filename:lower()] = dest_path
+    idx.by_hash[computed_hash] = dest_path
 
     self:seedDownloadedBookState(dest_path, book, opts)
 
@@ -4831,7 +4788,7 @@ local function shouldUploadSession(prev, s, recheck_cutoff)
 end
 
 function SpineSync:getSentSessionsMap()
-    local sent = self.state:readSetting("sent_sessions")
+    local sent = self.state:readSetting(self.state_prefix .. "sent_sessions")
     if type(sent) ~= "table" then
         return {}
     end
@@ -4865,7 +4822,7 @@ function SpineSync:saveSentSessionsMap(sent)
         end
         sent = pruned
     end
-    self.state:saveSetting("sent_sessions", sent)
+    self.state:saveSetting(self.state_prefix .. "sent_sessions", sent)
     self.state:flush()
 end
 
@@ -4893,9 +4850,7 @@ function SpineSync:readUnsentSessions()
     end
 
     local cutoff_ts = math.floor(os.time() - SESSION_LOOKBACK_DAYS * 86400)
-    if cutoff_ts < 0 then
-        cutoff_ts = 0
-    end
+    cutoff_ts = math.max(cutoff_ts, tonumber(self.state:readSetting("session_start")) or 0)
 
     local sessions = {}
     local ok_query, query_err = pcall(function()
@@ -4933,7 +4888,7 @@ function SpineSync:readUnsentSessions()
                 local start_ts = math.floor(tonumber(row[2]) or 0)
                 local dur = math.floor(tonumber(row[3]) or 0)
 
-                if #raw_md5 == 32 and raw_md5:match("^[0-9a-fA-F]+$") and start_ts > 0 and dur > 0 then
+                if #raw_md5 == 32 and raw_md5:match("^[0-9a-fA-F]+$") and start_ts >= cutoff_ts and dur > 0 then
                     local doc_md5 = raw_md5:lower()
                     local row_end = start_ts + dur
                     if cur and cur.document == doc_md5 and (start_ts - cur.ended_at) <= SESSION_GAP_SECONDS then
@@ -5408,6 +5363,12 @@ function SpineSync:onReaderReady()
     if self:hasActiveDocument() then
         local doc_hash = self:getDocumentHash()
         if doc_hash then
+            local ds = self.ui.doc_settings
+            if self:isConfigured() and self:ownsSidecar(ds, doc_hash) and not ds:readSetting("spine_sync") then
+                -- Tag ownership before offline reading. No deletion keys until
+                -- a successful exchange is flushed alongside the annotations.
+                ds:saveSetting("spine_sync", { scope = self.scope, document = doc_hash })
+            end
             local progress, percentage = self:getCurrentProgress()
             if type(progress) == "string" and progress ~= "" then
                 self._last_observed_by_doc[doc_hash] = {
@@ -5415,7 +5376,11 @@ function SpineSync:onReaderReady()
                     percentage = percentage,
                 }
             end
-            self._dirty_progress_by_doc[doc_hash] = false
+            local saved = self:getProgressState(doc_hash)
+            if saved.dirty and not self._dirty_progress_by_doc[doc_hash] then
+                self._dirty_progress_by_doc[doc_hash] = saved.pending or self._last_observed_by_doc[doc_hash]
+                self._last_page_turn_by_doc[doc_hash] = saved.last_page_turn_ts
+            end
             self._periodic_pages_since_sync[doc_hash] = 0
             local pageno = self:getCurrentPageNumber(progress)
             self._last_chapter_by_doc[doc_hash] = self:getCurrentChapterKey(pageno, progress)
@@ -5468,13 +5433,14 @@ function SpineSync:onPageUpdate(pageno)
         return
     end
 
+    if not self:ownsSidecar(self.ui.doc_settings, doc_hash) then return end
     if positionsDiffer(progress, percentage, prev.progress, prev.percentage) then
         self._last_observed_by_doc[doc_hash] = {
             progress = progress,
             percentage = percentage,
         }
         self._last_page_turn_by_doc[doc_hash] = os.time()
-        self._dirty_progress_by_doc[doc_hash] = true
+        self._dirty_progress_by_doc[doc_hash] = self._last_observed_by_doc[doc_hash]
 
         local pages_since = (self._periodic_pages_since_sync[doc_hash] or 0) + 1
         self._periodic_pages_since_sync[doc_hash] = pages_since
@@ -5586,6 +5552,10 @@ function SpineSync:onResume()
     UIManager:scheduleIn(NETWORK_SETTLE_DELAY_SECONDS, self._pending_resume_task)
 end
 
+function SpineSync:onSaveSettings()
+    self:persistPendingPageTurn()
+end
+
 function SpineSync:onCloseDocument()
     self:cancelScheduledTasks()
     local doc_hash = self:getDocumentHash()
@@ -5604,7 +5574,8 @@ function SpineSync:onCloseDocument()
     end
 
     local now = os.time()
-    if doc_hash and (now - (self._last_sync_by_doc[doc_hash] or 0)) < CLOSE_SYNC_DEBOUNCE_SECONDS then
+    if doc_hash and not self._dirty_progress_by_doc[doc_hash]
+        and (now - (self._last_sync_by_doc[doc_hash] or 0)) < CLOSE_SYNC_DEBOUNCE_SECONDS then
         self:persistPendingPageTurn(doc_hash)
         return
     end
