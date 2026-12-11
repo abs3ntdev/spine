@@ -91,7 +91,13 @@ func (h *Handler) handlePutSessions(w http.ResponseWriter, r *http.Request) {
 				user_id, book_id, document_hash, session_id, device_id,
 				started_at, ended_at, seconds, utc_offset_minutes
 			 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-			 ON CONFLICT (user_id, session_id) DO NOTHING`,
+			 ON CONFLICT (user_id, session_id) DO UPDATE
+			 SET ended_at = GREATEST(reading_sessions.ended_at, EXCLUDED.ended_at),
+			     seconds  = GREATEST(reading_sessions.seconds, EXCLUDED.seconds),
+			     book_id  = COALESCE(reading_sessions.book_id, EXCLUDED.book_id)
+			 WHERE EXCLUDED.seconds > reading_sessions.seconds
+			    OR EXCLUDED.ended_at > reading_sessions.ended_at
+			    OR (reading_sessions.book_id IS NULL AND EXCLUDED.book_id IS NOT NULL)`,
 			user.ID,
 			db.NullUUID(bookIDPtr),
 			item.Document,

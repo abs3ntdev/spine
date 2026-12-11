@@ -100,12 +100,14 @@ if not ok_md5 then
     md5_mod = nil
 end
 
-local PLUGIN_VERSION = "0.4.2"
+local PLUGIN_VERSION = "0.4.3"
 local PLUGIN_SOURCE_PATH = debug and debug.getinfo and debug.getinfo(1, "S") and debug.getinfo(1, "S").source or ""
 local SESSION_GAP_SECONDS = 300 -- 5 minutes between consecutive page turns
 local MAX_SESSIONS_PER_BATCH = 20
 local MAX_SENT_SESSION_ENTRIES = 5000
 local SESSION_LOOKBACK_DAYS = 90
+local LEGACY_SENT_SESSION_RECHECK_SECONDS = 7 * 86400 -- 7 days
+local LEGACY_SENT_TIMESTAMP_MIN = 1000000000 -- v0.4.2 stored Unix ended_at timestamps instead of seconds
 local AUTO_SYNC_DEBOUNCE_SECONDS = 15
 local CLOSE_SYNC_DEBOUNCE_SECONDS = 5
 local NETWORK_SETTLE_DELAY_SECONDS = 2
@@ -4501,6 +4503,35 @@ end
 
 -- Reading Sessions Sync
 
+local function extractSessionSortTimestamp(key, val)
+    if type(key) == "string" then
+        local started = tonumber(key:match("-(%d+)$"))
+        if started then
+            return started
+        end
+    end
+    if type(val) == "number" then
+        return val
+    end
+    return 0
+end
+
+local function shouldUploadSession(prev, s, recheck_cutoff)
+    if prev == nil or prev == false then
+        return true
+    end
+    if prev == true then
+        return s.started_at >= recheck_cutoff
+    end
+    if type(prev) == "number" then
+        if prev >= LEGACY_SENT_TIMESTAMP_MIN then
+            return (s.ended_at > prev) or (s.started_at >= recheck_cutoff)
+        end
+        return s.seconds > prev
+    end
+    return true
+end
+
 function SpineSync:getSentSessionsMap()
     local sent = self.state:readSetting("sent_sessions")
     if type(sent) ~= "table" then
@@ -4510,22 +4541,29 @@ function SpineSync:getSentSessionsMap()
 end
 
 function SpineSync:saveSentSessionsMap(sent)
-    -- Prune oldest entries if map grows past limit.
+    -- Prune oldest entries if map grows past limit while preserving stored values.
     local count = 0
-    for _ in pairs(sent) do
+    for unused in pairs(sent) do
         count = count + 1
     end
     if count > MAX_SENT_SESSION_ENTRIES then
         local entries = {}
-        for k, ts in pairs(sent) do
-            table.insert(entries, { key = k, ts = tonumber(ts) or 0 })
+        for k, v in pairs(sent) do
+            table.insert(entries, {
+                key = k,
+                val = v,
+                sort_ts = extractSessionSortTimestamp(k, v),
+            })
         end
         table.sort(entries, function(a, b)
-            return a.ts > b.ts
+            if a.sort_ts ~= b.sort_ts then
+                return a.sort_ts > b.sort_ts
+            end
+            return tostring(a.key) > tostring(b.key)
         end)
         local pruned = {}
         for i = 1, math.min(#entries, MAX_SENT_SESSION_ENTRIES) do
-            pruned[entries[i].key] = entries[i].ts
+            pruned[entries[i].key] = entries[i].val
         end
         sent = pruned
     end
@@ -4634,12 +4672,13 @@ function SpineSync:readUnsentSessions()
 
     local device_id = self:getDeviceID()
     local sent = self:getSentSessionsMap()
+    local recheck_cutoff = math.floor(os.time() - LEGACY_SENT_SESSION_RECHECK_SECONDS)
     local unsent = {}
 
-    for _, s in ipairs(sessions) do
+    for unused, s in ipairs(sessions) do
         local prefix = md5Hex(device_id .. "|" .. s.document):sub(1, 12)
         local sid = string.format("ko-%s-%d", prefix, s.started_at)
-        if not sent[sid] then
+        if shouldUploadSession(sent[sid], s, recheck_cutoff) then
             table.insert(unsent, {
                 session_id = sid,
                 document = s.document,
@@ -4676,11 +4715,11 @@ function SpineSync:pushReadingSessions(opts)
     while idx <= #unsent and batch_num < max_batches do
         batch_num = batch_num + 1
         local batch = {}
-        local ended_by_id = {}
+        local seconds_by_sid = {}
         local last_idx = math.min(idx + MAX_SESSIONS_PER_BATCH - 1, #unsent)
         for i = idx, last_idx do
             table.insert(batch, unsent[i])
-            ended_by_id[unsent[i].session_id] = unsent[i].ended_at
+            seconds_by_sid[unsent[i].session_id] = unsent[i].seconds
         end
         idx = last_idx + 1
 
@@ -4703,9 +4742,9 @@ function SpineSync:pushReadingSessions(opts)
         local accepted = resp.accepted_session_ids
         if type(accepted) == "table" then
             local any_saved = false
-            for _, sid in ipairs(accepted) do
+            for unused, sid in ipairs(accepted) do
                 if type(sid) == "string" and sid ~= "" then
-                    sent[sid] = ended_by_id[sid] or os.time()
+                    sent[sid] = seconds_by_sid[sid] or true
                     total_accepted = total_accepted + 1
                     any_saved = true
                 end

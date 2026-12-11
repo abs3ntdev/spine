@@ -948,6 +948,92 @@ func TestEndToEndPostgres18(t *testing.T) {
 			t.Fatalf("expected drifted session duration 300s, got %s", storedEnd.Sub(storedStart))
 		}
 
+		// Growing session upsert: re-uploading an existing session_id with larger seconds / later ended_at
+		// updates the existing row in place, while a smaller re-upload never shrinks it.
+		growStart := nowUnix - 2000
+		growEnd1 := growStart + 218
+		growEnd2 := growStart + 1400
+		growEndSmall := growStart + 100
+
+		growPut1 := doJSON(t, http.DefaultClient, http.MethodPut, ts.URL+"/api/v1/stats/sessions", map[string]any{
+			"device_id": "kobo-libra-colour",
+			"items": []map[string]any{
+				{
+					"session_id":         "ko-sess-grow-001",
+					"document":           stdPartialMD5,
+					"started_at":         growStart,
+					"ended_at":           growEnd1,
+					"seconds":            218,
+					"utc_offset_minutes": -480,
+				},
+			},
+		}, adminHeaders)
+		defer growPut1.Body.Close()
+		assertStatus(t, growPut1, http.StatusOK)
+
+		growPut2 := doJSON(t, http.DefaultClient, http.MethodPut, ts.URL+"/api/v1/stats/sessions", map[string]any{
+			"device_id": "kobo-libra-colour",
+			"items": []map[string]any{
+				{
+					"session_id":         "ko-sess-grow-001",
+					"document":           stdPartialMD5,
+					"started_at":         growStart,
+					"ended_at":           growEnd2,
+					"seconds":            1400,
+					"utc_offset_minutes": -480,
+				},
+			},
+		}, adminHeaders)
+		defer growPut2.Body.Close()
+		assertStatus(t, growPut2, http.StatusOK)
+
+		var growRowCount int
+		var growSeconds int
+		var growStoredEnd time.Time
+		if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM reading_sessions WHERE session_id = $1`, "ko-sess-grow-001").Scan(&growRowCount); err != nil {
+			t.Fatalf("count growing reading session: %v", err)
+		}
+		if growRowCount != 1 {
+			t.Fatalf("expected 1 row for ko-sess-grow-001 after growth update, got %d", growRowCount)
+		}
+		if err := pool.QueryRow(ctx, `SELECT seconds, ended_at FROM reading_sessions WHERE session_id = $1`, "ko-sess-grow-001").Scan(&growSeconds, &growStoredEnd); err != nil {
+			t.Fatalf("query growing reading session: %v", err)
+		}
+		wantGrowEnd2 := time.Unix(growEnd2, 0).UTC()
+		if growSeconds != 1400 || !growStoredEnd.UTC().Equal(wantGrowEnd2) {
+			t.Fatalf("expected grown session (seconds=1400, ended_at=%s), got (seconds=%d, ended_at=%s)", wantGrowEnd2, growSeconds, growStoredEnd.UTC())
+		}
+
+		// Re-uploading the same session_id with smaller seconds / earlier ended_at must not shrink the stored row.
+		growPutShrink := doJSON(t, http.DefaultClient, http.MethodPut, ts.URL+"/api/v1/stats/sessions", map[string]any{
+			"device_id": "kobo-libra-colour",
+			"items": []map[string]any{
+				{
+					"session_id":         "ko-sess-grow-001",
+					"document":           stdPartialMD5,
+					"started_at":         growStart,
+					"ended_at":           growEndSmall,
+					"seconds":            100,
+					"utc_offset_minutes": -480,
+				},
+			},
+		}, adminHeaders)
+		defer growPutShrink.Body.Close()
+		assertStatus(t, growPutShrink, http.StatusOK)
+
+		if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM reading_sessions WHERE session_id = $1`, "ko-sess-grow-001").Scan(&growRowCount); err != nil {
+			t.Fatalf("count reading session after smaller re-upload: %v", err)
+		}
+		if growRowCount != 1 {
+			t.Fatalf("expected 1 row for ko-sess-grow-001 after smaller re-upload, got %d", growRowCount)
+		}
+		if err := pool.QueryRow(ctx, `SELECT seconds, ended_at FROM reading_sessions WHERE session_id = $1`, "ko-sess-grow-001").Scan(&growSeconds, &growStoredEnd); err != nil {
+			t.Fatalf("query reading session after smaller re-upload: %v", err)
+		}
+		if growSeconds != 1400 || !growStoredEnd.UTC().Equal(wantGrowEnd2) {
+			t.Fatalf("expected smaller re-upload not to shrink session (seconds=1400, ended_at=%s), got (seconds=%d, ended_at=%s)", wantGrowEnd2, growSeconds, growStoredEnd.UTC())
+		}
+
 		// D. Pre-configured spine.koplugin.zip download.
 		zipResp := doReq(t, adminClient, http.MethodGet, ts.URL+"/api/v1/me/koplugin.zip", nil, nil)
 		defer zipResp.Body.Close()

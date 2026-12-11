@@ -9,7 +9,7 @@ All-in-one, zero-config KOReader plugin for [Spine](https://github.com/abs3ntdev
 - **Reading Progress Sync**: Built-in progress sync (`PUT`/`GET /syncs/progress`) with crengine XPointer precision, regression protection, stale-push protection, and configurable auto-apply or confirmation prompt. Does not modify KOReader's built-in `kosync` plugin.
   - **Stale-Push Protection**: Tracks real local page turns (`onPageUpdate`) separately from programmatic remote pull jumps and persisted last-synced progress. Opening, closing, or putting a device to sleep without turning a page never pushes an unchanged or stale position back to Spine, so an idle Kobo cannot overwrite newer progress from another device. When a real page turn is pushed, the recorded page-turn timestamp is sent rather than the later sleep/close time.
 - **Highlights & Bookmarks Sync**: Two-way sync (including deletions) between KOReader and Spine in a single round-trip per book.
-- **Reading Sessions**: Reads KOReader's `statistics.sqlite3`, groups consecutive page turns within 5 minutes into sessions, and uploads each completed session once to Spine.
+- **Reading Sessions**: Reads KOReader's `statistics.sqlite3`, groups consecutive page turns within 5 minutes into sessions, and uploads each session to Spine. Starting in v0.4.3, tracks the last-sent duration (`seconds`) per session ID so quick resumes within the 5-minute merge window automatically re-upload the updated duration (with one-time 7-day recheck recovery for sessions recorded by earlier versions).
 - **OPDS Catalog Auto-Registration**: Automatically registers or updates the `"Spine"` OPDS catalog in KOReader when `opds_url` is provided (or via **Tools → Spine Sync → Add/update Spine OPDS catalog**).
 - **In-Progress Books Background Sweep**: When Wi-Fi is already online (on connect or wake from sleep), checks up to 20 recent in-progress EPUBs in one batch request (`POST /api/v1/koreader/sync/batch`) and updates their `.sdr` progress and annotations automatically.
 - **Battery-Friendly Wi-Fi Behavior**:
@@ -49,7 +49,7 @@ All-in-one, zero-config KOReader plugin for [Spine](https://github.com/abs3ntdev
 - **Configure Spine account**: Set Server URL, Username, Sync Password (stored locally as an MD5 hash), and optional OPDS URL.
 - **Add/update Spine OPDS catalog**: Manually add or update the `"Spine"` entry in KOReader's OPDS server list.
 - **Test connection**: Verify server reachability and credentials.
-- **Check for plugin update (v0.4.2)**: Check your Spine server for a newer version of `spine.koplugin`, stage and verify all plugin files (size, SHA-256, Lua syntax), atomically install the update, and prompt to restart KOReader.
+- **Check for plugin update (v0.4.3)**: Check your Spine server for a newer version of `spine.koplugin`, stage and verify all plugin files (size, SHA-256, Lua syntax), atomically install the update, and prompt to restart KOReader.
 - **Status & diagnostics**: View plugin version, connection state, sync shelf, download folder, and local book index summary.
 
 ## Privacy & Storage
