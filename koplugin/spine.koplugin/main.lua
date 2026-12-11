@@ -95,7 +95,8 @@ if not ok_md5 then
     md5_mod = nil
 end
 
-local PLUGIN_VERSION = "0.3.1"
+local PLUGIN_VERSION = "0.4.0"
+local PLUGIN_SOURCE_PATH = debug and debug.getinfo and debug.getinfo(1, "S") and debug.getinfo(1, "S").source or ""
 local SESSION_GAP_SECONDS = 300 -- 5 minutes between consecutive page turns
 local MAX_SESSIONS_PER_BATCH = 20
 local MAX_SENT_SESSION_ENTRIES = 5000
@@ -114,6 +115,7 @@ local SHELF_SYNC_CONNECT_DEBOUNCE_SECONDS = 60
 local SHELF_SYNC_RESUME_DEBOUNCE_SECONDS = 300
 local DOWNLOAD_HTTP_TIMEOUT = 60
 local BROWSER_PAGE_LIMIT = 50
+local UPDATE_CHECK_INTERVAL_SECONDS = 86400
 
 local SpineSync = WidgetContainer:extend{
     name = "spine",
@@ -418,22 +420,160 @@ local function getDefaultDownloadDir()
     return normalizeDirPath(DataStorage:getSettingsDir()) .. "/spine_books"
 end
 
-local function getPluginDir(self)
-    if self and type(self.path) == "string" and self.path ~= "" then
-        return self.path
+local FORBIDDEN_UPDATE_FILENAMES = {
+    ["config.lua"] = true,
+    ["spine_config.lua"] = true,
+    ["spine_sync.lua"] = true,
+    ["spine_sync_state.lua"] = true,
+}
+
+local function parseVersionSegments(v)
+    local s = trim(tostring(v or "")):gsub("^[vV]", "")
+    local segs = {}
+    for part in s:gmatch("[^%.]+") do
+        local num = tonumber(part:match("^(%d+)")) or 0
+        table.insert(segs, num)
     end
-    local info = debug.getinfo(1, "S")
-    if info and type(info.source) == "string" then
-        local dir = info.source:match("^@(.+)/[^/]+$")
-        if dir then
-            return dir
+    return segs
+end
+
+local function compareVersions(a, b)
+    local sa = parseVersionSegments(a)
+    local sb = parseVersionSegments(b)
+    local len = math.max(#sa, #sb)
+    for i = 1, len do
+        local va = sa[i] or 0
+        local vb = sb[i] or 0
+        if va < vb then
+            return -1
+        elseif va > vb then
+            return 1
         end
+    end
+    return 0
+end
+
+local function computeFileSHA256(path)
+    if type(path) ~= "string" or path == "" then
+        return nil
+    end
+    local ok_sha, sha2_mod = pcall(require, "ffi/sha2")
+    if not ok_sha or type(sha2_mod) ~= "table" then
+        return nil
+    end
+    local hash_fn = nil
+    if type(sha2_mod.sha256) == "function" then
+        hash_fn = sha2_mod.sha256
+    elseif type(sha2_mod.hash256) == "function" then
+        hash_fn = sha2_mod.hash256
+    end
+    if not hash_fn then
+        return nil
+    end
+    local fh = io.open(path, "rb")
+    if not fh then
+        return nil
+    end
+    local contents = fh:read("*a")
+    fh:close()
+    if type(contents) ~= "string" then
+        return nil
+    end
+    local ok_digest, digest = pcall(hash_fn, contents)
+    if not ok_digest or type(digest) ~= "string" then
+        return nil
+    end
+    if #digest == 64 and digest:match("^[0-9a-fA-F]+$") then
+        return digest:lower()
+    elseif #digest == 32 then
+        return (digest:gsub(".", function(c)
+            return string.format("%02x", string.byte(c))
+        end))
     end
     return nil
 end
 
+local function isAllowedPluginUpdateFilename(name)
+    if type(name) ~= "string" or name == "" then
+        return false
+    end
+    if not name:match("^[A-Za-z0-9_%.%-]+$") then
+        return false
+    end
+    if name == "." or name == ".." or name:find("..", 1, true) then
+        return false
+    end
+    local lower = name:lower()
+    if FORBIDDEN_UPDATE_FILENAMES[lower] then
+        return false
+    end
+    if lower:match("%.update%.tmp$") or lower:match("%.bak$") then
+        return false
+    end
+    return true
+end
+
+local function copyFile(src, dst)
+    local in_fh, in_err = io.open(src, "rb")
+    if not in_fh then
+        return false, tostring(in_err or "failed to open source file")
+    end
+    local out_fh, out_err = io.open(dst, "wb")
+    if not out_fh then
+        in_fh:close()
+        return false, tostring(out_err or "failed to open destination file")
+    end
+    while true do
+        local chunk = in_fh:read(65536)
+        if not chunk then
+            break
+        end
+        local ok_write, write_err = out_fh:write(chunk)
+        if not ok_write then
+            in_fh:close()
+            out_fh:close()
+            pcall(os.remove, dst)
+            return false, tostring(write_err or "write failed")
+        end
+    end
+    in_fh:close()
+    local ok_close, close_err = out_fh:close()
+    if ok_close == false then
+        pcall(os.remove, dst)
+        return false, tostring(close_err or "close failed")
+    end
+    return true, nil
+end
+
+SpineSync.compareVersions = compareVersions
+SpineSync.computeFileSHA256 = computeFileSHA256
+SpineSync.isAllowedPluginUpdateFilename = isAllowedPluginUpdateFilename
+
+function SpineSync:getPluginDir()
+    if type(self._plugin_dir_override) == "string" and trim(self._plugin_dir_override) ~= "" then
+        return normalizeDirPath(self._plugin_dir_override)
+    end
+    if type(self.path) == "string" and trim(self.path) ~= "" then
+        return normalizeDirPath(self.path)
+    end
+    if type(PLUGIN_SOURCE_PATH) == "string" and PLUGIN_SOURCE_PATH ~= "" then
+        local src = PLUGIN_SOURCE_PATH:gsub("^@", "")
+        local dir = src:match("^(.+)/main%.lua$") or src:match("^(.+)/[^/]+$")
+        if dir and trim(dir) ~= "" then
+            return normalizeDirPath(dir)
+        end
+    end
+    if DataStorage and type(DataStorage.getFullDataDir) == "function" then
+        local ok, data_dir = pcall(DataStorage.getFullDataDir, DataStorage)
+        if ok and type(data_dir) == "string" and trim(data_dir) ~= "" then
+            return normalizeDirPath(data_dir) .. "/plugins/spine.koplugin"
+        end
+    end
+    return normalizeDirPath(DataStorage:getSettingsDir()) .. "/plugins/spine.koplugin"
+end
+
 local function loadBundledConfig(self)
-    local dir = getPluginDir(self)
+    local dir = self:getPluginDir()
     if not dir then
         return nil
     end
@@ -534,6 +674,7 @@ end
 function SpineSync:init()
     self._sync_in_progress = false
     self._shelf_sync_in_progress = false
+    self._update_in_progress = false
     self._last_auto_sync_ts = 0
     self._last_sweep_ts = 0
     self._last_shelf_sync_ts = 0
@@ -1269,6 +1410,13 @@ function SpineSync:buildMenuItems()
             keep_menu_open = true,
             callback = function()
                 self:testConnection()
+            end,
+        },
+        {
+            text = string.format(_("Check for plugin update (v%s)"), PLUGIN_VERSION),
+            keep_menu_open = true,
+            callback = function()
+                self:checkForPluginUpdate({ interactive = true })
             end,
         },
         {
@@ -3739,6 +3887,411 @@ function SpineSync:showDiagnostics()
     })
 end
 
+-- Over-the-Air Plugin Self-Updater
+
+function SpineSync:isPassiveUpdateCheckDue(now)
+    now = now or os.time()
+    local last_ts = tonumber(self.state and self.state:readSetting("last_update_check_ts")) or 0
+    if last_ts <= 0 then
+        return true
+    end
+    return (now - last_ts) >= UPDATE_CHECK_INTERVAL_SECONDS
+end
+
+function SpineSync:installPluginUpdate(manifest, opts)
+    opts = opts or {}
+    local interactive = opts.interactive ~= false
+
+    local function fail(reason)
+        logger.warn("SpineSync: plugin update aborted:", reason)
+        if interactive then
+            UIManager:show(InfoMessage:new{
+                text = _("Spine plugin update failed: ") .. tostring(reason),
+                timeout = 5,
+            })
+        end
+        return false, reason
+    end
+
+    if self._update_in_progress then
+        if interactive then
+            UIManager:show(InfoMessage:new{
+                text = _("Spine plugin update is already in progress."),
+                timeout = 3,
+            })
+        end
+        return false, "update already in progress"
+    end
+
+    if not self:isConfigured() then
+        return fail(_("Spine account is not configured."))
+    end
+
+    if not self:isOnline() then
+        if interactive then
+            UIManager:show(InfoMessage:new{
+                text = _("Wi-Fi is off. Connect to Wi-Fi to check for updates."),
+                timeout = 4,
+            })
+        end
+        return false, "offline"
+    end
+
+    if type(manifest) ~= "table" or type(manifest.files) ~= "table" or #manifest.files == 0 then
+        return fail("invalid update manifest")
+    end
+
+    local target_version = type(manifest.version) == "string" and trim(manifest.version) or ""
+    if target_version == "" then
+        return fail("missing version in update manifest")
+    end
+
+    local has_main = false
+    local has_meta = false
+    local seen_names = {}
+    for idx = 1, #manifest.files do
+        local entry = manifest.files[idx]
+        if type(entry) ~= "table" or type(entry.name) ~= "string" then
+            return fail("invalid file entry in update manifest")
+        end
+        if not isAllowedPluginUpdateFilename(entry.name) then
+            return fail("disallowed filename in update manifest: " .. tostring(entry.name))
+        end
+        if seen_names[entry.name] then
+            return fail("duplicate filename in update manifest: " .. entry.name)
+        end
+        seen_names[entry.name] = true
+        if entry.name == "main.lua" then
+            has_main = true
+        elseif entry.name == "_meta.lua" then
+            has_meta = true
+        end
+    end
+
+    if not has_main or not has_meta then
+        return fail("update manifest is missing required plugin files")
+    end
+
+    local plugin_dir = self:getPluginDir()
+    if type(plugin_dir) ~= "string" or trim(plugin_dir) == "" then
+        return fail("unable to determine plugin directory")
+    end
+
+    self._update_in_progress = true
+    local ret_ok, ret_val = false, nil
+
+    local ok_run, run_err = pcall(function()
+        local server_url = self:getServerURL()
+        local staged = {}
+
+        local function cleanupStaged()
+            for idx = 1, #staged do
+                pcall(os.remove, staged[idx].tmp_path)
+            end
+        end
+
+        -- Phase 1: download every manifest file to a .update.tmp staging path.
+        for idx = 1, #manifest.files do
+            local entry = manifest.files[idx]
+            local tmp_path = plugin_dir .. "/" .. entry.name .. ".update.tmp"
+            local live_path = plugin_dir .. "/" .. entry.name
+            local bak_path = plugin_dir .. "/" .. entry.name .. ".bak"
+            local item = {
+                name = entry.name,
+                entry = entry,
+                tmp_path = tmp_path,
+                live_path = live_path,
+                bak_path = bak_path,
+                had_live = false,
+                backed_up = false,
+                swapped = false,
+            }
+            table.insert(staged, item)
+
+            local dl_url = server_url .. "/api/v1/koreader/plugin/files/" .. urlEncode(entry.name)
+            local dl_status, dl_err = self:httpDownloadFile(dl_url, tmp_path, 30)
+            if dl_status ~= 200 or dl_err then
+                cleanupStaged()
+                ret_ok, ret_val = fail(
+                    "download failed for " .. entry.name .. ": " .. tostring(dl_err or ("HTTP " .. tostring(dl_status)))
+                )
+                return
+            end
+        end
+
+        -- Phase 2: verify every staged file before touching any live file.
+        for idx = 1, #staged do
+            local item = staged[idx]
+            local actual_size = getFileStat(item.tmp_path)
+            if not actual_size or actual_size <= 0 then
+                cleanupStaged()
+                ret_ok, ret_val = fail("staged file is empty: " .. item.name)
+                return
+            end
+
+            local expected_size = tonumber(item.entry.size)
+            if expected_size and expected_size > 0 and actual_size ~= expected_size then
+                cleanupStaged()
+                ret_ok, ret_val = fail(
+                    string.format("size mismatch for %s (got %d, expected %d)", item.name, actual_size, expected_size)
+                )
+                return
+            end
+
+            local expected_sha = type(item.entry.sha256) == "string" and trim(item.entry.sha256):lower() or ""
+            if #expected_sha == 64 and expected_sha:match("^[0-9a-f]+$") then
+                local actual_sha = computeFileSHA256(item.tmp_path)
+                if actual_sha ~= nil and actual_sha:lower() ~= expected_sha then
+                    cleanupStaged()
+                    ret_ok, ret_val = fail("checksum mismatch for " .. item.name)
+                    return
+                end
+            end
+
+            if item.name:lower():match("%.lua$") then
+                local chunk, syntax_err = loadfile(item.tmp_path)
+                if not chunk then
+                    cleanupStaged()
+                    ret_ok, ret_val = fail("syntax check failed for " .. item.name .. ": " .. tostring(syntax_err))
+                    return
+                end
+                if item.name == "_meta.lua" then
+                    local ok_meta, meta_tbl = pcall(chunk)
+                    if not ok_meta or type(meta_tbl) ~= "table" or meta_tbl.name ~= "spine" then
+                        cleanupStaged()
+                        ret_ok, ret_val = fail("invalid _meta.lua metadata")
+                        return
+                    end
+                end
+            end
+        end
+
+        -- Phase 3: best-effort backup of existing live files.
+        for idx = 1, #staged do
+            local item = staged[idx]
+            if getFileStat(item.live_path) ~= nil then
+                item.had_live = true
+                pcall(os.remove, item.bak_path)
+                local ok_copy, copy_err = copyFile(item.live_path, item.bak_path)
+                if ok_copy then
+                    item.backed_up = true
+                else
+                    logger.warn("SpineSync: failed to back up", item.name, copy_err)
+                end
+            end
+        end
+
+        -- Phase 4: atomic swap with full rollback on any failure.
+        local swap_err = nil
+        for idx = 1, #staged do
+            local item = staged[idx]
+            local ok_ren, ren_err = os.rename(item.tmp_path, item.live_path)
+            if not ok_ren then
+                swap_err = "failed to replace " .. item.name .. ": " .. tostring(ren_err or "rename failed")
+                break
+            end
+            item.swapped = true
+        end
+
+        if swap_err then
+            for idx = 1, #staged do
+                local item = staged[idx]
+                if item.swapped then
+                    if item.backed_up then
+                        local ok_restore = os.rename(item.bak_path, item.live_path)
+                        if not ok_restore then
+                            copyFile(item.bak_path, item.live_path)
+                            pcall(os.remove, item.bak_path)
+                        end
+                    elseif not item.had_live then
+                        pcall(os.remove, item.live_path)
+                    end
+                elseif item.backed_up then
+                    pcall(os.remove, item.bak_path)
+                end
+                pcall(os.remove, item.tmp_path)
+            end
+            ret_ok, ret_val = fail(swap_err)
+            return
+        end
+
+        -- Phase 5: clean up backup files, persist state, and prompt to restart.
+        for idx = 1, #staged do
+            local item = staged[idx]
+            if item.backed_up then
+                pcall(os.remove, item.bak_path)
+            end
+            pcall(os.remove, item.tmp_path)
+        end
+
+        if self.state then
+            self.state:saveSetting("last_notified_update_version", target_version)
+            self.state:flush()
+        end
+
+        if interactive then
+            if ConfirmBox then
+                UIManager:show(ConfirmBox:new{
+                    text = string.format(_("Updated Spine plugin to v%s.\nRestart KOReader now to apply?"), target_version),
+                    ok_text = _("Restart now"),
+                    cancel_text = _("Later"),
+                    ok_callback = function()
+                        if Event and type(Event.new) == "function"
+                            and UIManager and type(UIManager.broadcastEvent) == "function" then
+                            local ok_restart = pcall(function()
+                                UIManager:broadcastEvent(Event:new("Restart"))
+                            end)
+                            if ok_restart then
+                                return
+                            end
+                        end
+                        UIManager:show(InfoMessage:new{
+                            text = _("Please restart KOReader to finish updating."),
+                            timeout = 5,
+                        })
+                    end,
+                })
+            else
+                UIManager:show(InfoMessage:new{
+                    text = _("Please restart KOReader to finish updating."),
+                    timeout = 5,
+                })
+            end
+        end
+
+        ret_ok = true
+        ret_val = {
+            version = target_version,
+            files_updated = #staged,
+        }
+    end)
+
+    self._update_in_progress = false
+
+    if not ok_run then
+        return fail(tostring(run_err))
+    end
+    return ret_ok, ret_val
+end
+
+function SpineSync:checkForPluginUpdate(opts)
+    opts = opts or {}
+    local interactive = opts.interactive == true
+
+    if not self:isConfigured() or not self:isOnline() then
+        if interactive then
+            local msg = not self:isOnline()
+                and _("Wi-Fi is off. Connect to Wi-Fi to check for updates.")
+                or _("Please configure Server URL, Username, and Sync Password first.")
+            UIManager:show(InfoMessage:new{
+                text = msg,
+                timeout = 4,
+            })
+        end
+        return false, not self:isOnline() and "offline" or "not_configured"
+    end
+
+    if not interactive and opts.respect_interval == true and not self:isPassiveUpdateCheckDue() then
+        return true, { skipped = true, reason = "debounced" }
+    end
+
+    local url = self:getServerURL() .. "/api/v1/koreader/plugin/version"
+    local status, resp, err = self:httpRequest("GET", url, nil, opts.timeout or 10)
+
+    if err then
+        if interactive then
+            UIManager:show(InfoMessage:new{
+                text = _("Update check failed: ") .. tostring(err),
+                timeout = 4,
+            })
+        else
+            logger.dbg("SpineSync: passive update check failed:", err)
+        end
+        return false, err
+    end
+
+    if status == 404 then
+        if self.state then
+            self.state:saveSetting("last_update_check_ts", os.time())
+            self.state:flush()
+        end
+        if interactive then
+            UIManager:show(InfoMessage:new{
+                text = _("This Spine server does not support plugin updates yet."),
+                timeout = 4,
+            })
+        end
+        return false, "unsupported"
+    end
+
+    if status ~= 200 or type(resp) ~= "table" or type(resp.version) ~= "string" or trim(resp.version) == "" then
+        if interactive then
+            UIManager:show(InfoMessage:new{
+                text = _("Update check failed (HTTP ") .. tostring(status) .. ").",
+                timeout = 4,
+            })
+        end
+        return false, "HTTP " .. tostring(status)
+    end
+
+    local remote_version = trim(resp.version)
+    if self.state then
+        self.state:saveSetting("last_update_check_ts", os.time())
+        self.state:flush()
+    end
+
+    if compareVersions(PLUGIN_VERSION, remote_version) >= 0 then
+        if interactive then
+            UIManager:show(InfoMessage:new{
+                text = string.format(_("Spine plugin is up to date (v%s)."), PLUGIN_VERSION),
+                timeout = 4,
+            })
+        end
+        return true, { update_available = false, version = remote_version }
+    end
+
+    if interactive then
+        if ConfirmBox then
+            UIManager:show(ConfirmBox:new{
+                text = string.format(
+                    _("Spine plugin update available: v%s → v%s.\nDownload and install now?"),
+                    PLUGIN_VERSION,
+                    remote_version
+                ),
+                ok_text = _("Update"),
+                cancel_text = _("Cancel"),
+                ok_callback = function()
+                    self:installPluginUpdate(resp, { interactive = true })
+                end,
+            })
+        else
+            UIManager:show(InfoMessage:new{
+                text = string.format(_("Spine plugin v%s available."), remote_version),
+                timeout = 5,
+            })
+        end
+        return true, { update_available = true, version = remote_version, manifest = resp }
+    end
+
+    local last_notified = self.state and self.state:readSetting("last_notified_update_version") or ""
+    if last_notified ~= remote_version then
+        if self.state then
+            self.state:saveSetting("last_notified_update_version", remote_version)
+            self.state:flush()
+        end
+        UIManager:show(InfoMessage:new{
+            text = string.format(
+                _("Spine plugin v%s available (Tools → Spine Sync → Check for plugin update)"),
+                remote_version
+            ),
+            timeout = 5,
+        })
+        return true, { update_available = true, version = remote_version, notified = true }
+    end
+
+    return true, { update_available = true, version = remote_version, notified = false }
+end
+
 -- Reading Sessions Sync
 
 function SpineSync:getSentSessionsMap()
@@ -4304,7 +4857,7 @@ function SpineSync:onNetworkConnected()
     if not self:isConfigured() then
         return
     end
-    if not self:isAutoSyncEnabled() and not self:isAutoSyncShelfEnabled() then
+    if not self:isAutoSyncEnabled() and not self:isAutoSyncShelfEnabled() and not self:isPassiveUpdateCheckDue() then
         return
     end
     if self._pending_net_task then
@@ -4329,6 +4882,13 @@ function SpineSync:onNetworkConnected()
             self:syncShelfToDevice({
                 interactive = false,
                 debounce = SHELF_SYNC_CONNECT_DEBOUNCE_SECONDS,
+            })
+        end
+        if self:isOnline() and self:isPassiveUpdateCheckDue() then
+            self:checkForPluginUpdate({
+                interactive = false,
+                respect_interval = true,
+                timeout = 8,
             })
         end
     end

@@ -1,6 +1,6 @@
 # Spine Sync for KOReader (`spine.koplugin`)
 
-All-in-one, zero-config KOReader plugin for [Spine](https://github.com/abs3ntdev/spine): reading progress, two-way highlights & bookmarks, reading sessions, automatic shelf downloads, direct in-plugin library browsing, OPDS catalog auto-registration, and background sync for in-progress books.
+All-in-one, zero-config KOReader plugin for [Spine](https://github.com/abs3ntdev/spine): reading progress, two-way highlights & bookmarks, reading sessions, automatic shelf downloads, direct in-plugin library browsing, OPDS catalog auto-registration, background sync for in-progress books, and brick-proof over-the-air (OTA) self-updates.
 
 ## Features
 
@@ -15,6 +15,7 @@ All-in-one, zero-config KOReader plugin for [Spine](https://github.com/abs3ntdev
 - **Battery-Friendly Wi-Fi Behavior**:
   - Passive pulls and shelf auto-sync only run when Wi-Fi is **already on** (never turns Wi-Fi on, never downloads EPUBs on sleep).
   - Optional **Enable Wi-Fi to sync before sleep** (off by default, opt-in) briefly turns Wi-Fi on before suspending to push progress, highlights/bookmarks, and reading sessions, then turns Wi-Fi back off.
+- **Over-the-Air (OTA) Plugin Self-Updates (v0.4.0+)**: Update `spine.koplugin` directly over Wi-Fi from your Spine server via **Tools → Spine Sync → Check for plugin update** without needing USB. When Wi-Fi is already connected, Spine also performs a passive check at most once every 24 hours and shows a single non-intrusive notice per new version (never turns Wi-Fi on, never runs on sleep). Every downloaded file is staged to `.update.tmp`, verified for exact size, SHA-256 checksum (via KOReader's `ffi/sha2`), Lua syntax (`loadfile()`), and valid `_meta.lua` metadata before atomically swapping live files with automatic `.bak` rollback on error. Local configuration files (`config.lua`, `spine_config.lua`, `spine_sync.lua`, `spine_sync_state.lua`) are never overwritten.
 - **Pre-Configured Download**: When downloaded from Spine, `spine_config.lua` is bundled with your server URL, OPDS URL, username, and optional sync password so setup takes seconds.
 
 ## Installation
@@ -48,6 +49,7 @@ All-in-one, zero-config KOReader plugin for [Spine](https://github.com/abs3ntdev
 - **Configure Spine account**: Set Server URL, Username, Sync Password (stored locally as an MD5 hash), and optional OPDS URL.
 - **Add/update Spine OPDS catalog**: Manually add or update the `"Spine"` entry in KOReader's OPDS server list.
 - **Test connection**: Verify server reachability and credentials.
+- **Check for plugin update (v0.4.0)**: Check your Spine server for a newer version of `spine.koplugin`, stage and verify all plugin files (size, SHA-256, Lua syntax), atomically install the update, and prompt to restart KOReader.
 - **Status & diagnostics**: View plugin version, connection state, sync shelf, download folder, and local book index summary.
 
 ## Privacy & Storage

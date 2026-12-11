@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
@@ -1041,6 +1042,8 @@ func TestEndToEndPostgres18(t *testing.T) {
 			"/api/v1/koreader/shelves/kobo",
 			"/api/v1/koreader/books",
 			"/api/v1/koreader/books/" + uploadedDetail.Book.ID.String() + "/download",
+			"/api/v1/koreader/plugin/version",
+			"/api/v1/koreader/plugin/files/main.lua",
 		} {
 			uResp := doReq(t, http.DefaultClient, http.MethodGet, ts.URL+unauthPath, nil, nil)
 			uResp.Body.Close()
@@ -1241,6 +1244,68 @@ func TestEndToEndPostgres18(t *testing.T) {
 		missingBookResp := doReq(t, http.DefaultClient, http.MethodGet, ts.URL+"/api/v1/koreader/books/"+uuid.NewString()+"/download", nil, aliceHeaders)
 		missingBookResp.Body.Close()
 		assertStatus(t, missingBookResp, http.StatusNotFound)
+
+		// Device-authenticated OTA plugin version manifest & file downloads.
+		verResp := doReq(t, http.DefaultClient, http.MethodGet, ts.URL+"/api/v1/koreader/plugin/version", nil, aliceHeaders)
+		defer verResp.Body.Close()
+		assertStatus(t, verResp, http.StatusOK)
+
+		var verOut struct {
+			Version string `json:"version"`
+			Files   []struct {
+				Name   string `json:"name"`
+				Size   int    `json:"size"`
+				SHA256 string `json:"sha256"`
+			} `json:"files"`
+		}
+		decodeJSON(t, verResp.Body, &verOut)
+		if verOut.Version == "" {
+			t.Fatalf("expected non-empty plugin version")
+		}
+		if len(verOut.Files) != 3 {
+			t.Fatalf("expected 3 updatable plugin files, got %d: %+v", len(verOut.Files), verOut.Files)
+		}
+		wantPluginFiles := map[string]struct {
+			size   int
+			sha256 string
+		}{}
+		for _, f := range verOut.Files {
+			wantPluginFiles[f.Name] = struct {
+				size   int
+				sha256 string
+			}{size: f.Size, sha256: f.SHA256}
+		}
+		for _, name := range []string{"_meta.lua", "main.lua", "README.md"} {
+			entry, ok := wantPluginFiles[name]
+			if !ok {
+				t.Fatalf("plugin version manifest missing %q: %+v", name, verOut.Files)
+			}
+			if entry.size <= 0 || len(entry.sha256) != 64 {
+				t.Fatalf("invalid plugin manifest entry for %q: %+v", name, entry)
+			}
+		}
+
+		// GET /api/v1/koreader/plugin/files/main.lua matches X-Content-SHA256 and manifest.
+		mainFileResp := doReq(t, http.DefaultClient, http.MethodGet, ts.URL+"/api/v1/koreader/plugin/files/main.lua", nil, aliceHeaders)
+		defer mainFileResp.Body.Close()
+		assertStatus(t, mainFileResp, http.StatusOK)
+		mainBytes, err := io.ReadAll(mainFileResp.Body)
+		if err != nil {
+			t.Fatalf("read plugin main.lua: %v", err)
+		}
+		mainSum := sha256.Sum256(mainBytes)
+		mainSHA256 := hex.EncodeToString(mainSum[:])
+		if hdrHash := mainFileResp.Header.Get("X-Content-SHA256"); hdrHash != mainSHA256 {
+			t.Fatalf("X-Content-SHA256 = %q, want body SHA-256 %q", hdrHash, mainSHA256)
+		}
+		if manifestMain := wantPluginFiles["main.lua"]; mainSHA256 != manifestMain.sha256 || len(mainBytes) != manifestMain.size {
+			t.Fatalf("main.lua (%d bytes, %q) does not match manifest (%d bytes, %q)", len(mainBytes), mainSHA256, manifestMain.size, manifestMain.sha256)
+		}
+
+		// GET /api/v1/koreader/plugin/files/config.lua must return 404.
+		cfgFileResp := doReq(t, http.DefaultClient, http.MethodGet, ts.URL+"/api/v1/koreader/plugin/files/config.lua", nil, aliceHeaders)
+		cfgFileResp.Body.Close()
+		assertStatus(t, cfgFileResp, http.StatusNotFound)
 	})
 }
 

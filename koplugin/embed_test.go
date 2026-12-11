@@ -3,7 +3,10 @@ package koplugin
 import (
 	"archive/zip"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -138,6 +141,89 @@ func TestBuildZip_LuaEscaping(t *testing.T) {
 	lines := strings.Split(strings.TrimSpace(cfg), "\n")
 	if len(lines) != 7 {
 		t.Errorf("expected exactly 7 lines in spine_config.lua (no raw newlines in values), got %d:\n%s", len(lines), cfg)
+	}
+}
+
+func TestPluginVersion(t *testing.T) {
+	v := PluginVersion()
+	if v == "" {
+		t.Fatalf("PluginVersion() returned empty string")
+	}
+	semverRe := regexp.MustCompile(`^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$`)
+	if !semverRe.MatchString(v) {
+		t.Fatalf("PluginVersion() = %q, want valid semver", v)
+	}
+}
+
+func TestPluginFiles(t *testing.T) {
+	files, err := PluginFiles()
+	if err != nil {
+		t.Fatalf("PluginFiles() failed: %v", err)
+	}
+
+	wantOrder := []string{"_meta.lua", "main.lua", "README.md"}
+	if len(files) != len(wantOrder) {
+		t.Fatalf("PluginFiles() returned %d files, want %d", len(files), len(wantOrder))
+	}
+
+	hex64Re := regexp.MustCompile(`^[0-9a-f]{64}$`)
+	for i, f := range files {
+		if f.Name != wantOrder[i] {
+			t.Errorf("files[%d].Name = %q, want %q", i, f.Name, wantOrder[i])
+		}
+		if f.Name == "config.lua" || f.Name == "spine_config.lua" {
+			t.Fatalf("PluginFiles() must never include config file %q", f.Name)
+		}
+		if f.Size <= 0 || f.Size != len(f.Content) {
+			t.Errorf("files[%d] (%s): Size=%d, len(Content)=%d", i, f.Name, f.Size, len(f.Content))
+		}
+		if !hex64Re.MatchString(f.SHA256) {
+			t.Errorf("files[%d] (%s): SHA256=%q is not valid 64-char lowercase hex", i, f.Name, f.SHA256)
+		}
+		sum := sha256.Sum256(f.Content)
+		if got := hex.EncodeToString(sum[:]); got != f.SHA256 {
+			t.Errorf("files[%d] (%s): SHA256=%q does not match content hash %q", i, f.Name, f.SHA256, got)
+		}
+	}
+}
+
+func TestPluginFileByName(t *testing.T) {
+	for _, allowed := range []string{"_meta.lua", "main.lua", "README.md"} {
+		t.Run("accepts_"+allowed, func(t *testing.T) {
+			f, ok := PluginFileByName(allowed)
+			if !ok || f == nil {
+				t.Fatalf("PluginFileByName(%q) = (%v, %v), want non-nil, true", allowed, f, ok)
+			}
+			if f.Name != allowed {
+				t.Errorf("Name = %q, want %q", f.Name, allowed)
+			}
+			if f.Size <= 0 || f.Size != len(f.Content) {
+				t.Errorf("Size=%d, len(Content)=%d", f.Size, len(f.Content))
+			}
+			sum := sha256.Sum256(f.Content)
+			if got := hex.EncodeToString(sum[:]); got != f.SHA256 {
+				t.Errorf("SHA256=%q, want %q", f.SHA256, got)
+			}
+		})
+	}
+
+	rejected := []string{
+		"",
+		"config.lua",
+		"spine_config.lua",
+		"../embed.go",
+		"..\\embed.go",
+		"spine.koplugin/main.lua",
+		"/main.lua",
+		"unknown.lua",
+	}
+	for _, name := range rejected {
+		t.Run("rejects_"+name, func(t *testing.T) {
+			f, ok := PluginFileByName(name)
+			if ok || f != nil {
+				t.Fatalf("PluginFileByName(%q) = (%+v, %v), want (nil, false)", name, f, ok)
+			}
+		})
 	}
 }
 

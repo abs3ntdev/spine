@@ -3,10 +3,13 @@ package koplugin
 import (
 	"archive/zip"
 	"bytes"
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"fmt"
 	"io/fs"
 	"path"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -18,6 +21,83 @@ const (
 	pluginDirName  = "spine.koplugin"
 	configFileName = "spine.koplugin/spine_config.lua"
 )
+
+// PluginFile describes an updatable file embedded in spine.koplugin.
+type PluginFile struct {
+	Name    string `json:"name"`
+	Size    int    `json:"size"`
+	SHA256  string `json:"sha256"`
+	Content []byte `json:"-"`
+}
+
+// updatablePluginFiles is the strict whitelist of files served over OTA updates.
+// User configuration files (config.lua / spine_config.lua) must never be listed.
+var updatablePluginFiles = []string{"_meta.lua", "main.lua", "README.md"}
+
+var metaVersionRe = regexp.MustCompile(`version\s*=\s*"([^"]+)"`)
+
+// PluginVersion parses and returns the version string from embedded spine.koplugin/_meta.lua.
+func PluginVersion() string {
+	data, err := fs.ReadFile(PluginFS, path.Join(pluginDirName, "_meta.lua"))
+	if err != nil {
+		return ""
+	}
+	matches := metaVersionRe.FindSubmatch(data)
+	if len(matches) < 2 {
+		return ""
+	}
+	return strings.TrimSpace(string(matches[1]))
+}
+
+// PluginFiles returns the whitelisted embedded plugin files with sizes and SHA-256 digests.
+func PluginFiles() ([]PluginFile, error) {
+	files := make([]PluginFile, 0, len(updatablePluginFiles))
+	for _, name := range updatablePluginFiles {
+		data, err := fs.ReadFile(PluginFS, path.Join(pluginDirName, name))
+		if err != nil {
+			return nil, fmt.Errorf("read embedded plugin file %s: %w", name, err)
+		}
+		sum := sha256.Sum256(data)
+		files = append(files, PluginFile{
+			Name:    name,
+			Size:    len(data),
+			SHA256:  hex.EncodeToString(sum[:]),
+			Content: data,
+		})
+	}
+	return files, nil
+}
+
+// PluginFileByName looks up an embedded plugin file by exact whitelisted name.
+// Any path separators, traversal segments, config files, or unknown names are rejected.
+func PluginFileByName(name string) (*PluginFile, bool) {
+	if !isUpdatablePluginFile(name) {
+		return nil, false
+	}
+	data, err := fs.ReadFile(PluginFS, path.Join(pluginDirName, name))
+	if err != nil {
+		return nil, false
+	}
+	sum := sha256.Sum256(data)
+	return &PluginFile{
+		Name:    name,
+		Size:    len(data),
+		SHA256:  hex.EncodeToString(sum[:]),
+		Content: data,
+	}, true
+}
+
+func isUpdatablePluginFile(name string) bool {
+	if name == "" || strings.ContainsAny(name, `/\`) || strings.Contains(name, "..") {
+		return false
+	}
+	for _, allowed := range updatablePluginFiles {
+		if name == allowed {
+			return true
+		}
+	}
+	return false
+}
 
 // BuildZip builds an in-memory zip archive containing the embedded
 // spine.koplugin files plus a dynamically generated spine_config.lua seeded

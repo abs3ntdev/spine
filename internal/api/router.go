@@ -109,6 +109,8 @@ func (s *Server) Router() chi.Router {
 				r.Get("/koreader/shelves/{slug}", s.handleKOReaderGetShelf)
 				r.Get("/koreader/books", s.handleKOReaderListBooks)
 				r.Get("/koreader/books/{id}/download", s.handleKOReaderDownloadBook)
+				r.Get("/koreader/plugin/version", s.handleKOReaderPluginVersion)
+				r.Get("/koreader/plugin/files/{name}", s.handleKOReaderPluginFile)
 			})
 		}
 
