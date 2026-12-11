@@ -95,17 +95,23 @@ func TestSyncState(t *testing.T) {
 		return id
 	}
 
-	for _, action := range []string{"manual", "bulk", "import"} {
+	for _, action := range []string{"manual", "manual reading", "bulk", "import"} {
 		t.Run(action, func(t *testing.T) {
 			id := book(t, action)
 			exec(t, `INSERT INTO reading_progress (user_id,book_id,progress_locator,position_json,
 				spine_index,char_offset,true_percentage,chapter_title,context_snippet,device_id)
 				VALUES ($1,$2,'old','{"xpath":"old"}',1,23,0.7,'title','snippet','tablet')`, user.ID, id)
-			device := "web"
+			device, status := "web", "finished"
 			var resp *httptest.ResponseRecorder
 			switch action {
 			case "manual":
 				resp = request("POST", "/api/v1/books/"+id.String()+"/progress", map[string]any{"percentage": 1})
+			case "manual reading":
+				status = "reading"
+				exec(t, `UPDATE reading_progress SET status='reading', percentage=0.7 WHERE book_id=$1`, id)
+				resp = request("POST", "/api/v1/books/"+id.String()+"/progress", map[string]any{
+					"status": status, "percentage": 0.25,
+				})
 			case "bulk":
 				resp = request("POST", "/api/v1/books/bulk", map[string]any{
 					"action": "set_status", "status": "finished", "book_ids": []uuid.UUID{id, id, uuid.New()},
@@ -122,8 +128,8 @@ func TestSyncState(t *testing.T) {
 			var cleared bool
 			err := pool.QueryRow(ctx, `SELECT progress_locator='' AND position_json IS NULL
 				AND spine_index IS NULL AND char_offset IS NULL AND true_percentage IS NULL
-				AND chapter_title='' AND context_snippet='' AND status='finished' AND device_id=$2
-				FROM reading_progress WHERE book_id=$1`, id, device).Scan(&cleared)
+				AND chapter_title='' AND context_snippet='' AND status=$3 AND device_id=$2
+				FROM reading_progress WHERE book_id=$1`, id, device, status).Scan(&cleared)
 			require.NoError(t, err)
 			require.True(t, cleared)
 		})
@@ -131,26 +137,49 @@ func TestSyncState(t *testing.T) {
 
 	t.Run("bulk reading", func(t *testing.T) {
 		id := book(t, "restart")
-		exec(t, `INSERT INTO reading_progress(user_id,book_id,percentage,status,finished_at)
-			VALUES ($1,$2,1,'finished',now())`, user.ID, id)
+		high, low := book(t, "near-end"), book(t, "first-page")
+		exec(t, `INSERT INTO reading_progress(user_id,book_id,percentage,status,started_at,finished_at,
+			progress_locator,position_json,device,device_id,spine_index,char_offset,
+			true_percentage,chapter_title,context_snippet)
+			SELECT $1, book_id, pct, status, now(), CASE WHEN status='finished' THEN now() END,
+			       '/p','{"xpath":"/p"}','Kobo','tablet',1,23,0.7,'title','snippet'
+			FROM (VALUES ($2::uuid,0.96,'finished'), ($3::uuid,0.96,'reading'), ($4::uuid,0.005,'reading'))
+			AS books(book_id,pct,status)`, user.ID, id, high, low)
+		position := func(bookID uuid.UUID) string {
+			t.Helper()
+			var state string
+			err := pool.QueryRow(ctx, `SELECT (to_jsonb(rp) - 'updated_at')::text
+				FROM reading_progress rp WHERE user_id=$1 AND book_id=$2`, user.ID, bookID).Scan(&state)
+			require.NoError(t, err)
+			return state
+		}
+		beforeHigh, beforeLow := position(high), position(low)
 		resp := request("POST", "/api/v1/books/bulk", map[string]any{
-			"action": "set_status", "status": "reading", "book_ids": []uuid.UUID{id, id},
+			"action": "set_status", "status": "reading", "book_ids": []uuid.UUID{id, id, high, low},
 		})
 		require.Equal(t, 200, resp.Code, resp.Body.String())
+		require.JSONEq(t, `{"affected":3}`, resp.Body.String())
+		require.JSONEq(t, beforeHigh, position(high))
+		require.JSONEq(t, beforeLow, position(low))
 		var pct float64
 		err := pool.QueryRow(ctx, `SELECT percentage FROM reading_progress
-			WHERE book_id=$1 AND status='reading' AND finished_at IS NULL`, id).Scan(&pct)
+			WHERE book_id=$1 AND status='reading' AND finished_at IS NULL AND device_id='web'
+			AND progress_locator='' AND position_json IS NULL AND spine_index IS NULL AND char_offset IS NULL
+			AND true_percentage IS NULL AND chapter_title='' AND context_snippet=''`, id).Scan(&pct)
 		require.NoError(t, err)
-		require.Greater(t, pct, 0.01)
-		require.Less(t, pct, 0.95)
-		var events, pushes int
-		err = pool.QueryRow(ctx, `SELECT
-			(SELECT count(*) FROM progress_events WHERE book_id=$1 AND accepted AND percentage=$2),
-			(SELECT count(*) FROM river_job WHERE kind='push_hardcover_progress'
-			 AND (args->>'book_id')::uuid=$1 AND (args->>'percentage')::float8=$2)`, id, pct).Scan(&events, &pushes)
-		require.NoError(t, err)
-		require.Equal(t, 1, events)
-		require.Equal(t, 1, pushes)
+		require.Equal(t, 0.05, pct)
+		for _, bookID := range []uuid.UUID{id, high, low} {
+			var events, pushes int
+			err = pool.QueryRow(ctx, `SELECT
+				(SELECT count(*) FROM progress_events e WHERE e.book_id=rp.book_id AND e.accepted
+				 AND e.percentage=rp.percentage AND e.progress_locator=rp.progress_locator),
+				(SELECT count(*) FROM river_job WHERE kind='push_hardcover_progress'
+				 AND (args->>'book_id')::uuid=rp.book_id AND (args->>'percentage')::float8=rp.percentage)
+				FROM reading_progress rp WHERE book_id=$1`, bookID).Scan(&events, &pushes)
+			require.NoError(t, err)
+			require.Equal(t, 1, events)
+			require.Equal(t, 1, pushes)
+		}
 	})
 
 	// Hold the first request after its write but before commit. Wait for actual

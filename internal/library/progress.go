@@ -83,14 +83,15 @@ func (s *Service) setWebProgress(
 		        CASE WHEN $3 = 'finished' THEN now() END, clock_timestamp()
 		 FROM books WHERE id = ANY($2) ORDER BY id FOR NO KEY UPDATE
 		 ON CONFLICT (user_id, book_id) DO UPDATE SET
-		     percentage = CASE WHEN $4 IS NULL AND $3 = 'reading'
-		                       AND reading_progress.percentage > 0.01 AND reading_progress.percentage < 0.95
-		                      THEN reading_progress.percentage ELSE EXCLUDED.percentage END,
-		     progress_locator = '', position_json = NULL,
-		     spine_index = NULL, char_offset = NULL, true_percentage = NULL,
-		     chapter_title = '', context_snippet = '',
-		     device = EXCLUDED.device,
-		     device_id = EXCLUDED.device_id,
+		     -- Device percentages can disagree with canonical status. Keep the entire
+		     -- position only when reapplying Reading without an explicit percentage.
+		     (percentage, progress_locator, position_json, device, device_id,
+		      spine_index, char_offset, true_percentage, chapter_title, context_snippet) = (
+		         SELECT p.percentage, p.progress_locator, p.position_json, p.device, p.device_id,
+		                p.spine_index, p.char_offset, p.true_percentage, p.chapter_title, p.context_snippet
+		         FROM (SELECT (CASE WHEN $4 IS NULL AND $3 = 'reading' AND reading_progress.status = 'reading'
+		                            THEN reading_progress ELSE EXCLUDED END).*) AS p
+		     ),
 		     status = EXCLUDED.status,
 		     started_at = CASE
 		         WHEN EXCLUDED.status = 'unread' THEN NULL
@@ -107,7 +108,7 @@ func (s *Service) setWebProgress(
 		), logged AS (
 		 INSERT INTO progress_events (user_id, book_id, document_hash, device, device_id,
 		                              percentage, progress_locator, accepted, reject_reason)
-		 SELECT user_id, book_id, 'manual', device, device_id, percentage, '', TRUE, '' FROM changed
+		 SELECT user_id, book_id, 'manual', device, device_id, percentage, progress_locator, TRUE, '' FROM changed
 		) SELECT * FROM changed`, userID, bookIDs, status, percentage)
 	if err != nil {
 		return nil, fmt.Errorf("set web progress: %w", err)
