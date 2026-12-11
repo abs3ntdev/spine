@@ -104,6 +104,8 @@ type SeriesSummary struct {
 
 // ImportParams configures importing an EPUB file into the managed library.
 type ImportParams struct {
+	DownloadID         *uuid.UUID // When set, record the original SourcePath in the book transaction.
+	HardcoverID        *int64
 	SourcePath         string
 	OriginalFilename   string
 	UploadedBy         *uuid.UUID
@@ -433,12 +435,11 @@ func (s *Service) ImportEPUB(ctx context.Context, p ImportParams) (*model.BookDe
 		return nil, fmt.Errorf("compute source partial md5: %w", err)
 	}
 
-	var checkHCID *int64
-	if p.HardcoverBook != nil && p.HardcoverBook.ID > 0 {
-		id := p.HardcoverBook.ID
-		checkHCID = &id
+	hardcoverID := p.HardcoverID
+	if hardcoverID == nil && p.HardcoverBook != nil && p.HardcoverBook.ID > 0 {
+		hardcoverID = &p.HardcoverBook.ID
 	}
-	if dupErr, err := s.findDuplicateBook(ctx, rawSHA256, rawPartialMD5, checkHCID); err != nil {
+	if dupErr, err := s.findDuplicateBook(ctx, rawSHA256, rawPartialMD5, hardcoverID); err != nil {
 		return nil, err
 	} else if dupErr != nil {
 		return nil, dupErr
@@ -455,7 +456,6 @@ func (s *Service) ImportEPUB(ctx context.Context, p ImportParams) (*model.BookDe
 		publishedYear      = p.PublishedYear
 		pageCount          = p.PageCount
 		tags               = p.Tags
-		hardcoverID        *int64
 		hardcoverEditionID = p.HardcoverEditionID
 		coverData          []byte
 		coverMIME          string
@@ -463,8 +463,6 @@ func (s *Service) ImportEPUB(ctx context.Context, p ImportParams) (*model.BookDe
 
 	if p.HardcoverBook != nil {
 		hc := p.HardcoverBook
-		idCopy := hc.ID
-		hardcoverID = &idCopy
 		if hardcoverEditionID == nil && hc.DefaultEditionID != nil {
 			edCopy := *hc.DefaultEditionID
 			hardcoverEditionID = &edCopy
@@ -706,6 +704,14 @@ func (s *Service) ImportEPUB(ctx context.Context, p ImportParams) (*model.BookDe
 			return nil, fmt.Errorf("add imported book to shelf: %w", err)
 		}
 		shelfIDs = append(shelfIDs, *p.ShelfID)
+	}
+
+	if p.DownloadID != nil {
+		_, err := tx.Exec(ctx, `INSERT INTO download_imports (download_id, candidate_path, book_id)
+			VALUES ($1, $2, $3)`, *p.DownloadID, p.SourcePath, book.ID)
+		if err != nil {
+			return nil, fmt.Errorf("record download import: %w", err)
+		}
 	}
 
 	if err := change.commit(ctx, tx); err != nil {

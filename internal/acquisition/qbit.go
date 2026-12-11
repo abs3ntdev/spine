@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/abs3ntdev/spine/internal/config"
+	"github.com/google/uuid"
 	"resty.dev/v3"
 )
 
@@ -22,7 +23,11 @@ const qbitTimeout = 20 * time.Second
 var (
 	ErrQBitNotConfigured = errors.New("qbittorrent is not configured")
 	ErrTorrentNotFound   = errors.New("torrent not found")
+	ErrTorrentMismatch   = errors.New("ambiguous or mismatched qBittorrent identity")
+	ErrSubmissionUnknown = errors.New("torrent submission outcome unknown")
 )
+
+func DownloadTag(id uuid.UUID) string { return "spine-" + id.String() }
 
 // TorrentInfo holds metadata returned by qBittorrent's /api/v2/torrents/info endpoint.
 type TorrentInfo struct {
@@ -33,6 +38,7 @@ type TorrentInfo struct {
 	ContentPath string  `json:"content_path"`
 	SavePath    string  `json:"save_path"`
 	Category    string  `json:"category"`
+	Tags        *string `json:"tags"`
 }
 
 // QBitClient interacts with qBittorrent's WebUI v2 API using either stateless
@@ -150,7 +156,7 @@ func (q *QBitClient) AddTorrentFile(ctx context.Context, filename string, data [
 		if len(form) > 0 {
 			req.SetMultipartFormData(form)
 		}
-		return req.Post(q.baseURL + "/api/v2/torrents/add")
+		return q.submit(req)
 	})
 	if err != nil {
 		return fmt.Errorf("qbittorrent add torrent file: %w", err)
@@ -191,10 +197,10 @@ func (q *QBitClient) AddURL(ctx context.Context, downloadURL, category, tag stri
 	}
 
 	resp, err := q.doAuth(ctx, func() (*resty.Response, error) {
-		return q.http.R().
+		req := q.http.R().
 			SetContext(ctx).
-			SetMultipartFormData(form).
-			Post(q.baseURL + "/api/v2/torrents/add")
+			SetMultipartFormData(form)
+		return q.submit(req)
 	})
 	if err != nil {
 		return fmt.Errorf("qbittorrent add torrent: %w", err)
@@ -206,6 +212,16 @@ func (q *QBitClient) AddURL(ctx context.Context, downloadURL, category, tag stri
 		return errors.New("qbittorrent rejected torrent URL")
 	}
 	return nil
+}
+
+// A lost response does not mean the torrent was rejected. Keep transport
+// failures distinct from an explicit rejection or a failure before submission.
+func (q *QBitClient) submit(req *resty.Request) (*resty.Response, error) {
+	resp, err := req.Post(q.baseURL + "/api/v2/torrents/add")
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrSubmissionUnknown, err)
+	}
+	return resp, nil
 }
 
 // ListByTag fetches torrents matching the given tag from /api/v2/torrents/info.
@@ -233,7 +249,22 @@ func (q *QBitClient) ListByTag(ctx context.Context, tag string) ([]TorrentInfo, 
 	if err := json.Unmarshal(resp.Bytes(), &list); err != nil {
 		return nil, fmt.Errorf("decode qbittorrent torrents info: %w", err)
 	}
+	// Some versions omit tags. If supplied, verify the filter was honored.
+	for _, torrent := range list {
+		if t != "" && torrent.Tags != nil && !hasTag(*torrent.Tags, t) {
+			return nil, ErrTorrentMismatch
+		}
+	}
 	return list, nil
+}
+
+func hasTag(tags, want string) bool {
+	for tag := range strings.SplitSeq(tags, ",") {
+		if strings.TrimSpace(tag) == want {
+			return true
+		}
+	}
+	return false
 }
 
 // GetByHash fetches a single torrent by infohash from /api/v2/torrents/info?hashes=<hash>.
@@ -265,6 +296,9 @@ func (q *QBitClient) GetByHash(ctx context.Context, hash string) (*TorrentInfo, 
 	}
 	if len(list) == 0 {
 		return nil, ErrTorrentNotFound
+	}
+	if len(list) != 1 || !strings.EqualFold(list[0].Hash, h) {
+		return nil, ErrTorrentMismatch
 	}
 	return &list[0], nil
 }

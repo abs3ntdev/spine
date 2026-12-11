@@ -158,6 +158,12 @@ func DiscoverEPUBs(localPath, extractTempDir string) ([]model.CandidateFile, err
 	return others, nil
 }
 
+// SupportedEPUB checks both the discovery record and the actual path suffix.
+func SupportedEPUB(candidate model.CandidateFile) bool {
+	_, supported := classifyEbookFilename(filepath.Base(candidate.Path))
+	return supported && (candidate.Format == "epub" || candidate.Format == "kepub")
+}
+
 func classifyEbookFilename(name string) (format string, isEPUB bool) {
 	lower := strings.ToLower(strings.TrimSpace(name))
 	switch {
