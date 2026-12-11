@@ -131,7 +131,7 @@ func (h *Handler) handleGetClippings(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			if !domLoaded {
-				dom = h.loadBookDOM(ctx, bookID)
+				dom = h.loadBookDOM(ctx, h.pool, bookID)
 				domLoaded = true
 			}
 			if dom == nil {
@@ -223,31 +223,24 @@ func (h *Handler) handlePutClippings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
-	bookID, found, err := h.resolveBookID(ctx, doc)
+	tx, bookID, found, err := h.beginDocumentWrite(ctx, doc)
 	if err != nil {
 		h.log.Error("resolve book for put clippings", "document", doc, "error", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
 		return
 	}
 
+	defer tx.Rollback(ctx) //nolint:errcheck
 	var bookIDPtr *uuid.UUID
 	var dom *epub.BookDOM
 	if found {
 		idCopy := bookID
 		bookIDPtr = &idCopy
-		dom = h.loadBookDOM(ctx, bookID)
+		dom = h.loadBookDOM(ctx, tx, bookID)
 	}
 
 	docLower := strings.ToLower(doc)
 	now := time.Now().UTC()
-
-	tx, err := h.pool.Begin(ctx)
-	if err != nil {
-		h.log.Error("begin put clippings tx", "error", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
-		return
-	}
-	defer tx.Rollback(ctx) //nolint:errcheck
 
 	usedDT, err := collectUsedAnnotationDatetimes(ctx, tx, user.ID, bookIDPtr, docLower)
 	if err != nil {

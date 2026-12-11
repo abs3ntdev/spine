@@ -88,31 +88,24 @@ func (h *Handler) handleKOReaderSync(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
-	bookID, matched, err := h.resolveBookID(ctx, doc)
+	tx, bookID, matched, err := h.beginDocumentWrite(ctx, doc)
 	if err != nil {
 		h.log.Error("resolve book for koreader sync", "document", doc, "error", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
 		return
 	}
 
+	defer tx.Rollback(ctx) //nolint:errcheck
 	var bookIDPtr *uuid.UUID
 	var dom *epub.BookDOM
 	if matched {
 		idCopy := bookID
 		bookIDPtr = &idCopy
-		dom = h.loadBookDOM(ctx, bookID)
+		dom = h.loadBookDOM(ctx, tx, bookID)
 	}
 
 	docLower := strings.ToLower(doc)
 	now := time.Now().UTC()
-
-	tx, err := h.pool.Begin(ctx)
-	if err != nil {
-		h.log.Error("begin koreader sync tx", "error", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
-		return
-	}
-	defer tx.Rollback(ctx) //nolint:errcheck
 
 	// 1. Load existing annotations & merge incoming KOReader highlights.
 	existingAnns, err := loadAnnotationsTx(ctx, tx, user.ID, bookIDPtr, docLower)
