@@ -172,50 +172,31 @@ func (m *VisibleTextMap) Text(start, end int) string {
 // Find locates the unique occurrence of quote in the chapter with whitespace collapsed on both sides.
 // Returns ok=false if quote is empty, not found, or matches 2+ times.
 func (m *VisibleTextMap) Find(quote string) (start, end int, ok bool) {
-	target := CollapseWhitespace(quote)
-	if m == nil || target == "" || len(m.nodes) == 0 {
+	offsets, repeated := m.match(CollapseWhitespace(quote))
+	if repeated || len(offsets) == 0 {
 		return 0, 0, false
 	}
+	return offsets[0], offsets[len(offsets)-1] + 1, true
+}
 
-	chars := make([]rune, 0, m.Length)
-	offsets := make([]int, 0, m.Length)
-	lastSpace := true
-
-	for _, entry := range m.nodes {
-		i := 0
-		for _, r := range entry.node.Data {
-			space := unicode.IsSpace(r)
-			if space && lastSpace {
-				i++
-				continue
-			}
-			if space {
-				chars = append(chars, ' ')
-			} else {
-				chars = append(chars, r)
-			}
-			offsets = append(offsets, entry.start+i)
-			lastSpace = space
-			i++
-		}
+// match returns the source rune offsets of a normalized target. A repeated
+// match must not look like a miss when searching the rest of the book.
+func (m *VisibleTextMap) match(target string) (offsets []int, repeated bool) {
+	if m == nil || target == "" {
+		return nil, false
 	}
-
-	haystack := string(chars)
+	offsets = make([]int, 0, m.Length)
+	haystack := collapseWhitespace(m.Text(0, m.Length), &offsets)
 	byteIdx := strings.Index(haystack, target)
 	if byteIdx < 0 {
-		return 0, 0, false
+		return nil, false
 	}
-	_, firstRuneSize := utf8.DecodeRuneInString(haystack[byteIdx:])
-	if byteIdx+firstRuneSize <= len(haystack) && strings.Index(haystack[byteIdx+firstRuneSize:], target) >= 0 {
-		return 0, 0, false
+	if strings.LastIndex(haystack, target) != byteIdx {
+		return nil, true
 	}
-
 	startCp := utf8.RuneCountInString(haystack[:byteIdx])
 	endCp := startCp + utf8.RuneCountInString(target)
-	if startCp >= len(offsets) || endCp == 0 || endCp-1 >= len(offsets) {
-		return 0, 0, false
-	}
-	return offsets[startCp], offsets[endCp-1] + 1, true
+	return offsets[startCp:endCp], false
 }
 
 // SnippetAround returns a clean whitespace-collapsed context snippet (~2*radius chars, default ~80 chars)
@@ -234,39 +215,53 @@ func (m *VisibleTextMap) SnippetAround(offset int, radius int) string {
 		offset = m.Length
 	}
 
+	lo, hi := snippetBounds(offset, radius, m.Length)
+	return CollapseWhitespace(m.Text(lo, hi))
+}
+
+func snippetBounds(offset, radius, length int) (int, int) {
 	lo := offset - radius
 	hi := offset + radius
 	if lo < 0 {
-		hi = min(m.Length, hi+(-lo))
+		hi = min(length, hi+(-lo))
 		lo = 0
 	}
-	if hi > m.Length {
-		lo = max(0, lo-(hi-m.Length))
-		hi = m.Length
+	if hi > length {
+		lo = max(0, lo-(hi-length))
+		hi = length
 	}
-	return CollapseWhitespace(m.Text(lo, hi))
+	return lo, hi
 }
 
 // CollapseWhitespace replaces runs of Unicode whitespace with a single ASCII space and trims both ends.
 func CollapseWhitespace(s string) string {
+	return collapseWhitespace(s, nil)
+}
+
+func collapseWhitespace(s string, offsets *[]int) string {
 	var b strings.Builder
 	b.Grow(len(s))
-	inSpace := true // trim leading spaces
-	pendingSpace := false
+	space := -1
+	i := -1
 	for _, r := range s {
+		i++
 		if unicode.IsSpace(r) {
-			if !inSpace {
-				pendingSpace = true
-				inSpace = true
+			if b.Len() > 0 && space < 0 {
+				space = i
 			}
 			continue
 		}
-		if pendingSpace {
+		if space >= 0 {
 			b.WriteByte(' ')
-			pendingSpace = false
+			if offsets != nil {
+				*offsets = append(*offsets, space)
+			}
+			space = -1
 		}
 		b.WriteRune(r)
-		inSpace = false
+		if offsets != nil {
+			*offsets = append(*offsets, i)
+		}
 	}
 	return b.String()
 }

@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -552,10 +553,114 @@ func TestFindSnippetPosition(t *testing.T) {
 			t.Errorf("expected nil for absent snippet, got %+v", pos)
 		}
 		// "." appears in both chapter 0 (twice) and chapter 1 (once); "e" appears multiple times.
+		if pos := FindSnippetPosition(book, "."); pos != nil {
+			t.Errorf("matched once in one chapter but twice in another: %+v", pos)
+		}
 		if pos := FindSnippetPosition(book, "e"); pos != nil {
 			t.Errorf("expected nil for ambiguous snippet, got %+v", pos)
 		}
 	})
+}
+
+func TestReanchorProgress(t *testing.T) {
+	const text = "  Café 😀   green\t\tfields by the river. A fox jumps across a log and runs into the forest. The end.  "
+	book := func(body string) *BookDOM {
+		t.Helper()
+		file := filepath.Join(t.TempDir(), "edition.epub")
+		buildSyntheticEPUB(t, file, syntheticEPUBSpec{
+			chapters: map[string][]byte{"one.xhtml": []byte("<html><body>" + body + "</body></html>")},
+		})
+		dom, err := OpenBookDOM(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return dom
+	}
+	original := book("<p>" + text + "</p>")
+	identical := book("<p>" + text + "</p>")
+	shifted := book("<p>新😀!</p><p>" + text + "</p>")
+	for offset := 0; offset <= utf8.RuneCountInString(text); offset++ {
+		xp := fmt.Sprintf("/body/DocFragment[1]/body/p/text().%d", offset)
+		old := ResolveXPointerPosition(original, xp)
+		anchor := ProgressAnchor{Locator: xp, Snippet: old.ContextSnippet}
+		got := ReanchorProgress(original, identical, anchor)
+		if got == nil || got.XPath != xp || got.CharOffset != offset || got.TruePercentage != old.TruePercentage {
+			t.Fatalf("identical edition at %d: %+v", offset, got)
+		}
+		got = ReanchorProgress(original, shifted, anchor)
+		if got == nil || got.CharOffset != offset+3 {
+			t.Fatalf("shifted edition at %d: %+v", offset, got)
+		}
+		roundTrip := ResolveXPointerPosition(shifted, got.XPath)
+		if roundTrip == nil || roundTrip.CharOffset != offset+3 {
+			t.Fatalf("invalid reanchored locator %s: %+v", got.XPath, roundTrip)
+		}
+	}
+
+	// The same locator still resolves in this short chapter, but its text moved.
+	short := book("<p>Café   😀 tail</p>")
+	changed := book("<p>Café 😀 tail</p>")
+	anchor := ProgressAnchor{Locator: "/body/DocFragment[1]/body/p/text().9", Snippet: "Café 😀 tail"}
+	if got := ReanchorProgress(short, changed, anchor); got == nil || got.CharOffset != 7 {
+		t.Fatalf("collapsed whitespace: %+v", got)
+	}
+	anchor = ProgressAnchor{Spine: intPtr(0), CharOffset: intPtr(9), Snippet: "Café 😀 tail"}
+	if got := ReanchorProgress(short, changed, anchor); got == nil || got.CharOffset != 7 {
+		t.Fatalf("canonical offsets without a locator: %+v", got)
+	}
+	if got := ReanchorProgress(nil, shifted, anchor); got != nil {
+		t.Fatalf("unverified coordinates matched unrelated text: %+v", got)
+	}
+	moved := book("<p>Preface</p><p>Café 😀 tail</p>")
+	if got := ReanchorProgress(nil, moved, anchor); got != nil {
+		t.Fatalf("missing source should not reset known progress to the snippet start: %+v", got)
+	}
+	if got := ReanchorProgress(nil, changed, ProgressAnchor{Snippet: "😀  tail"}); got == nil || got.CharOffset != 5 {
+		t.Fatalf("legacy text-only snippet: %+v", got)
+	}
+	repeated := book("<p>" + strings.Repeat("word ", 50) + "</p>")
+	pos := ResolveXPointerPosition(repeated, "/body/DocFragment[1]/body/p/text().115")
+	anchor = ProgressAnchor{Locator: pos.XPath, Snippet: pos.ContextSnippet}
+	if got := ReanchorProgress(repeated, repeated, anchor); got == nil || got.CharOffset != 115 {
+		t.Fatalf("verified locator lost in repeated text: %+v", got)
+	}
+
+	// An insertion inside the context invalidates the full snippet, but not
+	// the text containing the cursor. A repeated paragraph is not evidence.
+	const para = "The bridge crossed a wide river."
+	original = book("<h1>Title</h1><p>" + para + "</p>")
+	shifted = book("<h1>Title</h1><p>New 😀</p><p>" + para + "</p>")
+	duplicate := book("<p>" + para + "</p><p>" + para + "</p>")
+	for _, off := range []int{0, 15, len(para)} {
+		xp := fmt.Sprintf("/body/DocFragment[1]/body/p/text().%d", off)
+		anchor = ProgressAnchor{Locator: xp, Snippet: "Title" + para, Spine: intPtr(0), CharOffset: intPtr(2)}
+		if got := ReanchorProgress(original, shifted, anchor); got == nil || got.CharOffset != 10+off {
+			t.Fatalf("inserted paragraph at offset %d: %+v", off, got)
+		}
+		if got := ReanchorProgress(original, duplicate, anchor); got != nil {
+			t.Fatalf("accepted ambiguous paragraph: %+v", got)
+		}
+	}
+}
+
+func TestReanchorAnnotation(t *testing.T) {
+	book, err := OpenBookDOMBytes(fixtureEPUBWithNav(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, quote := range []string{".", "a", " ", "absent"} {
+		if got := ReanchorAnnotation(book, XPointerRange{}, quote); got != nil {
+			t.Errorf("unverified quote %q matched %+v", quote, got)
+		}
+	}
+	loc := XPointerRange{Pos0: "/body/DocFragment[1]/body/p[2]/text().21", Pos1: "/body/DocFragment[1]/body/p[2]/text().22"}
+	if got := ReanchorAnnotation(book, loc, "."); got == nil || *got != loc {
+		t.Errorf("verified range lost: %+v", got)
+	}
+	got := ReanchorAnnotation(book, loc, "😀 emphasis")
+	if got == nil || got.Pos0 != "/body/DocFragment[2]/body/p/text()[1].5" {
+		t.Fatalf("unique moved quote: %+v", got)
+	}
 }
 
 func TestDOMCacheReloadsOnFileChangeAndConcurrentSafe(t *testing.T) {
