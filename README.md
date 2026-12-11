@@ -60,10 +60,12 @@ CREATE DATABASE spine OWNER spine;
 | `SPINE_SECRET_KEY` | `$(openssl rand -hex 32)` | **Yes** | 32+ char key used to encrypt stored per-user Hardcover tokens (AES-256-GCM). Must stay stable across restarts. |
 | `SPINE_PUBLIC_BASE_URL` | `https://books.example.com` | Recommended | External URL advertised in Settings for OPDS and KOSync links (especially behind a reverse proxy). |
 | `SPINE_AUTH_COOKIE_SECURE` | `true` | Recommended | Set `true` behind HTTPS reverse proxies; set `false` only for plain-HTTP LAN access. |
-| `SPINE_DATABASE_SCHEMA` | `public` | No | Target PostgreSQL schema (`public` by default). |
+| `SPINE_DATABASE_SCHEMA` | `public` | No | Case-sensitive schema for Spine and River. Overrides the connection URL's `search_path`, including when set to `public`. |
 | `SPINE_LIBRARY_DIR` | `/data/library` | No | Managed EPUB storage directory. |
 | `SPINE_COVERS_DIR` | `/data/covers` | No | Extracted/downloaded cover storage directory. |
 | `SPINE_CACHE_DIR` | `/data/cache` | No | Picco variant cache and upload/archive staging directory. |
+
+**First admin:** Leave `SPINE_AUTH_BOOTSTRAP_USERNAME` and `SPINE_AUTH_BOOTSTRAP_PASSWORD` unset or empty for first-run setup in the web UI. Complete setup before exposing Spine to other users. Both example files contain placeholder bootstrap credentials; remove them before starting. To opt in to automatic setup, set both values with a unique, strong password. Spine uses them for the initial admin and KOSync login only when no users exist. Remove the variables afterward; changing them does not reset an existing password.
 
 Optional integrations:
 
@@ -74,6 +76,7 @@ Optional integrations:
 | `SPINE_PROWLARR_API_KEY` | `...` | Prowlarr API key. |
 | `SPINE_PROWLARR_INDEXER_IDS` | `1,4` | Optional comma-separated Prowlarr indexer IDs (e.g. MAM). |
 | `SPINE_QBITTORRENT_URL` | `http://qbittorrent:8080` | qBittorrent WebUI URL. |
+| `SPINE_QBITTORRENT_API_KEY` | — | Preferred on qBittorrent 5.2+. When set, Spine uses Bearer authentication and skips username/password login. Leave empty for cookie login. |
 | `SPINE_QBITTORRENT_USERNAME` | `admin` | qBittorrent WebUI username. |
 | `SPINE_QBITTORRENT_PASSWORD` | `...` | qBittorrent WebUI password. |
 | `SPINE_QBITTORRENT_CATEGORY` | `books` | Category applied to torrents queued by Spine. |
@@ -118,10 +121,9 @@ Spine loads configuration from an optional YAML file (`SPINE_CONFIG`) and overla
 
 ### External PostgreSQL 18 (Recommended for Unraid / UnPlex)
 
-Configure `.env` with `SPINE_DATABASE_URL`, `SPINE_SECRET_KEY`, and `SPINE_PUBLIC_BASE_URL`, then pull and start Spine:
+Run `cp .env.example .env`, then edit `.env` **before starting Spine**. Set `SPINE_DATABASE_URL`, `SPINE_SECRET_KEY` (generate with `openssl rand -hex 32`), and `SPINE_PUBLIC_BASE_URL`. Clear both bootstrap values for web setup or replace them as described above. Keep `.env` private.
 
 ```bash
-cp .env.example .env
 docker compose up -d
 ```
 
@@ -133,25 +135,29 @@ docker compose up -d --build
 
 ### Local Development Database
 
-Enable the optional `local-db` profile to launch a local `postgres:18-alpine` container alongside Spine:
+Prepare `.env` as above, including a stable `SPINE_SECRET_KEY`. Enable the optional `local-db` profile to launch a local `postgres:18-alpine` container alongside Spine:
 
 ```bash
 SPINE_DATABASE_URL="postgres://spine:spine@postgres:5432/spine?sslmode=disable" \
-SPINE_SECRET_KEY="dev-secret-key" \
 SPINE_AUTH_COOKIE_SECURE="false" \
 docker compose --profile local-db up -d --build
 ```
 
 ## Development
 
+On a clean checkout, build the frontend first with Node 24 and pnpm 10. Go embeds `web/dist` via `web/embed.go`, so repository-wide vet, tests, and builds require these untracked assets. The Dockerfile builds them automatically.
+
 ```bash
-# Run unit tests
+(cd web && pnpm install --frozen-lockfile && pnpm build)
+
+go vet ./...
 go test -race ./...
-
-# Build Go packages
 go build ./...
+```
 
-# Run full PostgreSQL 18 integration tests (creates & drops a temporary database)
-TEST_POSTGRES_URL="postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable" \
-go test -tags=integration -v ./internal/integration/...
+For integration tests, set `TEST_POSTGRES_URL` to an admin connection URI on a **disposable PostgreSQL 18 instance**, not your application database. The test role must be able to create and drop temporary databases. Without this variable the tests skip. CI supplies its own PostgreSQL 18 service and requires these tests to pass before publishing the image.
+
+```bash
+TEST_POSTGRES_URL="${TEST_POSTGRES_URL:?Set a disposable PostgreSQL 18 URL}" \
+  go test -count=1 -tags=integration ./internal/integration/...
 ```
