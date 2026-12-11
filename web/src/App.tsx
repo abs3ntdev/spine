@@ -32,7 +32,15 @@ const SettingsPage = lazy(() =>
 function AuthGate() {
   const statusQuery = useQuery({
     queryKey: sessionKey,
-    queryFn: api.authStatus,
+    queryFn: async () => {
+      try {
+        return await api.authStatus()
+      } catch (error) {
+        // Replace the cached account on 401 so a later failed refetch can't restore it.
+        if (error instanceof Error && unauthorized(error)) return { user: null, needs_setup: false }
+        throw error
+      }
+    },
     retry: false,
     refetchOnWindowFocus: 'always',
   })
@@ -62,7 +70,7 @@ function AuthGate() {
     )
   }
 
-  if (statusQuery.isError && !unauthorized(statusQuery.error)) {
+  if (statusQuery.isLoadingError) {
     return (
       <div className="min-h-screen bg-canvas text-fg flex items-center justify-center px-6">
         <div className="max-w-md w-full rounded-xl border border-border bg-surface-raised p-6 space-y-3 text-center">
@@ -80,7 +88,7 @@ function AuthGate() {
     )
   }
 
-  const data = statusQuery.isError ? undefined : statusQuery.data
+  const data = statusQuery.data
 
   if (data?.needs_setup) {
     return (
