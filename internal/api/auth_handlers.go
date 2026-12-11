@@ -63,16 +63,13 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, err := s.auth.CreateUser(r.Context(), auth.CreateUserParams{
-		Username:       req.Username,
-		DisplayName:    req.DisplayName,
-		Password:       req.Password,
-		Role:           model.RoleAdmin,
-		KOSyncUsername: req.Username,
-		KOSyncPassword: req.Password,
+	user, err := s.auth.CreateInitialAdmin(r.Context(), auth.CreateUserParams{
+		Username:    req.Username,
+		DisplayName: req.DisplayName,
+		Password:    req.Password,
 	})
 	if err != nil {
-		if errors.Is(err, auth.ErrUserExists) {
+		if errors.Is(err, auth.ErrSetupCompleted) {
 			writeError(w, http.StatusConflict, err.Error())
 			return
 		}
@@ -469,6 +466,9 @@ func (s *Server) handleAdminListUsers(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to list users")
 		return
 	}
+	for i := range users {
+		users[i].OPDSToken = ""
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"users": users})
 }
 
@@ -504,6 +504,7 @@ func (s *Server) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to create user")
 		return
 	}
+	user.OPDSToken = ""
 	writeJSON(w, http.StatusCreated, user)
 }
 

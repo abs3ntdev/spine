@@ -207,22 +207,38 @@ func (s *Service) DeleteShelf(ctx context.Context, user *model.User, shelfID uui
 
 // AddBookToShelf adds a book to a shelf visible to userID.
 func (s *Service) AddBookToShelf(ctx context.Context, userID, shelfID, bookID uuid.UUID) error {
-	if _, err := s.GetShelf(ctx, userID, shelfID); err != nil {
-		return err
-	}
 	if _, err := s.GetBook(ctx, bookID); err != nil {
 		return err
+	}
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		return addBookToShelfTx(ctx, tx, &userID, shelfID, bookID)
+	})
+}
+
+func addBookToShelfTx(ctx context.Context, tx pgx.Tx, userID *uuid.UUID, shelfID, bookID uuid.UUID) error {
+	if userID == nil || *userID == uuid.Nil {
+		return ErrShelfNotFound
+	}
+	// Hold visibility through commit, even if the owner concurrently unshares the shelf.
+	var id uuid.UUID
+	err := tx.QueryRow(ctx, `SELECT id FROM shelves
+		WHERE id = $1 AND (owner_user_id = $2 OR is_shared) FOR SHARE`, shelfID, *userID).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrShelfNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("lock visible shelf: %w", err)
 	}
 	q, args, err := bqb.New(
 		`INSERT INTO shelf_books (shelf_id, book_id, added_by)
 		 VALUES (?, ?, ?)
 		 ON CONFLICT (shelf_id, book_id) DO NOTHING`,
-		shelfID, bookID, userID,
+		id, bookID, *userID,
 	).ToPgsql()
 	if err != nil {
 		return fmt.Errorf("build add book to shelf query: %w", err)
 	}
-	if _, err := s.pool.Exec(ctx, q, args...); err != nil {
+	if _, err := tx.Exec(ctx, q, args...); err != nil {
 		return fmt.Errorf("add book to shelf: %w", err)
 	}
 	return nil

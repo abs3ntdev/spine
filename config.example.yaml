@@ -20,9 +20,9 @@ secret_key: "change-me-to-a-long-random-secret"
 auth:
   cookie_secure: true
   session_ttl_hours: 720
-  # Optional initial admin user created on first boot when the users table is empty.
-  bootstrap_username: "admin"
-  bootstrap_password: "change-me"
+  # Leave both empty for web setup, or set both to create the first admin.
+  bootstrap_username: ""
+  bootstrap_password: ""
 
 hardcover:
   # Optional fallback API token used for unauthenticated/shared metadata lookups.
