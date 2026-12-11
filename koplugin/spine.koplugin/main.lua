@@ -100,7 +100,7 @@ if not ok_md5 then
     md5_mod = nil
 end
 
-local PLUGIN_VERSION = "0.4.1"
+local PLUGIN_VERSION = "0.4.2"
 local PLUGIN_SOURCE_PATH = debug and debug.getinfo and debug.getinfo(1, "S") and debug.getinfo(1, "S").source or ""
 local SESSION_GAP_SECONDS = 300 -- 5 minutes between consecutive page turns
 local MAX_SESSIONS_PER_BATCH = 20
@@ -116,6 +116,9 @@ local MAX_IN_PROGRESS_BOOKS = 20
 local MAX_HASH_CACHE_ENTRIES = 500
 local PROGRESS_DIFF_THRESHOLD = 0.002
 local DEFAULT_SYNC_SHELF_SLUG = "kobo"
+local ALL_BOOKS_SHELF_SLUG = "__all__"
+local ALL_BOOKS_SYNC_PAGE_LIMIT = 100
+local ALL_BOOKS_SYNC_MAX_PAGES = 50
 local SHELF_SYNC_CONNECT_DEBOUNCE_SECONDS = 60
 local SHELF_SYNC_RESUME_DEBOUNCE_SECONDS = 300
 local DOWNLOAD_HTTP_TIMEOUT = 60
@@ -145,6 +148,10 @@ local function isValidHTTPURL(url)
         return false
     end
     return url:match("^https?://[^%s/]+") ~= nil
+end
+
+local function isAllBooksSyncTarget(slug)
+    return type(slug) == "string" and trim(slug) == ALL_BOOKS_SHELF_SLUG
 end
 
 local function clampPercentage(v)
@@ -559,6 +566,8 @@ end
 SpineSync.compareVersions = compareVersions
 SpineSync.computeFileSHA256 = computeFileSHA256
 SpineSync.isAllowedPluginUpdateFilename = isAllowedPluginUpdateFilename
+SpineSync.ALL_BOOKS_SHELF_SLUG = ALL_BOOKS_SHELF_SLUG
+SpineSync.isAllBooksSyncTarget = isAllBooksSyncTarget
 
 function SpineSync:getPluginDir()
     if type(self._plugin_dir_override) == "string" and trim(self._plugin_dir_override) ~= "" then
@@ -843,11 +852,15 @@ function SpineSync:getSyncShelfSlug()
 end
 
 function SpineSync:getSyncShelfDisplayLabel()
+    local slug = self:getSyncShelfSlug()
+    if isAllBooksSyncTarget(slug) then
+        return _("All Books")
+    end
     local label = trim(self.settings and self.settings:readSetting("sync_shelf_label") or "")
     if label ~= "" then
         return label
     end
-    return self:getSyncShelfSlug()
+    return slug
 end
 
 function SpineSync:isAutoSyncShelfEnabled()
@@ -1312,7 +1325,18 @@ function SpineSync:addToMainMenu(menu_items)
 end
 
 function SpineSync:buildMenuItems()
-    local shelf_label = self:getSyncShelfDisplayLabel()
+    local function getSyncActionText()
+        if isAllBooksSyncTarget(self:getSyncShelfSlug()) then
+            return _("Sync all books to Kobo now")
+        end
+        return string.format(_("Sync shelf to Kobo now (%s)"), self:getSyncShelfDisplayLabel())
+    end
+    local function getChooseShelfText()
+        if isAllBooksSyncTarget(self:getSyncShelfSlug()) then
+            return _("Choose sync shelf (All Books)")
+        end
+        return string.format(_("Choose sync shelf (%s)"), self:getSyncShelfDisplayLabel())
+    end
     return {
         {
             text = _("Browse Spine Library"),
@@ -1321,10 +1345,8 @@ function SpineSync:buildMenuItems()
             end,
         },
         {
-            text = string.format(_("Sync shelf to Kobo now (%s)"), shelf_label),
-            text_func = function()
-                return string.format(_("Sync shelf to Kobo now (%s)"), self:getSyncShelfDisplayLabel())
-            end,
+            text = getSyncActionText(),
+            text_func = getSyncActionText,
             callback = function()
                 self:syncShelfToDevice({ interactive = true })
             end,
@@ -1342,17 +1364,15 @@ function SpineSync:buildMenuItems()
             end,
         },
         {
-            text = string.format(_("Choose sync shelf (%s)"), shelf_label),
-            text_func = function()
-                return string.format(_("Choose sync shelf (%s)"), self:getSyncShelfDisplayLabel())
-            end,
+            text = getChooseShelfText(),
+            text_func = getChooseShelfText,
             keep_menu_open = true,
             callback = function()
                 self:showChooseSyncShelfDialog()
             end,
         },
         {
-            text = _("Auto-sync shelf when Wi-Fi is on"),
+            text = _("Auto-sync shelf / library when Wi-Fi is on"),
             checked_func = function()
                 return self:isAutoSyncShelfEnabled()
             end,
@@ -2937,14 +2957,80 @@ function SpineSync:downloadBookToDevice(book, local_index, opts)
     return dest_path, true, nil
 end
 
+function SpineSync:fetchAllBooksForSync(timeout)
+    local req_timeout = timeout or 20
+    local all_books = {}
+    local offset = 0
+
+    for unused_page = 1, ALL_BOOKS_SYNC_MAX_PAGES do
+        if not self:isOnline() then
+            return nil, "Wi-Fi disconnected"
+        end
+
+        local url = self:getServerURL()
+            .. "/api/v1/koreader/books?sort=recent&limit="
+            .. tostring(ALL_BOOKS_SYNC_PAGE_LIMIT)
+            .. "&offset="
+            .. tostring(offset)
+        local status, resp, err = self:httpRequest("GET", url, nil, req_timeout)
+        if err then
+            return nil, tostring(err)
+        end
+        if status == 401 or status == 403 then
+            return nil, "Authentication failed (HTTP " .. tostring(status) .. ")", status
+        end
+        if status ~= 200 or type(resp) ~= "table" then
+            return nil, "Failed to list books (HTTP " .. tostring(status) .. ")", status
+        end
+
+        local page_books = type(resp.books) == "table" and resp.books or {}
+        local page_count = #page_books
+        for unused_idx, book in ipairs(page_books) do
+            if type(book) == "table" then
+                table.insert(all_books, book)
+            end
+        end
+
+        if page_count == 0 then
+            break
+        end
+
+        local total = tonumber(resp.total)
+        if total ~= nil and (offset + page_count) >= total then
+            break
+        end
+        if total == nil and page_count < ALL_BOOKS_SYNC_PAGE_LIMIT then
+            break
+        end
+
+        offset = offset + page_count
+    end
+
+    return all_books, nil
+end
+
 function SpineSync:syncShelfToDevice(opts)
     opts = opts or {}
     local interactive = opts.interactive == true
+    local raw_slug = type(opts.slug) == "string" and trim(opts.slug) or ""
+    local slug = raw_slug ~= "" and raw_slug or self:getSyncShelfSlug()
+    local is_all_books = isAllBooksSyncTarget(slug)
+    local label_override = type(opts.label) == "string" and trim(opts.label) or ""
+    local fallback_label = label_override
+    if fallback_label == "" then
+        if raw_slug ~= "" then
+            fallback_label = is_all_books and _("All Books") or slug
+        else
+            fallback_label = self:getSyncShelfDisplayLabel()
+        end
+    end
 
     if self._shelf_sync_in_progress then
         if interactive then
             UIManager:show(InfoMessage:new{
-                text = _("Spine shelf sync is already in progress."),
+                text = is_all_books
+                    and _("Spine library sync is already in progress.")
+                    or _("Spine shelf sync is already in progress."),
                 timeout = 2,
             })
         end
@@ -2961,11 +3047,13 @@ function SpineSync:syncShelfToDevice(opts)
         return false, "not_configured"
     end
 
-    -- Strictly never enable Wi-Fi for shelf sync.
+    -- Strictly never enable Wi-Fi for shelf/library sync.
     if not self:isOnline() then
         if interactive then
             UIManager:show(InfoMessage:new{
-                text = _("Wi-Fi is off. Connect to Wi-Fi to sync your Spine shelf."),
+                text = is_all_books
+                    and _("Wi-Fi is off. Connect to Wi-Fi to sync your Spine library.")
+                    or _("Wi-Fi is off. Connect to Wi-Fi to sync your Spine shelf."),
                 timeout = 3,
             })
         end
@@ -2983,67 +3071,100 @@ function SpineSync:syncShelfToDevice(opts)
     local ret_ok, ret_val = false, nil
 
     local ok_run, run_err = pcall(function()
-        local slug = self:getSyncShelfSlug()
-        local url = self:getServerURL() .. "/api/v1/koreader/shelves/" .. urlEncode(slug)
-        local status, resp, err = self:httpRequest("GET", url, nil, opts.timeout or 15)
+        local shelf_name
+        local books
 
-        if err then
-            if interactive then
-                UIManager:show(InfoMessage:new{
-                    text = _("Spine shelf sync failed: ") .. tostring(err),
-                    timeout = 4,
-                })
-            else
-                logger.warn("SpineSync: shelf sync failed:", slug, err)
+        if is_all_books then
+            local fetched_books, fetch_err, fetch_status = self:fetchAllBooksForSync(opts.timeout or 20)
+            if fetch_err or type(fetched_books) ~= "table" then
+                if fetch_status == 401 or fetch_status == 403 then
+                    if interactive then
+                        UIManager:show(InfoMessage:new{
+                            text = _("Authentication failed. Check your username and sync password."),
+                            timeout = 4,
+                        })
+                    else
+                        logger.warn("SpineSync: library sync auth failed (HTTP " .. tostring(fetch_status) .. ")")
+                    end
+                else
+                    if interactive then
+                        UIManager:show(InfoMessage:new{
+                            text = _("Spine library sync failed: ") .. tostring(fetch_err or "unknown error"),
+                            timeout = 4,
+                        })
+                    else
+                        logger.warn("SpineSync: library sync failed:", fetch_err)
+                    end
+                end
+                ret_ok, ret_val = false, fetch_err or "Library sync failed"
+                return
             end
-            ret_ok, ret_val = false, err
-            return
+            shelf_name = _("All Books")
+            books = fetched_books
+        else
+            local url = self:getServerURL() .. "/api/v1/koreader/shelves/" .. urlEncode(slug)
+            local status, resp, err = self:httpRequest("GET", url, nil, opts.timeout or 15)
+
+            if err then
+                if interactive then
+                    UIManager:show(InfoMessage:new{
+                        text = _("Spine shelf sync failed: ") .. tostring(err),
+                        timeout = 4,
+                    })
+                else
+                    logger.warn("SpineSync: shelf sync failed:", slug, err)
+                end
+                ret_ok, ret_val = false, err
+                return
+            end
+
+            if status == 404 then
+                self._last_shelf_sync_ts = os.time()
+                if interactive then
+                    UIManager:show(InfoMessage:new{
+                        text = "Shelf '" .. slug .. "' not found in Spine.\n"
+                            .. "Create a shelf named 'Kobo' in the Spine web UI, or tap 'Choose sync shelf' in the menu.",
+                        timeout = 6,
+                    })
+                else
+                    logger.info("SpineSync: sync shelf not found in Spine:", slug)
+                end
+                ret_ok, ret_val = false, "not_found"
+                return
+            end
+
+            if status == 401 or status == 403 then
+                if interactive then
+                    UIManager:show(InfoMessage:new{
+                        text = _("Authentication failed. Check your username and sync password."),
+                        timeout = 4,
+                    })
+                else
+                    logger.warn("SpineSync: shelf sync auth failed (HTTP " .. tostring(status) .. ")")
+                end
+                ret_ok, ret_val = false, "Authentication failed (HTTP " .. tostring(status) .. ")"
+                return
+            end
+
+            if status ~= 200 or type(resp) ~= "table" then
+                if interactive then
+                    UIManager:show(InfoMessage:new{
+                        text = string.format(_("Spine shelf sync failed (HTTP %s)."), tostring(status)),
+                        timeout = 4,
+                    })
+                else
+                    logger.warn("SpineSync: shelf sync unexpected status:", status)
+                end
+                ret_ok, ret_val = false, "Shelf sync failed (HTTP " .. tostring(status) .. ")"
+                return
+            end
+
+            shelf_name = (type(resp.shelf) == "table" and type(resp.shelf.name) == "string" and resp.shelf.name ~= "")
+                and resp.shelf.name
+                or (fallback_label ~= "" and fallback_label or slug)
+            books = type(resp.books) == "table" and resp.books or {}
         end
 
-        if status == 404 then
-            self._last_shelf_sync_ts = os.time()
-            if interactive then
-                UIManager:show(InfoMessage:new{
-                    text = "Shelf '" .. slug .. "' not found in Spine.\n"
-                        .. "Create a shelf named 'Kobo' in the Spine web UI, or tap 'Choose sync shelf' in the menu.",
-                    timeout = 6,
-                })
-            else
-                logger.info("SpineSync: sync shelf not found in Spine:", slug)
-            end
-            ret_ok, ret_val = false, "not_found"
-            return
-        end
-
-        if status == 401 or status == 403 then
-            if interactive then
-                UIManager:show(InfoMessage:new{
-                    text = _("Authentication failed. Check your username and sync password."),
-                    timeout = 4,
-                })
-            else
-                logger.warn("SpineSync: shelf sync auth failed (HTTP " .. tostring(status) .. ")")
-            end
-            ret_ok, ret_val = false, "Authentication failed (HTTP " .. tostring(status) .. ")"
-            return
-        end
-
-        if status ~= 200 or type(resp) ~= "table" then
-            if interactive then
-                UIManager:show(InfoMessage:new{
-                    text = string.format(_("Spine shelf sync failed (HTTP %s)."), tostring(status)),
-                    timeout = 4,
-                })
-            else
-                logger.warn("SpineSync: shelf sync unexpected status:", status)
-            end
-            ret_ok, ret_val = false, "Shelf sync failed (HTTP " .. tostring(status) .. ")"
-            return
-        end
-
-        local shelf_name = (type(resp.shelf) == "table" and type(resp.shelf.name) == "string" and resp.shelf.name ~= "")
-            and resp.shelf.name or slug
-        local books = type(resp.books) == "table" and resp.books or {}
         local local_index = self:buildLocalBookIndex()
 
         local downloaded = 0
@@ -3081,12 +3202,22 @@ function SpineSync:syncShelfToDevice(opts)
         }
 
         if interactive then
-            local msg = string.format(
-                _("Spine shelf '%s': downloaded %d new book(s), %d already on device."),
-                shelf_name,
-                downloaded,
-                already_present
-            )
+            local msg
+            if is_all_books then
+                msg = string.format(
+                    _("Spine library (%s): downloaded %d new book(s), %d already on device."),
+                    shelf_name,
+                    downloaded,
+                    already_present
+                )
+            else
+                msg = string.format(
+                    _("Spine shelf '%s': downloaded %d new book(s), %d already on device."),
+                    shelf_name,
+                    downloaded,
+                    already_present
+                )
+            end
             if failed > 0 then
                 msg = msg .. string.format(_("\n%d failed (%s)."), failed, tostring(last_err or "error"))
             end
@@ -3133,8 +3264,23 @@ function SpineSync:showManualSyncShelfDialog()
     dialog = InputDialog:new{
         title = _("Sync Shelf Slug or ID"),
         input = self:getSyncShelfSlug(),
-        input_hint = _("e.g. kobo"),
+        input_hint = _("e.g. kobo or __all__ for entire library"),
         buttons = {
+            {
+                {
+                    text = _("All Books (entire library)"),
+                    callback = function()
+                        self.settings:saveSetting("sync_shelf_slug", ALL_BOOKS_SHELF_SLUG)
+                        self.settings:saveSetting("sync_shelf_label", "All Books")
+                        self.settings:flush()
+                        UIManager:close(dialog)
+                        UIManager:show(InfoMessage:new{
+                            text = _("Sync target set to All Books (entire library)."),
+                            timeout = 2,
+                        })
+                    end,
+                },
+            },
             {
                 {
                     text = _("Cancel"),
@@ -3150,6 +3296,17 @@ function SpineSync:showManualSyncShelfDialog()
                         local val = trim(dialog:getInputText() or "")
                         if val == "" then
                             val = DEFAULT_SYNC_SHELF_SLUG
+                        end
+                        if isAllBooksSyncTarget(val) then
+                            self.settings:saveSetting("sync_shelf_slug", ALL_BOOKS_SHELF_SLUG)
+                            self.settings:saveSetting("sync_shelf_label", "All Books")
+                            self.settings:flush()
+                            UIManager:close(dialog)
+                            UIManager:show(InfoMessage:new{
+                                text = _("Sync target set to All Books (entire library)."),
+                                timeout = 2,
+                            })
+                            return
                         end
                         self.settings:saveSetting("sync_shelf_slug", val)
                         self.settings:saveSetting("sync_shelf_label", val)
@@ -3191,15 +3348,36 @@ function SpineSync:showChooseSyncShelfDialog()
 
     local shelves = resp.shelves
     local slug_counts = {}
-    for idx, sh in ipairs(shelves) do
+    for unused_idx, sh in ipairs(shelves) do
         if type(sh) == "table" and type(sh.slug) == "string" and sh.slug ~= "" then
             slug_counts[sh.slug] = (slug_counts[sh.slug] or 0) + 1
         end
     end
 
+    local current_slug = self:getSyncShelfSlug()
+    local is_all_current = isAllBooksSyncTarget(current_slug)
     local picker_menu
     local items = {}
-    for idx, sh in ipairs(shelves) do
+
+    table.insert(items, {
+        text = _("All Books (entire library)"),
+        mandatory = is_all_current and _("[Current]") or _("Full library"),
+        checked = is_all_current,
+        callback = function()
+            self.settings:saveSetting("sync_shelf_slug", ALL_BOOKS_SHELF_SLUG)
+            self.settings:saveSetting("sync_shelf_label", "All Books")
+            self.settings:flush()
+            if picker_menu then
+                pcall(UIManager.close, UIManager, picker_menu)
+            end
+            UIManager:show(InfoMessage:new{
+                text = _("Sync target set to All Books (entire library)."),
+                timeout = 2,
+            })
+        end,
+    })
+
+    for unused_idx, sh in ipairs(shelves) do
         if type(sh) == "table" then
             local name = trim(sh.name or sh.slug or sh.id or "")
             local slug = trim(sh.slug or "")
@@ -3212,9 +3390,15 @@ function SpineSync:showChooseSyncShelfDialog()
             end
             local count = tonumber(sh.book_count) or 0
             if target ~= "" then
+                local is_current = (not is_all_current) and (target == current_slug or (sh_id ~= "" and sh_id == current_slug))
+                local mandatory_text = string.format(_("%d book(s)"), count)
+                if is_current then
+                    mandatory_text = _("[Current] ") .. mandatory_text
+                end
                 table.insert(items, {
                     text = label,
-                    mandatory = string.format(_("%d book(s)"), count),
+                    mandatory = mandatory_text,
+                    checked = is_current,
                     callback = function()
                         self.settings:saveSetting("sync_shelf_slug", target)
                         self.settings:saveSetting("sync_shelf_label", is_shared and label or (slug ~= "" and slug or label))
@@ -3868,6 +4052,16 @@ function SpineSync:showLibraryBrowser()
                 self:showSearchDialog()
             end,
         },
+        {
+            text = _("Download all books to Kobo"),
+            callback = function()
+                self:syncShelfToDevice({
+                    interactive = true,
+                    slug = ALL_BOOKS_SHELF_SLUG,
+                    label = _("All Books"),
+                })
+            end,
+        },
     }
 
     return self:showBrowserMenu(_("Spine Library"), items)
@@ -3886,8 +4080,10 @@ function SpineSync:showDiagnostics()
         "Server: " .. (self:getServerURL() ~= "" and self:getServerURL() or "(not set)"),
         "User: " .. (self:getUsername() ~= "" and self:getUsername() or "(not set)"),
         "Online: " .. (self:isOnline() and "yes" or "no"),
-        "Sync shelf: " .. self:getSyncShelfDisplayLabel() .. " (" .. self:getSyncShelfSlug() .. ")",
-        "Auto-sync shelf: " .. (self:isAutoSyncShelfEnabled() and "on" or "off"),
+        isAllBooksSyncTarget(self:getSyncShelfSlug())
+            and "Sync target: All Books (entire library)"
+            or ("Sync shelf: " .. self:getSyncShelfDisplayLabel() .. " (" .. self:getSyncShelfSlug() .. ")"),
+        "Auto-sync shelf/library: " .. (self:isAutoSyncShelfEnabled() and "on" or "off"),
         "Download folder: " .. self:getDownloadDir(),
         "Downloaded EPUBs in folder: " .. tostring(local_count),
         "Wi-Fi on sleep: " .. (self:isEnableWifiOnSleepEnabled() and "on (opt-in)" or "off"),
