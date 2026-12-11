@@ -120,9 +120,9 @@ func TestSanitizeFilename(t *testing.T) {
 		want    string
 	}{
 		{
-			name:  "UTF-8 byte limit with room for library collision suffix",
+			name:  "UTF-8 device limit of 180 bytes including extension",
 			title: strings.Repeat("😀", 120),
-			want:  strings.Repeat("😀", 59) + ".epub",
+			want:  strings.Repeat("😀", 43) + ".epub",
 		},
 		{
 			name:    "invalid FAT32 chars in title",
