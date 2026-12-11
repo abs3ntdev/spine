@@ -233,7 +233,7 @@ func (w *monitorDownloadWorker) Work(ctx context.Context, job *river.Job[Monitor
 		return w.markDownloadFailed(ctx, dl.ID, "qBittorrent is not configured")
 	}
 
-	torrent, err := w.findTorrent(ctx, dl.QBitHash, acquisition.DownloadTag(dl.ID))
+	torrent, err := w.resolveTorrent(ctx, dl, job.Args.Tag)
 	if errors.Is(err, acquisition.ErrTorrentMismatch) {
 		return w.markDownloadFailed(ctx, dl.ID, err.Error())
 	}
@@ -348,6 +348,54 @@ func (w *monitorDownloadWorker) finishImport(ctx context.Context, id, bookID uui
 	return nil
 }
 
+func (w *monitorDownloadWorker) resolveTorrent(
+	ctx context.Context,
+	dl *monitoredDownload,
+	tag string,
+) (*acquisition.TorrentInfo, error) {
+	if dl.QBitHash != "" {
+		return w.findTorrent(ctx, dl.QBitHash, "")
+	}
+	expected := monitorTag(dl.ID, dl.tagKind)
+	if tag == "" {
+		tag = expected
+	}
+	if tag == "" || tag != expected {
+		return nil, acquisition.ErrTorrentMismatch
+	}
+
+	torrent, err := w.findTorrent(ctx, "", tag)
+	if err != nil || torrent == nil {
+		return nil, err
+	}
+	if dl.tagKind != "legacy" {
+		return torrent, nil
+	}
+
+	// ListByTag checks exact membership when tags are present. A short tag
+	// needs positive evidence and no competing Spine tag or hash owner.
+	if torrent.Tags == nil {
+		return nil, acquisition.ErrTorrentMismatch
+	}
+	for raw := range strings.SplitSeq(*torrent.Tags, ",") {
+		other := strings.TrimSpace(raw)
+		if strings.HasPrefix(other, "spine-") && other != tag {
+			return nil, acquisition.ErrTorrentMismatch
+		}
+	}
+	var claimed bool
+	err = w.deps.Pool.QueryRow(ctx, `SELECT EXISTS (
+		SELECT FROM downloads WHERE lower(qbit_hash) = lower($1) AND id <> $2
+	)`, torrent.Hash, dl.ID).Scan(&claimed)
+	if err != nil {
+		return nil, fmt.Errorf("check legacy torrent ownership: %w", err)
+	}
+	if claimed {
+		return nil, acquisition.ErrTorrentMismatch
+	}
+	return torrent, nil
+}
+
 func (w *monitorDownloadWorker) findTorrent(ctx context.Context, hash, tag string) (*acquisition.TorrentInfo, error) {
 	if hash != "" {
 		ti, err := w.deps.QBit.GetByHash(ctx, hash)
@@ -371,12 +419,17 @@ func (w *monitorDownloadWorker) findTorrent(ctx context.Context, hash, tag strin
 	return nil, nil
 }
 
-func (w *monitorDownloadWorker) loadDownload(ctx context.Context, id uuid.UUID) (*model.Download, error) {
+type monitoredDownload struct {
+	model.Download
+	tagKind string
+}
+
+func (w *monitorDownloadWorker) loadDownload(ctx context.Context, id uuid.UUID) (*monitoredDownload, error) {
 	q, args, err := bqb.New(
 		`SELECT id, requested_by, hardcover_id, hardcover_edition_id, hardcover_title,
 		        release_title, indexer_name, prowlarr_guid, download_url, qbit_hash,
 		        target_shelf_id, status, progress, candidate_files, book_id, error_message,
-		        created_at, updated_at
+		        created_at, updated_at, qbit_tag_kind
 		 FROM downloads WHERE id = ?`,
 		id,
 	).ToPgsql()
@@ -384,14 +437,14 @@ func (w *monitorDownloadWorker) loadDownload(ctx context.Context, id uuid.UUID) 
 		return nil, err
 	}
 	var (
-		dl        model.Download
+		dl        monitoredDownload
 		candsJSON []byte
 	)
 	err = w.deps.Pool.QueryRow(ctx, q, args...).Scan(
 		&dl.ID, &dl.RequestedBy, &dl.HardcoverID, &dl.HardcoverEditionID, &dl.HardcoverTitle,
 		&dl.ReleaseTitle, &dl.IndexerName, &dl.ProwlarrGUID, &dl.DownloadURL, &dl.QBitHash,
 		&dl.TargetShelfID, &dl.Status, &dl.Progress, &candsJSON, &dl.BookID, &dl.ErrorMessage,
-		&dl.CreatedAt, &dl.UpdatedAt,
+		&dl.CreatedAt, &dl.UpdatedAt, &dl.tagKind,
 	)
 	if err != nil {
 		return nil, err

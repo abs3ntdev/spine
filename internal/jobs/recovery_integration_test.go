@@ -14,11 +14,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/pressly/goose/v3"
 	"github.com/riverqueue/river"
 
 	"github.com/abs3ntdev/spine/internal/acquisition"
@@ -57,6 +60,131 @@ func workerDeps(t *testing.T) Deps {
 		Config: cfg, Pool: pool, Log: slog.Default(),
 		Library: library.NewService(pool, cfg, nil, nil),
 		Auth:    auth.NewService(pool, crypto.NewBox("worker integration test secret key"), cfg.Auth, nil),
+	}
+}
+
+func TestMonitorTagUpgrade(t *testing.T) {
+	id := uuid.MustParse("01950242-abc1-7000-8000-000000000001")
+	other := uuid.MustParse("01950242-abc2-7000-8000-000000000002")
+	const short = "spine-01950242-abc"
+	full := "spine-" + id.String()
+	legacy := `[{"hash":"old","tags":"books, spine-01950242-abc","progress":0.5}]`
+	for _, tc := range []struct {
+		name, savedTag, pin  string
+		newRow, collision    bool
+		query, response      string
+		wantStatus, wantHash string
+	}{
+		{
+			name: "persisted monitor", savedTag: short,
+			query: "tag=" + short, response: legacy, wantStatus: "downloading", wantHash: "old",
+		},
+		{
+			name:  "missing monitor",
+			query: "tag=" + short, response: legacy, wantStatus: "downloading", wantHash: "old",
+		},
+		{
+			name: "new row never tries old prefix", newRow: true, collision: true,
+			query: "tag=" + full, response: `[]`, wantStatus: "queued",
+		},
+		{name: "new row with stale short job", newRow: true, savedTag: short, wantStatus: "failed"},
+		{name: "foreign job tag", savedTag: "spine-01234567-abc", wantStatus: "failed"},
+		{name: "prefix shared with completed download", collision: true, wantStatus: "failed"},
+		{
+			name: "missing pin never tries legacy tag", collision: true, pin: "pinned", savedTag: short,
+			query: "hashes=pinned", response: `[]`, wantStatus: "queued", wantHash: "pinned",
+		},
+		{
+			name: "hash already pinned by a different download", query: "tag=" + short, wantStatus: "failed",
+			response: `[{"hash":"CLAIMED","tags":"spine-01950242-abc"}]`,
+		},
+		{
+			name: "multiple old torrents", query: "tag=" + short, wantStatus: "failed",
+			response: `[{"hash":"a","tags":"spine-01950242-abc"},{"hash":"b","tags":"spine-01950242-abc"}]`,
+		},
+		{
+			name: "full tag shares prefix", query: "tag=" + short, wantStatus: "failed",
+			response: `[{"hash":"other","tags":"spine-` + other.String() + `"}]`,
+		},
+		{
+			name: "two spine tags", query: "tag=" + short, wantStatus: "failed",
+			response: `[{"hash":"other","tags":"spine-01950242-abc, spine-` + other.String() + `"}]`,
+		},
+		{
+			name: "unverified legacy tag", query: "tag=" + short, wantStatus: "failed",
+			response: `[{"hash":"unknown"}]`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			deps := workerDeps(t)
+			sqlDB := stdlib.OpenDBFromPool(deps.Pool)
+			defer sqlDB.Close()
+			check(t, goose.DownToContext(ctx, sqlDB, "migrations", 3))
+			client, err := NewClient(ctx, deps.Pool, deps)
+			check(t, err)
+			insert := func(id uuid.UUID, status, hash string) {
+				t.Helper()
+				_, err := deps.Pool.Exec(
+					ctx,
+					`INSERT INTO downloads(id, release_title, status, qbit_hash, updated_at)
+					 VALUES ($1, 'Novel', $2, $3, now() - interval '2 minutes')`,
+					id,
+					status,
+					hash,
+				)
+				check(t, err)
+			}
+			insert(uuid.MustParse("01950242-def3-7000-8000-000000000003"), "completed", "claimed")
+			if tc.collision {
+				insert(other, "completed", "other")
+			}
+			if !tc.newRow {
+				insert(id, "queued", tc.pin)
+			}
+			if tc.savedTag != "" {
+				check(t, EnqueueMonitorDownload(ctx, client, id, tc.savedTag))
+			}
+			check(t, db.Migrate(ctx, deps.Pool, deps.Config.DatabaseSchema))
+			if tc.newRow {
+				insert(id, "queued", tc.pin)
+			}
+			recoverer := recoverDownloadsWorker{deps: deps}
+			check(t, recoverer.recover(ctx, client))
+			job := &river.Job[MonitorDownloadArgs]{}
+			check(t, deps.Pool.QueryRow(ctx, `SELECT args FROM river_job WHERE kind='monitor_download'`).Scan(&job.Args))
+
+			var requested atomic.Bool
+			qbit := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if requested.Swap(true) || tc.query == "" {
+					t.Errorf("unexpected poll: %s", r.URL)
+				}
+				if r.URL.Path != "/api/v2/torrents/info" || r.URL.RawQuery != tc.query {
+					t.Errorf("unexpected request: %s", r.URL)
+					fmt.Fprint(w, `[]`)
+					return
+				}
+				fmt.Fprint(w, tc.response)
+			}))
+			defer qbit.Close()
+			deps.QBit = acquisition.NewQBitClient(config.QBittorrentConfig{URL: qbit.URL}, nil)
+			worker := monitorDownloadWorker{deps: deps}
+			err = worker.Work(ctx, job)
+			var snooze *river.JobSnoozeError
+			if tc.wantStatus == "failed" {
+				check(t, err)
+			} else if !errors.As(err, &snooze) {
+				t.Fatalf("expected monitor to snooze, got %v", err)
+			}
+			if tc.query != "" && !requested.Load() {
+				t.Fatalf("missing request for %s", tc.query)
+			}
+			dl, err := worker.loadDownload(ctx, id)
+			check(t, err)
+			if dl.Status != tc.wantStatus || dl.QBitHash != tc.wantHash {
+				t.Fatalf("got status %s, hash %q", dl.Status, dl.QBitHash)
+			}
+		})
 	}
 }
 
