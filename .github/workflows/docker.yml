@@ -58,13 +58,16 @@ jobs:
       - name: Run go vet
         run: go vet ./...
 
-      - name: Run unit tests with race detector
-        run: go test -race ./...
+      - name: Install LuaJIT
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y luajit
+          luajit -v
 
-      - name: Run PostgreSQL 18 integration tests
+      - name: Run unit and integration tests with race detector
         env:
           TEST_POSTGRES_URL: postgres://spine_test@127.0.0.1:5432/postgres?sslmode=disable
-        run: go test -count=1 -tags=integration ./internal/integration/...
+        run: go test -race -count=1 -tags=integration ./...
 
   docker:
     needs: verify
