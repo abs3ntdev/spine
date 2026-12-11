@@ -945,11 +945,20 @@ func (s *Server) handleLinkUnlinkedKOSync(w http.ResponseWriter, r *http.Request
 	}
 	defer tx.Rollback(r.Context()) //nolint:errcheck
 
+	if err := library.LockSyncHash(r.Context(), tx, hash); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to lock document hash")
+		return
+	}
+	if err := library.LockSyncBook(r.Context(), tx, book.ID); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to lock book")
+		return
+	}
+
 	selQ, selArgs, err := bqb.New(
-		`SELECT percentage, progress_locator, device, device_id, position_json, updated_at
+		`SELECT percentage, progress_locator, device, device_id, position_json, updated_at, document_hash
 		 FROM unlinked_kosync_progress
-		 WHERE user_id = ? AND document_hash = ?
-		 FOR UPDATE`,
+		 WHERE user_id = ? AND LOWER(document_hash) = LOWER(?)
+		 ORDER BY updated_at DESC LIMIT 1 FOR UPDATE`,
 		user.ID, hash,
 	).ToPgsql()
 	if err != nil {
@@ -966,6 +975,7 @@ func (s *Server) handleLinkUnlinkedKOSync(w http.ResponseWriter, r *http.Request
 		&unlinked.DeviceID,
 		&unlinkedPosJSON,
 		&unlinked.UpdatedAt,
+		&hash,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -979,9 +989,10 @@ func (s *Server) handleLinkUnlinkedKOSync(w http.ResponseWriter, r *http.Request
 
 	hashQ, hashArgs, err := bqb.New(
 		`INSERT INTO book_hashes (kosync_hash, book_id, kind, variant, metadata_rev)
-		 VALUES (?, ?, ?, ?, 0)
+		 SELECT LOWER(?), ?, ?, ?, 0
+		 WHERE NOT EXISTS (SELECT FROM book_hashes WHERE LOWER(kosync_hash) = LOWER(?))
 		 ON CONFLICT (kosync_hash) DO NOTHING`,
-		hash, book.ID, model.HashKindPartialMD5, model.VariantStandard,
+		hash, book.ID, model.HashKindPartialMD5, model.VariantStandard, hash,
 	).ToPgsql()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to build book_hashes insert query")
@@ -990,6 +1001,20 @@ func (s *Server) handleLinkUnlinkedKOSync(w http.ResponseWriter, r *http.Request
 	if _, err := tx.Exec(r.Context(), hashQ, hashArgs...); err != nil {
 		s.log.Error("insert linked kosync hash", "hash", hash, "book_id", book.ID, "error", err)
 		writeError(w, http.StatusInternalServerError, "failed to link document hash")
+		return
+	}
+
+	// ON CONFLICT can wait for another transaction. Verify ownership in a
+	// fresh snapshot, including legacy hashes stored with different casing.
+	var ownsHash bool
+	err = tx.QueryRow(r.Context(), `SELECT COALESCE(bool_and(book_id = $1), false)
+		FROM book_hashes WHERE LOWER(kosync_hash) = LOWER($2)`, book.ID, hash).Scan(&ownsHash)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to verify document hash")
+		return
+	}
+	if !ownsHash {
+		writeError(w, http.StatusConflict, "document hash already belongs to another book")
 		return
 	}
 
@@ -1049,6 +1074,8 @@ func (s *Server) handleLinkUnlinkedKOSync(w http.ResponseWriter, r *http.Request
 				started_at = COALESCE(reading_progress.started_at, EXCLUDED.started_at),
 				finished_at = COALESCE(reading_progress.finished_at, EXCLUDED.finished_at),
 				position_json = EXCLUDED.position_json,
+				spine_index = NULL, char_offset = NULL, true_percentage = NULL,
+				chapter_title = '', context_snippet = '',
 				updated_at = EXCLUDED.updated_at`,
 			user.ID, book.ID, unlinked.Percentage, unlinked.ProgressLocator,
 			unlinked.Device, unlinked.DeviceID, status, startedAt, finishedAt, nullablePosJSON, unlinked.UpdatedAt,
@@ -1064,10 +1091,12 @@ func (s *Server) handleLinkUnlinkedKOSync(w http.ResponseWriter, r *http.Request
 		}
 	}
 
-	// Backfill book_id on annotations, bookmarks, and reading_sessions previously recorded under this hash.
+	// The destination book's cursor may already be ahead of the sideloaded rows.
 	backfillQueries := []string{
-		`UPDATE annotations SET book_id = ?, updated_at = NOW() WHERE user_id = ? AND LOWER(document_hash) = LOWER(?) AND book_id IS NULL`,
-		`UPDATE bookmarks SET book_id = ?, updated_at = NOW() WHERE user_id = ? AND LOWER(document_hash) = LOWER(?) AND book_id IS NULL`,
+		`UPDATE annotations SET book_id = ?, revision = nextval('sync_revision_seq'), updated_at = NOW()
+		 WHERE user_id = ? AND LOWER(document_hash) = LOWER(?) AND book_id IS NULL`,
+		`UPDATE bookmarks SET book_id = ?, revision = nextval('sync_revision_seq'), updated_at = NOW()
+		 WHERE user_id = ? AND LOWER(document_hash) = LOWER(?) AND book_id IS NULL`,
 		`UPDATE reading_sessions SET book_id = ? WHERE user_id = ? AND LOWER(document_hash) = LOWER(?) AND book_id IS NULL`,
 	}
 	for _, stmt := range backfillQueries {
@@ -1097,15 +1126,14 @@ func (s *Server) handleLinkUnlinkedKOSync(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	if err := library.ReanchorLinkedAnnotations(r.Context(), tx, user.ID, book.ID); err != nil {
+		s.log.Warn("reanchor annotations after kosync link failed", "book_id", book.ID, "error", err)
+	}
+
 	if err := tx.Commit(r.Context()); err != nil {
 		s.log.Error("commit link unlinked kosync tx", "hash", hash, "error", err)
 		writeError(w, http.StatusInternalServerError, "failed to commit link")
 		return
-	}
-
-	// Re-anchor any previously unanchored annotations against the book's EPUB.
-	if _, reanchorErr := s.library.ReanchorUserBookAnnotations(r.Context(), user.ID, book.ID); reanchorErr != nil {
-		s.log.Warn("reanchor annotations after kosync link failed", "book_id", book.ID, "error", reanchorErr)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})

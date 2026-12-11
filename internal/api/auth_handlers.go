@@ -420,17 +420,21 @@ func (s *Server) handleHardcoverImportStatus(w http.ResponseWriter, r *http.Requ
 			`INSERT INTO reading_progress (
 				user_id, book_id, percentage, progress_locator, device, device_id,
 				status, started_at, finished_at, updated_at
-			 ) VALUES (?, ?, ?, '', 'Hardcover Import', 'hardcover', ?, ?, ?, ?)
+			 ) SELECT ?, id, ?, '', 'Hardcover Import', 'hardcover', ?, ?, ?, clock_timestamp()
+			 FROM books WHERE id = ? FOR NO KEY UPDATE
 			 ON CONFLICT (user_id, book_id) DO UPDATE SET
 				percentage = EXCLUDED.percentage,
+				progress_locator = '', position_json = NULL,
+				spine_index = NULL, char_offset = NULL, true_percentage = NULL,
+				chapter_title = '', context_snippet = '',
 				device = EXCLUDED.device,
 				device_id = EXCLUDED.device_id,
 				status = EXCLUDED.status,
 				started_at = COALESCE(reading_progress.started_at, EXCLUDED.started_at),
-				finished_at = COALESCE(reading_progress.finished_at, EXCLUDED.finished_at),
+				finished_at = EXCLUDED.finished_at,
 				updated_at = EXCLUDED.updated_at
 			 WHERE reading_progress.status = ?`,
-			user.ID, localBook.ID, percentage, status, startedAt, finishedAt, now,
+			user.ID, percentage, status, startedAt, finishedAt, localBook.ID,
 			model.ProgressStatusUnread,
 		).ToPgsql()
 		if err != nil {

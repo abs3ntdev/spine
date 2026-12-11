@@ -11,8 +11,54 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/nullism/bqb"
 
+	"github.com/abs3ntdev/spine/internal/epub"
 	"github.com/abs3ntdev/spine/internal/model"
 )
+
+// LockSyncHash serializes first writes even without a progress row. Take it
+// before resolving the hash so a concurrent link cannot strand a new write.
+func LockSyncHash(ctx context.Context, tx pgx.Tx, hash string) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended(lower($1), 0))`, hash)
+	return err
+}
+
+// LockSyncBook orders all aliases of a book, including web edits and EPUB
+// replacement (which updates books). Lock before reading state or calling
+// nextval: a higher revision must not commit ahead of an invisible lower one.
+func LockSyncBook(ctx context.Context, tx pgx.Tx, bookID uuid.UUID) error {
+	_, err := tx.Exec(ctx, `SELECT id FROM books WHERE id=$1 FOR NO KEY UPDATE`, bookID)
+	return err
+}
+
+func (s *Service) withBookSync(ctx context.Context, bookID uuid.UUID, write func(pgx.Tx) error) error {
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := LockSyncBook(ctx, tx, bookID); err != nil {
+			return err
+		}
+		return write(tx)
+	})
+}
+
+// ReanchorLinkedAnnotations runs under the link transaction's book lock. Use
+// a savepoint so a failed best-effort reanchor doesn't abort the link.
+func ReanchorLinkedAnnotations(ctx context.Context, tx pgx.Tx, userID, bookID uuid.UUID) error {
+	return pgx.BeginFunc(ctx, tx, func(tx pgx.Tx) error {
+		var path string
+		err := tx.QueryRow(ctx, `SELECT file_path FROM book_files WHERE book_id=$1 AND variant='standard'`, bookID).Scan(&path)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		dom, err := epub.OpenBookDOM(path)
+		if err != nil {
+			return err
+		}
+		_, _, err = reanchorAnnotationsTx(ctx, tx, dom, bookID, &userID, true)
+		return err
+	})
+}
 
 const bookAnnotationSelectCols = `
 	id, user_id, book_id, document_hash, clipping_id, revision, version, deleted,
@@ -92,7 +138,12 @@ func (s *Service) UpdateBookAnnotation(
 		return nil, fmt.Errorf("build update annotation query: %w", err)
 	}
 
-	a, err := scanBookAnnotation(s.pool.QueryRow(ctx, sqlStr, args...))
+	var a model.Annotation
+	err = s.withBookSync(ctx, bookID, func(tx pgx.Tx) error {
+		var scanErr error
+		a, scanErr = scanBookAnnotation(tx.QueryRow(ctx, sqlStr, args...))
+		return scanErr
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrAnnotationNotFound
@@ -119,14 +170,16 @@ func (s *Service) DeleteBookAnnotation(ctx context.Context, userID, bookID, annI
 	if err != nil {
 		return fmt.Errorf("build delete annotation query: %w", err)
 	}
-	tag, err := s.pool.Exec(ctx, q, args...)
-	if err != nil {
-		return fmt.Errorf("delete annotation: %w", err)
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrAnnotationNotFound
-	}
-	return nil
+	return s.withBookSync(ctx, bookID, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, q, args...)
+		if err != nil {
+			return fmt.Errorf("delete annotation: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrAnnotationNotFound
+		}
+		return nil
+	})
 }
 
 // ListBookBookmarks returns all live bookmarks for a user on a book.
@@ -187,14 +240,16 @@ func (s *Service) DeleteBookBookmark(ctx context.Context, userID, bookID, bmID u
 	if err != nil {
 		return fmt.Errorf("build delete bookmark query: %w", err)
 	}
-	tag, err := s.pool.Exec(ctx, q, args...)
-	if err != nil {
-		return fmt.Errorf("delete bookmark: %w", err)
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrBookmarkNotFound
-	}
-	return nil
+	return s.withBookSync(ctx, bookID, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, q, args...)
+		if err != nil {
+			return fmt.Errorf("delete bookmark: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrBookmarkNotFound
+		}
+		return nil
+	})
 }
 
 // ListBookSessions returns reading sessions and aggregate summary statistics for a user on a book.

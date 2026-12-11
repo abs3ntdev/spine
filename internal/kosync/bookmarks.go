@@ -161,13 +161,14 @@ func (h *Handler) handlePutBookmarks(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
-	bookID, found, err := h.resolveBookID(ctx, doc)
+	tx, bookID, found, err := h.beginDocumentWrite(ctx, doc)
 	if err != nil {
 		h.log.Error("resolve book for put bookmarks", "document", doc, "error", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
 		return
 	}
 
+	defer tx.Rollback(ctx) //nolint:errcheck
 	var bookIDPtr *uuid.UUID
 	if found {
 		idCopy := bookID
@@ -176,14 +177,6 @@ func (h *Handler) handlePutBookmarks(w http.ResponseWriter, r *http.Request) {
 
 	docLower := strings.ToLower(doc)
 	now := time.Now().UTC()
-
-	tx, err := h.pool.Begin(ctx)
-	if err != nil {
-		h.log.Error("begin put bookmarks tx", "error", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
-		return
-	}
-	defer tx.Rollback(ctx) //nolint:errcheck
 
 	usedDT, err := collectUsedBookmarkDatetimes(ctx, tx, user.ID, bookIDPtr, docLower)
 	if err != nil {
@@ -200,10 +193,11 @@ func (h *Handler) handlePutBookmarks(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		// A stale device can replay a live bookmark after another device deleted it.
+		if existing != nil && existing.Deleted {
+			continue
+		}
 		if item.Deleted {
-			if existing != nil && existing.Deleted {
-				continue
-			}
 			if existing != nil {
 				updQ, updArgs, err := bqb.New(
 					`UPDATE bookmarks
@@ -252,7 +246,7 @@ func (h *Handler) handlePutBookmarks(w http.ResponseWriter, r *http.Request) {
 		}
 
 		title := BookmarkTitleFor(item.Name, item.Summary)
-		if existing != nil && !existing.Deleted &&
+		if existing != nil &&
 			existing.Title == title &&
 			existing.XPath == item.XPath &&
 			existing.Name == item.Name &&
@@ -266,7 +260,7 @@ func (h *Handler) handlePutBookmarks(w http.ResponseWriter, r *http.Request) {
 		}
 
 		var koDT, koKey *string
-		if existing != nil && !existing.Deleted && existing.XPath == item.XPath &&
+		if existing != nil && existing.XPath == item.XPath &&
 			existing.KODatetime != nil && *existing.KODatetime != "" {
 			koDT = existing.KODatetime
 			if existing.KOKey != nil && *existing.KOKey != "" {
@@ -286,7 +280,6 @@ func (h *Handler) handlePutBookmarks(w http.ResponseWriter, r *http.Request) {
 			updQ, updArgs, err := bqb.New(
 				`UPDATE bookmarks
 				 SET book_id = COALESCE(book_id, ?),
-				     deleted = FALSE,
 				     xpath = ?, percentage = ?, summary = ?,
 				     si = ?, pc = ?, pp = ?, name = ?, vo = ?, title = ?,
 				     ko_key = ?, ko_datetime = ?,
@@ -321,7 +314,6 @@ func (h *Handler) handlePutBookmarks(w http.ResponseWriter, r *http.Request) {
 				 )
 				 ON CONFLICT (user_id, document_hash, bookmark_id) DO UPDATE SET
 					book_id = COALESCE(bookmarks.book_id, EXCLUDED.book_id),
-					deleted = FALSE,
 					xpath = EXCLUDED.xpath,
 					percentage = EXCLUDED.percentage,
 					summary = EXCLUDED.summary,
@@ -334,7 +326,8 @@ func (h *Handler) handlePutBookmarks(w http.ResponseWriter, r *http.Request) {
 					ko_key = EXCLUDED.ko_key,
 					ko_datetime = EXCLUDED.ko_datetime,
 					revision = nextval('sync_revision_seq'),
-					updated_at = NOW()`,
+					updated_at = NOW()
+				 WHERE NOT bookmarks.deleted`,
 				user.ID, db.NullUUID(bookIDPtr), docLower, item.ID,
 				item.XPath, item.Percentage, item.Summary, item.SI, item.PC, item.PP, item.Name, item.VO, title,
 				koKey, koDT,

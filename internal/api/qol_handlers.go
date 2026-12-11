@@ -16,6 +16,7 @@ import (
 
 	"github.com/abs3ntdev/spine/internal/auth"
 	"github.com/abs3ntdev/spine/internal/hardcover"
+	"github.com/abs3ntdev/spine/internal/jobs"
 	"github.com/abs3ntdev/spine/internal/library"
 	"github.com/abs3ntdev/spine/internal/model"
 )
@@ -286,65 +287,19 @@ func (s *Server) handleBulkBooks(w http.ResponseWriter, r *http.Request) {
 		}
 
 	case bulkActionSetStatus:
-		var stmt string
-		switch parsed.Status {
-		case model.ProgressStatusFinished:
-			stmt = `INSERT INTO reading_progress (
-			            user_id, book_id, percentage, progress_locator, device, device_id,
-			            status, started_at, finished_at, updated_at
-			        )
-			        SELECT ?, b.id, 1.0, '', 'Spine Web', 'web', 'finished', NOW(), NOW(), NOW()
-			        FROM books b
-			        WHERE b.id = ANY(?)
-			        ON CONFLICT (user_id, book_id) DO UPDATE SET
-			            percentage = 1.0,
-			            status = 'finished',
-			            started_at = COALESCE(reading_progress.started_at, NOW()),
-			            finished_at = COALESCE(reading_progress.finished_at, NOW()),
-			            updated_at = NOW()`
-		case model.ProgressStatusUnread:
-			stmt = `INSERT INTO reading_progress (
-			            user_id, book_id, percentage, progress_locator, device, device_id,
-			            status, started_at, finished_at, updated_at
-			        )
-			        SELECT ?, b.id, 0, '', 'Spine Web', 'web', 'unread', NULL, NULL, NOW()
-			        FROM books b
-			        WHERE b.id = ANY(?)
-			        ON CONFLICT (user_id, book_id) DO UPDATE SET
-			            percentage = 0,
-			            status = 'unread',
-			            started_at = NULL,
-			            finished_at = NULL,
-			            updated_at = NOW()`
-		case model.ProgressStatusReading:
-			stmt = `INSERT INTO reading_progress (
-			            user_id, book_id, percentage, progress_locator, device, device_id,
-			            status, started_at, finished_at, updated_at
-			        )
-			        SELECT ?, b.id, 0, '', 'Spine Web', 'web', 'reading', NOW(), NULL, NOW()
-			        FROM books b
-			        WHERE b.id = ANY(?)
-			        ON CONFLICT (user_id, book_id) DO UPDATE SET
-			            percentage = CASE WHEN reading_progress.percentage > 0 THEN reading_progress.percentage ELSE 0 END,
-			            status = 'reading',
-			            started_at = COALESCE(reading_progress.started_at, NOW()),
-			            finished_at = NULL,
-			            updated_at = NOW()`
-		}
-
-		sqlStr, args, err := bqb.New(stmt, user.ID, parsed.BookIDs).ToPgsql()
-		if err != nil {
-			s.log.Error("build bulk set status query", "error", err)
-			writeError(w, http.StatusInternalServerError, "failed to update reading status")
-			return
-		}
-		tag, err := s.pool.Exec(r.Context(), sqlStr, args...)
+		updated, err := s.library.SetBulkStatus(r.Context(), user.ID, parsed.BookIDs, parsed.Status)
 		if err != nil {
 			s.log.Error("bulk set status", "user_id", user.ID, "status", parsed.Status, "error", err)
 			writeError(w, http.StatusInternalServerError, "failed to update reading status")
 			return
 		}
-		affected = int(tag.RowsAffected())
+		affected = len(updated)
+		for _, rp := range updated {
+			err := jobs.EnqueuePushHardcoverProgress(r.Context(), s.river, user.ID, rp.BookID, rp.Percentage)
+			if err != nil {
+				s.log.Warn("enqueue push_hardcover_progress failed", "book_id", rp.BookID, "user_id", user.ID, "error", err)
+			}
+		}
 
 	case bulkActionDelete:
 		for _, bookID := range parsed.BookIDs {

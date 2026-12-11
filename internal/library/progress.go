@@ -23,10 +23,6 @@ func (s *Service) SetManualProgress(
 	percentage float64,
 	explicitStatus string,
 ) (*model.ReadingProgress, error) {
-	if _, err := s.GetBook(ctx, bookID); err != nil {
-		return nil, err
-	}
-
 	if math.IsNaN(percentage) || percentage < 0 {
 		percentage = 0
 	}
@@ -43,7 +39,10 @@ func (s *Service) SetManualProgress(
 			percentage = 1.0
 		}
 	case model.ProgressStatusReading:
-		// keep percentage as supplied
+		// Respect an explicit position unless the user is restarting a completed book.
+		if percentage == 1 {
+			percentage = 0.05
+		}
 	default:
 		switch {
 		case percentage >= 0.95:
@@ -55,31 +54,44 @@ func (s *Service) SetManualProgress(
 		}
 	}
 
-	now := time.Now().UTC()
-	var startedAt *time.Time
-	var finishedAt *time.Time
-	if status == model.ProgressStatusReading || status == model.ProgressStatusFinished {
-		t := now
-		startedAt = &t
-	}
-	if status == model.ProgressStatusFinished {
-		t := now
-		finishedAt = &t
-	}
-
-	tx, err := s.pool.Begin(ctx)
+	updated, err := s.setWebProgress(ctx, userID, []uuid.UUID{bookID}, status, &percentage)
 	if err != nil {
-		return nil, fmt.Errorf("begin set progress tx: %w", err)
+		return nil, err
 	}
-	defer tx.Rollback(ctx) //nolint:errcheck
+	if len(updated) == 0 {
+		return nil, ErrBookNotFound
+	}
+	return &updated[0], nil
+}
 
-	q, args, err := bqb.New(
-		`INSERT INTO reading_progress (user_id, book_id, percentage, progress_locator, device, device_id, status, started_at, finished_at, updated_at)
-		 VALUES (?, ?, ?, '', 'Spine Web', 'web', ?, ?, ?, ?)
+// SetBulkStatus changes only existing books, retaining in-progress percentages for reading.
+func (s *Service) SetBulkStatus(
+	ctx context.Context, userID uuid.UUID, bookIDs []uuid.UUID, status string,
+) ([]model.ReadingProgress, error) {
+	return s.setWebProgress(ctx, userID, bookIDs, status, nil)
+}
+
+// Lock books in stable order before writing progress. The event and the new
+// percentage come from the same upsert, even when a bulk request skips IDs.
+func (s *Service) setWebProgress(
+	ctx context.Context, userID uuid.UUID, bookIDs []uuid.UUID, status string, percentage *float64,
+) ([]model.ReadingProgress, error) {
+	rows, err := s.pool.Query(ctx, `WITH changed AS (
+		 INSERT INTO reading_progress (user_id, book_id, percentage, device, device_id, status, started_at, finished_at, updated_at)
+		 SELECT $1, id, COALESCE($4::float8, CASE $3 WHEN 'finished' THEN 1 WHEN 'reading' THEN 0.05 ELSE 0 END),
+		        'Spine Web', 'web', $3, CASE WHEN $3 <> 'unread' THEN now() END,
+		        CASE WHEN $3 = 'finished' THEN now() END, clock_timestamp()
+		 FROM books WHERE id = ANY($2) ORDER BY id FOR NO KEY UPDATE
 		 ON CONFLICT (user_id, book_id) DO UPDATE SET
-		     percentage = EXCLUDED.percentage,
-		     device = EXCLUDED.device,
-		     device_id = EXCLUDED.device_id,
+		     -- Device percentages can disagree with canonical status. Keep the entire
+		     -- position only when reapplying Reading without an explicit percentage.
+		     (percentage, progress_locator, position_json, device, device_id,
+		      spine_index, char_offset, true_percentage, chapter_title, context_snippet) = (
+		         SELECT p.percentage, p.progress_locator, p.position_json, p.device, p.device_id,
+		                p.spine_index, p.char_offset, p.true_percentage, p.chapter_title, p.context_snippet
+		         FROM (SELECT (CASE WHEN $4 IS NULL AND $3 = 'reading' AND reading_progress.status = 'reading'
+		                            THEN reading_progress ELSE EXCLUDED END).*) AS p
+		     ),
 		     status = EXCLUDED.status,
 		     started_at = CASE
 		         WHEN EXCLUDED.status = 'unread' THEN NULL
@@ -92,39 +104,16 @@ func (s *Service) SetManualProgress(
 		     updated_at = EXCLUDED.updated_at
 		 RETURNING user_id, book_id, percentage, progress_locator, device, device_id, status,
 		           spine_index, char_offset, true_percentage, chapter_title, context_snippet,
-		           started_at, finished_at, updated_at`,
-		userID, bookID, percentage, status, startedAt, finishedAt, now,
-	).ToPgsql()
+		           started_at, finished_at, updated_at
+		), logged AS (
+		 INSERT INTO progress_events (user_id, book_id, document_hash, device, device_id,
+		                              percentage, progress_locator, accepted, reject_reason)
+		 SELECT user_id, book_id, 'manual', device, device_id, percentage, progress_locator, TRUE, '' FROM changed
+		) SELECT * FROM changed`, userID, bookIDs, status, percentage)
 	if err != nil {
-		return nil, fmt.Errorf("build set manual progress query: %w", err)
+		return nil, fmt.Errorf("set web progress: %w", err)
 	}
-
-	var rp model.ReadingProgress
-	if err := tx.QueryRow(ctx, q, args...).Scan(
-		&rp.UserID, &rp.BookID, &rp.Percentage, &rp.ProgressLocator,
-		&rp.Device, &rp.DeviceID, &rp.Status,
-		&rp.SpineIndex, &rp.CharOffset, &rp.TruePercentage, &rp.ChapterTitle, &rp.ContextSnippet,
-		&rp.StartedAt, &rp.FinishedAt, &rp.UpdatedAt,
-	); err != nil {
-		return nil, fmt.Errorf("upsert manual progress: %w", err)
-	}
-
-	evQ, evArgs, err := bqb.New(
-		`INSERT INTO progress_events (user_id, book_id, document_hash, device, device_id, percentage, progress_locator, accepted, reject_reason)
-		 VALUES (?, ?, 'manual', 'Spine Web', 'web', ?, '', TRUE, '')`,
-		userID, bookID, rp.Percentage,
-	).ToPgsql()
-	if err != nil {
-		return nil, fmt.Errorf("build manual progress event query: %w", err)
-	}
-	if _, err := tx.Exec(ctx, evQ, evArgs...); err != nil {
-		return nil, fmt.Errorf("insert manual progress event: %w", err)
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("commit manual progress tx: %w", err)
-	}
-	return &rp, nil
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[model.ReadingProgress])
 }
 
 // GetReadingProgress fetches a user's progress for a book, returning (nil, nil) if none exists.

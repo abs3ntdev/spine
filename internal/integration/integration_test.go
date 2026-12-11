@@ -683,16 +683,30 @@ func TestEndToEndPostgres18(t *testing.T) {
 		defer cpPut.Body.Close()
 		assertStatus(t, cpPut, http.StatusOK)
 
-		// Pulling via standard hash restores rich position + synthesized crengine XPointer in progress!
-		cpGet := doReq(t, http.DefaultClient, http.MethodGet, ts.URL+"/syncs/progress/"+stdPartialMD5, nil, adminHeaders)
-		defer cpGet.Body.Close()
-		assertStatus(t, cpGet, http.StatusOK)
-		var cpProg struct {
+		type syncProgress struct {
 			Progress   string         `json:"progress"`
 			Percentage float64        `json:"percentage"`
 			Position   map[string]any `json:"position"`
 		}
-		decodeJSON(t, cpGet.Body, &cpProg)
+		pullProgress := func() syncProgress {
+			t.Helper()
+			resp := doReq(
+				t,
+				http.DefaultClient,
+				http.MethodGet,
+				ts.URL+"/syncs/progress/"+stdPartialMD5,
+				nil,
+				adminHeaders,
+			)
+			defer resp.Body.Close()
+			assertStatus(t, resp, http.StatusOK)
+			var progress syncProgress
+			decodeJSON(t, resp.Body, &progress)
+			return progress
+		}
+
+		// Pulling via the standard hash restores both the rich position and synthesized XPointer.
+		cpProg := pullProgress()
 		if !strings.HasPrefix(cpProg.Progress, "/body/DocFragment[2]/") {
 			t.Fatalf("expected synthesized crengine XPointer in chapter 2, got %q", cpProg.Progress)
 		}
@@ -903,6 +917,15 @@ func TestEndToEndPostgres18(t *testing.T) {
 		}, nil)
 		defer finResp.Body.Close()
 		assertStatus(t, finResp, http.StatusOK)
+
+		// Marking the book finished must clear both the XPointer and the rich position.
+		finished := pullProgress()
+		if finished.Percentage != 1 {
+			t.Fatalf("expected 100%% after manual finish, got %v", finished.Percentage)
+		}
+		if finished.Progress != "" || finished.Position != nil {
+			t.Fatalf("manual finish left a stale device position: %+v", finished)
+		}
 
 		logResp := doReq(t, adminClient, http.MethodGet, fmt.Sprintf("%s/api/v1/reading-log?year=%d", ts.URL, time.Now().UTC().Year()), nil, nil)
 		defer logResp.Body.Close()
@@ -1153,13 +1176,21 @@ func TestEndToEndPostgres18(t *testing.T) {
 			"x-auth-key":  bobKOSyncKey,
 		}
 
-		// Set alice's book back to reading (preserves crengine XPointer in progress_locator).
+		// Restart reading manually without a device locator.
 		progResp := doJSON(t, adminClient, http.MethodPost, ts.URL+"/api/v1/books/"+uploadedDetail.Book.ID.String()+"/progress", map[string]any{
-			"percentage": 0.65,
+			"percentage": 0.60,
 			"status":     "reading",
 		}, nil)
 		defer progResp.Body.Close()
 		assertStatus(t, progResp, http.StatusOK)
+		var restarted model.ReadingProgress
+		decodeJSON(t, progResp.Body, &restarted)
+		if restarted.Status != model.ProgressStatusReading || math.Abs(restarted.Percentage-0.60) > 1e-6 {
+			t.Fatalf("expected reading at 60%% after manual restart, got %+v", restarted)
+		}
+		if restarted.ProgressLocator != "" || restarted.FinishedAt != nil {
+			t.Fatalf("manual restart retained a locator or finish time: %+v", restarted)
+		}
 
 		// Compute expected bytes and partial_md5 of the current (post-replace) standard EPUB on disk.
 		currentStdFile, err := libSvc.GetBookFile(ctx, uploadedDetail.Book.ID, model.VariantStandard)
@@ -1173,6 +1204,32 @@ func TestEndToEndPostgres18(t *testing.T) {
 		currentStdPartialMD5, err := epub.PartialMD5(currentStdFile.FilePath)
 		if err != nil {
 			t.Fatalf("PartialMD5(current standard) failed: %v", err)
+		}
+
+		// The replacement EPUB moved the original chapter-two paragraph to p[2].
+		const shelfXPointer = "/body/DocFragment[2]/body/p[2]/text().12"
+		push := doJSON(
+			t,
+			http.DefaultClient,
+			http.MethodPut,
+			ts.URL+"/kosync/syncs/progress",
+			map[string]any{
+				"document":   currentStdPartialMD5,
+				"progress":   shelfXPointer,
+				"percentage": 0.65,
+				"device":     "Kobo Libra 2",
+				"device_id":  "kobo-libra-01",
+			},
+			aliceHeaders,
+		)
+		defer push.Body.Close()
+		assertStatus(t, push, http.StatusOK)
+		var result struct {
+			Accepted bool `json:"accepted"`
+		}
+		decodeJSON(t, push.Body, &result)
+		if !result.Accepted {
+			t.Fatal("KOSync rejected the new position for the replacement EPUB")
 		}
 
 		// Unauthorized requests must return 401.
@@ -1297,8 +1354,8 @@ func TestEndToEndPostgres18(t *testing.T) {
 		if gotBook.Status != model.ProgressStatusReading {
 			t.Fatalf("expected status reading, got %q", gotBook.Status)
 		}
-		if !strings.HasPrefix(gotBook.Progress, "/body/DocFragment[") {
-			t.Fatalf("expected crengine XPointer progress, got %q", gotBook.Progress)
+		if gotBook.Progress != shelfXPointer || gotBook.Device != "Kobo Libra 2" {
+			t.Fatalf("expected Kobo Libra 2 at %q, got %+v", shelfXPointer, gotBook)
 		}
 		if math.Abs(gotBook.Percentage-0.65) > 1e-6 {
 			t.Fatalf("expected percentage 0.65, got %v", gotBook.Percentage)

@@ -19,6 +19,7 @@ import (
 	"github.com/abs3ntdev/spine/internal/auth"
 	"github.com/abs3ntdev/spine/internal/db"
 	"github.com/abs3ntdev/spine/internal/epub"
+	"github.com/abs3ntdev/spine/internal/library"
 	"github.com/abs3ntdev/spine/internal/model"
 )
 
@@ -154,6 +155,7 @@ type putProgressRequest struct {
 type putProgressResponse struct {
 	Document  string `json:"document"`
 	Timestamp int64  `json:"timestamp"`
+	Accepted  bool   `json:"accepted"`
 }
 
 type getProgressResponse struct {
@@ -204,18 +206,21 @@ func (h *Handler) handlePutProgress(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
-	now := time.Now().UTC()
-
-	bookID, found, err := h.resolveBookID(ctx, req.Document)
+	tx, bookID, found, err := h.beginDocumentWrite(ctx, req.Document)
 	if err != nil {
 		h.log.Error("resolve kosync document hash", "error", err, "document", req.Document)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
 		return
 	}
 
+	defer tx.Rollback(ctx) //nolint:errcheck
+
+	var decision ProgressDecision
+	var canon *epub.CanonicalPosition
+	var eventBookID *uuid.UUID
 	if found {
-		var canon *epub.CanonicalPosition
-		if dom := h.loadBookDOM(ctx, bookID); dom != nil {
+		eventBookID = &bookID
+		if dom := h.loadBookDOM(ctx, tx, bookID); dom != nil {
 			if strings.TrimSpace(req.Progress) != "" {
 				canon = epub.ResolveXPointerPosition(dom, req.Progress)
 			}
@@ -234,31 +239,33 @@ func (h *Handler) handlePutProgress(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		ts, triggerHook, hookPct, err := h.applyBookProgress(ctx, user.ID, bookID, req, canon, posJSON, now)
-		if err != nil {
-			h.log.Error("apply book progress", "error", err, "book_id", bookID, "user_id", user.ID)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
-			return
-		}
-		if triggerHook && h.onProgressUpdated != nil {
-			h.onProgressUpdated(ctx, user, bookID, hookPct)
-		}
-		writeJSON(w, http.StatusOK, putProgressResponse{
-			Document:  req.Document,
-			Timestamp: ts.UTC().Unix(),
-		})
-		return
+		decision, err = applyBookProgress(ctx, tx, user.ID, bookID, req, canon, posJSON)
+	} else {
+		decision, err = applyUnlinkedProgress(ctx, tx, user.ID, req, posJSON, hint)
 	}
 
-	ts, err := h.applyUnlinkedProgress(ctx, user.ID, req, posJSON, hint, now)
+	if err == nil && !decision.NoOp {
+		err = insertProgressEvent(ctx, tx, user.ID, eventBookID, req, decision)
+	}
+	if err == nil {
+		err = tx.Commit(ctx)
+	}
 	if err != nil {
-		h.log.Error("apply unlinked kosync progress", "error", err, "document", req.Document, "user_id", user.ID)
+		h.log.Error("apply kosync progress", "error", err, "document", req.Document, "user_id", user.ID)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
 		return
 	}
+	if found && decision.TriggerHardcover && h.onProgressUpdated != nil {
+		hookPct := decision.Percentage
+		if canon != nil && canon.TruePercentage > 0 {
+			hookPct = ClampPercentage(canon.TruePercentage)
+		}
+		h.onProgressUpdated(ctx, user, bookID, hookPct)
+	}
 	writeJSON(w, http.StatusOK, putProgressResponse{
 		Document:  req.Document,
-		Timestamp: ts.UTC().Unix(),
+		Timestamp: decision.Timestamp.Unix(),
+		Accepted:  decision.Accepted,
 	})
 }
 
@@ -371,7 +378,35 @@ func (h *Handler) handleGetProgress(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+type rowQuerier interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+func (h *Handler) beginDocumentWrite(ctx context.Context, hash string) (pgx.Tx, uuid.UUID, bool, error) {
+	tx, err := h.pool.Begin(ctx)
+	if err != nil {
+		return nil, uuid.Nil, false, err
+	}
+	if err := library.LockSyncHash(ctx, tx, hash); err != nil {
+		_ = tx.Rollback(ctx)
+		return nil, uuid.Nil, false, err
+	}
+	bookID, found, err := resolveBookID(ctx, tx, hash)
+	if err == nil && found {
+		err = library.LockSyncBook(ctx, tx, bookID)
+	}
+	if err != nil {
+		_ = tx.Rollback(ctx)
+		return nil, uuid.Nil, false, err
+	}
+	return tx, bookID, found, nil
+}
+
 func (h *Handler) resolveBookID(ctx context.Context, hash string) (uuid.UUID, bool, error) {
+	return resolveBookID(ctx, h.pool, hash)
+}
+
+func resolveBookID(ctx context.Context, db rowQuerier, hash string) (uuid.UUID, bool, error) {
 	q, args, err := bqb.New(
 		`SELECT book_id FROM book_hashes WHERE kosync_hash = ? OR LOWER(kosync_hash) = LOWER(?) LIMIT 1`,
 		hash, hash,
@@ -380,7 +415,7 @@ func (h *Handler) resolveBookID(ctx context.Context, hash string) (uuid.UUID, bo
 		return uuid.Nil, false, err
 	}
 	var bookID uuid.UUID
-	err = h.pool.QueryRow(ctx, q, args...).Scan(&bookID)
+	err = db.QueryRow(ctx, q, args...).Scan(&bookID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return uuid.Nil, false, nil
 	}
@@ -390,7 +425,7 @@ func (h *Handler) resolveBookID(ctx context.Context, hash string) (uuid.UUID, bo
 	return bookID, true, nil
 }
 
-func (h *Handler) loadBookDOM(ctx context.Context, bookID uuid.UUID) *epub.BookDOM {
+func (h *Handler) loadBookDOM(ctx context.Context, db rowQuerier, bookID uuid.UUID) *epub.BookDOM {
 	if h.domCache == nil {
 		return nil
 	}
@@ -402,7 +437,7 @@ func (h *Handler) loadBookDOM(ctx context.Context, bookID uuid.UUID) *epub.BookD
 		return nil
 	}
 	var filePath string
-	if err := h.pool.QueryRow(ctx, q, args...).Scan(&filePath); err != nil {
+	if err := db.QueryRow(ctx, q, args...).Scan(&filePath); err != nil {
 		return nil
 	}
 	if strings.TrimSpace(filePath) == "" {
@@ -416,20 +451,14 @@ func (h *Handler) loadBookDOM(ctx context.Context, bookID uuid.UUID) *epub.BookD
 	return dom
 }
 
-func (h *Handler) applyBookProgress(
+func applyBookProgress(
 	ctx context.Context,
+	tx pgx.Tx,
 	userID, bookID uuid.UUID,
 	req putProgressRequest,
 	canon *epub.CanonicalPosition,
 	posJSON []byte,
-	now time.Time,
-) (time.Time, bool, float64, error) {
-	tx, err := h.pool.Begin(ctx)
-	if err != nil {
-		return time.Time{}, false, 0, err
-	}
-	defer tx.Rollback(ctx) //nolint:errcheck
-
+) (ProgressDecision, error) {
 	q, args, err := bqb.New(
 		`SELECT percentage, progress_locator, true_percentage, spine_index, char_offset, status, started_at, finished_at, updated_at
 		 FROM reading_progress
@@ -438,7 +467,7 @@ func (h *Handler) applyBookProgress(
 		userID, bookID,
 	).ToPgsql()
 	if err != nil {
-		return time.Time{}, false, 0, err
+		return ProgressDecision{}, err
 	}
 
 	var existing *ExistingProgress
@@ -450,13 +479,13 @@ func (h *Handler) applyBookProgress(
 	if err == nil {
 		existing = &ex
 	} else if !errors.Is(err, pgx.ErrNoRows) {
-		return time.Time{}, false, 0, err
+		return ProgressDecision{}, err
 	}
 
-	decision := EvaluateProgressWithTimestamp(existing, req.Percentage, req.Progress, canon, len(posJSON) > 0, req.Timestamp, now)
+	decision := EvaluateProgressWithTimestamp(existing, req.Percentage, req.Progress, canon, len(posJSON) > 0, req.Timestamp, time.Now())
 
 	if decision.NoOp {
-		return decision.Timestamp, false, 0, nil
+		return decision, nil
 	}
 
 	var nullablePosJSON any
@@ -471,10 +500,10 @@ func (h *Handler) applyBookProgress(
 			nullablePosJSON, userID, bookID,
 		).ToPgsql()
 		if err != nil {
-			return time.Time{}, false, 0, err
+			return ProgressDecision{}, err
 		}
 		if _, err := tx.Exec(ctx, smQ, smArgs...); err != nil {
-			return time.Time{}, false, 0, err
+			return ProgressDecision{}, err
 		}
 	} else if decision.Accepted {
 		var (
@@ -521,66 +550,49 @@ func (h *Handler) applyBookProgress(
 			nullablePosJSON, spineIndex, charOffset, truePct, chapterTitle, contextSnippet,
 		).ToPgsql()
 		if err != nil {
-			return time.Time{}, false, 0, err
+			return ProgressDecision{}, err
 		}
 		if _, err := tx.Exec(ctx, upQ, upArgs...); err != nil {
-			return time.Time{}, false, 0, err
+			return ProgressDecision{}, err
 		}
 	}
 
-	if err := insertProgressEvent(ctx, tx, userID, &bookID, req, decision); err != nil {
-		return time.Time{}, false, 0, err
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return time.Time{}, false, 0, err
-	}
-
-	hookPct := decision.Percentage
-	if canon != nil && canon.TruePercentage > 0 {
-		hookPct = ClampPercentage(canon.TruePercentage)
-	}
-	return decision.Timestamp, decision.TriggerHardcover, hookPct, nil
+	return decision, nil
 }
 
-func (h *Handler) applyUnlinkedProgress(
+func applyUnlinkedProgress(
 	ctx context.Context,
+	tx pgx.Tx,
 	userID uuid.UUID,
 	req putProgressRequest,
 	posJSON []byte,
 	hint *DocumentHint,
-	now time.Time,
-) (time.Time, error) {
-	tx, err := h.pool.Begin(ctx)
-	if err != nil {
-		return time.Time{}, err
-	}
-	defer tx.Rollback(ctx) //nolint:errcheck
-
+) (ProgressDecision, error) {
 	q, args, err := bqb.New(
-		`SELECT percentage, progress_locator, updated_at
+		`SELECT percentage, progress_locator, updated_at, document_hash
 		 FROM unlinked_kosync_progress
-		 WHERE user_id = ? AND document_hash = ?
+		 WHERE user_id = ? AND LOWER(document_hash) = LOWER(?)
+		 ORDER BY updated_at DESC LIMIT 1
 		 FOR UPDATE`,
 		userID, req.Document,
 	).ToPgsql()
 	if err != nil {
-		return time.Time{}, err
+		return ProgressDecision{}, err
 	}
 
 	var existing *ExistingProgress
 	var ex ExistingProgress
-	err = tx.QueryRow(ctx, q, args...).Scan(&ex.Percentage, &ex.ProgressLocator, &ex.UpdatedAt)
+	err = tx.QueryRow(ctx, q, args...).Scan(&ex.Percentage, &ex.ProgressLocator, &ex.UpdatedAt, &req.Document)
 	if err == nil {
 		existing = &ex
 	} else if !errors.Is(err, pgx.ErrNoRows) {
-		return time.Time{}, err
+		return ProgressDecision{}, err
 	}
 
-	decision := EvaluateProgressWithTimestamp(existing, req.Percentage, req.Progress, nil, len(posJSON) > 0, req.Timestamp, now)
+	decision := EvaluateProgressWithTimestamp(existing, req.Percentage, req.Progress, nil, len(posJSON) > 0, req.Timestamp, time.Now())
 
 	if decision.NoOp {
-		return decision.Timestamp, nil
+		return decision, nil
 	}
 
 	var nullablePosJSON any
@@ -612,21 +624,14 @@ func (h *Handler) applyUnlinkedProgress(
 			nullablePosJSON, titleHint, authorsHint, decision.Timestamp,
 		).ToPgsql()
 		if err != nil {
-			return time.Time{}, err
+			return ProgressDecision{}, err
 		}
 		if _, err := tx.Exec(ctx, upQ, upArgs...); err != nil {
-			return time.Time{}, err
+			return ProgressDecision{}, err
 		}
 	}
 
-	if err := insertProgressEvent(ctx, tx, userID, nil, req, decision); err != nil {
-		return time.Time{}, err
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return time.Time{}, err
-	}
-	return decision.Timestamp, nil
+	return decision, nil
 }
 
 func insertProgressEvent(
