@@ -1070,17 +1070,46 @@ func TestEndToEndPostgres18(t *testing.T) {
 			t.Fatalf("expected 2 locked_fields, got %+v", lockedDetail.Book.LockedFields)
 		}
 
-		// F. The linked device's locator is 55 runes into the paragraph.
-		// CrossPoint smoothing retained it even though the older char_offset differs.
-		if cpProg.Progress != "/body/DocFragment[2]/body/p[1]/text().55" {
-			t.Fatalf("unexpected position before replacement: %q", cpProg.Progress)
+		// F. Sync a fresh KOReader position after the manual finish, which can clear device locators.
+		const originalLocator = "/body/DocFragment[2]/body/p[1]/text().55"
+		positionPut := doJSON(
+			t,
+			http.DefaultClient,
+			http.MethodPut,
+			ts.URL+"/syncs/progress",
+			map[string]any{
+				"document":   stdPartialMD5,
+				"progress":   originalLocator,
+				"percentage": 0.90,
+				"device":     "Kobo Libra 2",
+				"device_id":  "kobo-libra-01",
+			},
+			adminHeaders,
+		)
+		defer positionPut.Body.Close()
+		assertStatus(t, positionPut, http.StatusOK)
+
+		bookURL := ts.URL + "/api/v1/books/" + uploadedDetail.Book.ID.String()
+		originalResp := doReq(t, adminClient, http.MethodGet, bookURL, nil, nil)
+		defer originalResp.Body.Close()
+		assertStatus(t, originalResp, http.StatusOK)
+		var original model.BookDetail
+		decodeJSON(t, originalResp.Body, &original)
+		before := original.ReadingProgress
+		if before == nil || before.ProgressLocator != originalLocator {
+			t.Fatalf("position before replacement: want %s, got %+v", originalLocator, before)
 		}
+		if before.CharOffset == nil || *before.CharOffset != len("Chapter Two")+55 ||
+			!strings.Contains(before.ContextSnippet, "Chapter TwoSecond chapter") {
+			t.Fatalf("unexpected original EPUB position: %+v", before)
+		}
+
 		shiftedEPUB := filepath.Join(t.TempDir(), "left-hand-of-spine-v2.epub")
 		buildSyntheticEPUB(t, shiftedEPUB, "The Left Hand of Spine", "Ursula K. Tester", makeColorPNG(t, 600, 600), map[string][]byte{
 			"text/ch1.xhtml": []byte(`<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Chapter One</h1><p>Added epigraph shifting paragraphs down.</p><p>First chapter paragraph with a reference to the cover.</p></body></html>`),
 			"text/ch2.xhtml": []byte(`<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Chapter Two</h1><p>New intro sentence.</p><p>Second chapter paragraph for XPointer verification across devices.</p></body></html>`),
 		})
-		replaceURL := ts.URL + "/api/v1/books/" + uploadedDetail.Book.ID.String() + "/replace"
+		replaceURL := bookURL + "/replace"
 		const wantLocator = "/body/DocFragment[2]/body/p[2]/text().55"
 		// Replacing with the same file again must not move the cursor back.
 		for range 2 {
