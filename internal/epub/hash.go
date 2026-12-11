@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -17,8 +18,9 @@ import (
 const (
 	partialMD5Step = 1024
 	partialMD5Size = 1024
-	maxBaseRunes   = 120
-	maxBaseBytes   = 255 - len(" (12345678).epub") // Reserve the library's collision suffix.
+	// KOReader limits names to 120 runes and spine.koplugin trims at 180 bytes.
+	maxBaseRunes = 120 - len(".epub")
+	maxBaseBytes = 180 - len(".epub")
 )
 
 // PartialMD5 computes the exact KOReader/CrossPoint partial MD5 hash of a file.
@@ -108,20 +110,30 @@ func SanitizeFilename(authorsText, title string) string {
 		base = "book"
 	}
 
-	count := 0
-	for i, r := range base {
-		if count == maxBaseRunes || i+utf8.RuneLen(r) > maxBaseBytes {
-			base = trimDotsAndSpaces(base[:i])
-			break
-		}
-		count++
-	}
-
+	base = truncateStem(base, 0)
 	if isFAT32ReservedName(base) {
 		base += "_"
 	}
 
 	return base + ".epub"
+}
+
+// NumberedFilename adds a collision suffix to a sanitized EPUB name.
+func NumberedFilename(name string, n int) string {
+	suffix := " (" + strconv.Itoa(n) + ")"
+	base := truncateStem(strings.TrimSuffix(name, ".epub"), len(suffix))
+	return base + suffix + ".epub"
+}
+
+func truncateStem(base string, suffixBytes int) string {
+	var runes int
+	for i, r := range base {
+		if runes == maxBaseRunes-suffixBytes || i+utf8.RuneLen(r) > maxBaseBytes-suffixBytes {
+			return trimDotsAndSpaces(base[:i])
+		}
+		runes++
+	}
+	return base
 }
 
 func cleanFilenamePart(s string) string {

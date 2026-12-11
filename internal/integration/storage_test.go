@@ -10,12 +10,15 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
+	"mime"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -27,8 +30,10 @@ import (
 	"github.com/abs3ntdev/spine/internal/crypto"
 	"github.com/abs3ntdev/spine/internal/db"
 	"github.com/abs3ntdev/spine/internal/epub"
+	"github.com/abs3ntdev/spine/internal/kosync"
 	"github.com/abs3ntdev/spine/internal/library"
 	"github.com/abs3ntdev/spine/internal/model"
+	"github.com/abs3ntdev/spine/internal/opds"
 )
 
 type storageFixture struct {
@@ -114,11 +119,11 @@ func TestStorageSameTitle(t *testing.T) {
 	if t.Failed() {
 		t.FailNow()
 	}
+	names := make(map[string]bool)
 	for i, book := range books {
 		file := book.Files[0]
-		if file.FileName != "Writer - Same Title.epub" {
-			t.Errorf("unexpected download name %q", file.FileName)
-		}
+		names[file.FileName] = true
+		s.checkFilenameOwner(t, file.FileName, book.Book.ID)
 		data, err := os.ReadFile(file.FilePath)
 		if err != nil {
 			t.Fatal(err)
@@ -126,6 +131,139 @@ func TestStorageSameTitle(t *testing.T) {
 		chapter := extractXHTMLEntries(t, data)["OEBPS/text/ch1.xhtml"]
 		if !bytes.Contains(chapter, fmt.Appendf(nil, "Edition %d", i)) {
 			t.Errorf("edition %d overwritten: %s", i, chapter)
+		}
+	}
+	if len(names) != count || !names["Writer - Same Title.epub"] {
+		t.Errorf("expected %d distinct names including the friendly name, got %v", count, names)
+	}
+}
+
+func (s storageFixture) checkFilenameOwner(t *testing.T, name string, want uuid.UUID) {
+	t.Helper()
+	var owner uuid.UUID
+	err := s.pool.QueryRow(t.Context(), `SELECT book_id FROM book_hashes
+		WHERE kosync_hash=$1 AND kind='filename_md5' AND variant='standard'`, epub.FilenameMD5(name)).Scan(&owner)
+	if err != nil || owner != want {
+		t.Errorf("filename %q resolved to %s (%v), want %s", name, owner, err, want)
+	}
+}
+
+func TestStorageFilenameHistory(t *testing.T) {
+	s := newStorageFixture(t)
+	ctx := t.Context()
+	first, err := s.ImportEPUB(ctx, library.ImportParams{SourcePath: storageEPUB(t, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldName := first.Files[0].FileName
+	title := strings.Repeat("海", 120)
+	renamed, err := s.UpdateBook(ctx, uuid.Nil, first.Book.ID, library.UpdateBookParams{Title: &title})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// No current file uses oldName, but a device can still sync under it.
+	second, err := s.ImportEPUB(ctx, library.ImportParams{SourcePath: storageEPUB(t, 2), OriginalFilename: oldName})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := second.Book.ID
+	edited, err := s.UpdateBook(ctx, uuid.Nil, id, library.UpdateBookParams{Title: &title})
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := edited.Files[0].FileName
+	replaced, err := s.ReplaceBookEPUB(ctx, uuid.Nil, id, storageEPUB(t, 3), oldName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := replaced.Book.Files[0].FileName; got != name {
+		t.Errorf("replacement changed download name from %q to %q", name, got)
+	}
+	for _, n := range []string{renamed.Files[0].FileName, name} {
+		tooLong := len(n) > 180 || utf8.RuneCountInString(n) > 120
+		if tooLong || !utf8.ValidString(n) || !strings.HasSuffix(n, ".epub") {
+			t.Errorf("invalid device filename (%d bytes): %q", len(n), n)
+		}
+	}
+	s.checkFilenameOwner(t, oldName, first.Book.ID)
+	s.checkFilenameOwner(t, renamed.Files[0].FileName, first.Book.ID)
+	s.checkFilenameOwner(t, second.Files[0].FileName, id)
+	s.checkFilenameOwner(t, name, id)
+}
+
+func TestStorageDownloadNames(t *testing.T) {
+	s := newStorageFixture(t)
+	ctx := t.Context()
+	authSvc := auth.NewService(s.pool, crypto.NewBox("storage-integration-test-secret-key"), s.cfg.Auth, nil)
+	user, err := authSvc.CreateUser(ctx, auth.CreateUserParams{Username: "reader", Password: "reader-secret-123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, _, err := authSvc.CreateSession(ctx, user.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shelf, err := s.CreateShelf(ctx, user.ID, "Devices", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ImportEPUB(ctx, library.ImportParams{SourcePath: storageEPUB(t, 1)}); err != nil {
+		t.Fatal(err)
+	}
+	book, err := s.ImportEPUB(ctx, library.ImportParams{SourcePath: storageEPUB(t, 2), ShelfID: &shelf.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := book.Book.ID
+	want := book.Files[0].FileName
+	if want == "Writer - Same Title.epub" {
+		t.Error("second book reused the first book's download name")
+	}
+	router := api.NewServer(api.ServerParams{
+		Config: s.cfg, Pool: s.pool, Library: s.Service, Auth: authSvc,
+		KOSync: kosync.NewHandler(s.pool, authSvc, nil, nil),
+		OPDS:   opds.NewHandler(s.cfg, authSvc, s.Service, nil),
+	}).Router()
+	get := func(path string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: session})
+		req.Header.Set("x-auth-user", user.Username)
+		req.Header.Set("x-auth-key", auth.MD5Hex("reader-secret-123"))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: %d %s", path, rec.Code, rec.Body)
+		}
+		return rec
+	}
+	for _, path := range []string{"/api/v1/koreader/books", "/api/v1/koreader/shelves/devices"} {
+		var list struct {
+			Books []struct {
+				ID       uuid.UUID `json:"id"`
+				FileName string    `json:"file_name"`
+			} `json:"books"`
+		}
+		decodeJSON(t, get(path).Body, &list)
+		var found bool
+		for _, item := range list.Books {
+			if item.ID == id && item.FileName == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("%s missing book %s with file_name %q", path, id, want)
+		}
+	}
+	download := "/books/" + id.String() + "/download"
+	for _, path := range []string{
+		"/api/v1" + download,
+		"/api/v1/koreader" + download,
+		"/opds/t/" + user.OPDSToken + download + "?variant=picco",
+	} {
+		_, params, err := mime.ParseMediaType(get(path).Header().Get("Content-Disposition"))
+		if err != nil || params["filename"] != want {
+			t.Errorf("%s: got filename %q (%v), want %q", path, params["filename"], err, want)
 		}
 	}
 }

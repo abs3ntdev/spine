@@ -588,8 +588,6 @@ func (s *Service) ImportEPUB(ctx context.Context, p ImportParams) (*model.BookDe
 	if err != nil {
 		return nil, fmt.Errorf("compute managed partial md5: %w", err)
 	}
-	managedFileName := epub.SanitizeFilename(authorsText, title)
-	managedFilenameMD5 := epub.FilenameMD5(managedFileName)
 
 	var coverRelPath string
 	if len(coverData) > 0 {
@@ -647,6 +645,10 @@ func (s *Service) ImportEPUB(ctx context.Context, p ImportParams) (*model.BookDe
 		return nil, fmt.Errorf("insert book: %w", err)
 	}
 
+	managedFileName, err := allocateFilename(ctx, tx, book, 1)
+	if err != nil {
+		return nil, err
+	}
 	insertFileQ, insertFileArgs, err := bqb.New(
 		`INSERT INTO book_files (book_id, variant, file_path, file_name, size_bytes, sha256, metadata_rev)
 		 VALUES (?, ?, ?, ?, ?, ?, 1)
@@ -671,7 +673,6 @@ func (s *Service) ImportEPUB(ctx context.Context, p ImportParams) (*model.BookDe
 		rev  int
 	}{
 		{hash: bakedPartialMD5, kind: model.HashKindPartialMD5, rev: 1},
-		{hash: managedFilenameMD5, kind: model.HashKindFilenameMD5, rev: 1},
 	}
 	if rawPartialMD5 != "" && rawPartialMD5 != bakedPartialMD5 {
 		hashes = append(hashes, struct {
@@ -682,7 +683,7 @@ func (s *Service) ImportEPUB(ctx context.Context, p ImportParams) (*model.BookDe
 	}
 	if p.OriginalFilename != "" {
 		origMD5 := epub.FilenameMD5(filepath.Base(p.OriginalFilename))
-		if origMD5 != "" && origMD5 != managedFilenameMD5 {
+		if origMD5 != "" && origMD5 != epub.FilenameMD5(managedFileName) {
 			hashes = append(hashes, struct {
 				hash string
 				kind string
@@ -941,8 +942,6 @@ func (s *Service) UpdateBook(ctx context.Context, userID, bookID uuid.UUID, p Up
 	if err != nil {
 		return nil, fmt.Errorf("compute rebaked partial md5: %w", err)
 	}
-	managedFileName := epub.SanitizeFilename(book.AuthorsText, book.Title)
-	filenameMD5 := epub.FilenameMD5(managedFileName)
 
 	authorsJSON, err := json.Marshal(book.Authors)
 	if err != nil {
@@ -986,6 +985,10 @@ func (s *Service) UpdateBook(ctx context.Context, userID, bookID uuid.UUID, p Up
 		return nil, fmt.Errorf("update book: %w", err)
 	}
 
+	managedFileName, err := allocateFilename(ctx, tx, book, newRev)
+	if err != nil {
+		return nil, err
+	}
 	updFileQ, updFileArgs, err := bqb.New(
 		`UPDATE book_files SET
 			file_path = ?,
@@ -1005,9 +1008,6 @@ func (s *Service) UpdateBook(ctx context.Context, userID, bookID uuid.UUID, p Up
 
 	// Append new hashes without ever deleting historical hashes.
 	if err := insertBookHashTx(ctx, tx, partialMD5, book.ID, model.HashKindPartialMD5, model.VariantStandard, newRev); err != nil {
-		return nil, err
-	}
-	if err := insertBookHashTx(ctx, tx, filenameMD5, book.ID, model.HashKindFilenameMD5, model.VariantStandard, newRev); err != nil {
 		return nil, err
 	}
 
@@ -1101,8 +1101,6 @@ func (s *Service) ReplaceBookEPUB(
 	if err != nil {
 		return nil, fmt.Errorf("compute replaced partial md5: %w", err)
 	}
-	managedFileName := epub.SanitizeFilename(book.AuthorsText, book.Title)
-	managedFilenameMD5 := epub.FilenameMD5(managedFileName)
 
 	newDOM, err := epub.OpenBookDOM(destPath)
 	if err != nil {
@@ -1120,6 +1118,10 @@ func (s *Service) ReplaceBookEPUB(
 		return nil, fmt.Errorf("update book rev: %w", err)
 	}
 
+	managedFileName, err := allocateFilename(ctx, tx, book, newRev)
+	if err != nil {
+		return nil, err
+	}
 	updFileQ, updFileArgs, err := bqb.New(
 		`UPDATE book_files SET
 			file_path = ?,
@@ -1141,9 +1143,6 @@ func (s *Service) ReplaceBookEPUB(
 	if err := insertBookHashTx(ctx, tx, bakedPartialMD5, book.ID, model.HashKindPartialMD5, model.VariantStandard, newRev); err != nil {
 		return nil, err
 	}
-	if err := insertBookHashTx(ctx, tx, managedFilenameMD5, book.ID, model.HashKindFilenameMD5, model.VariantStandard, newRev); err != nil {
-		return nil, err
-	}
 	if rawPartialMD5 != "" && rawPartialMD5 != bakedPartialMD5 {
 		if err := insertBookHashTx(ctx, tx, rawPartialMD5, book.ID, model.HashKindPartialMD5, model.VariantStandard, 0); err != nil {
 			return nil, err
@@ -1151,7 +1150,7 @@ func (s *Service) ReplaceBookEPUB(
 	}
 	if origFilename != "" {
 		origMD5 := epub.FilenameMD5(filepath.Base(origFilename))
-		if origMD5 != "" && origMD5 != managedFilenameMD5 {
+		if origMD5 != "" && origMD5 != epub.FilenameMD5(managedFileName) {
 			if err := insertBookHashTx(ctx, tx, origMD5, book.ID, model.HashKindFilenameMD5, model.VariantStandard, 0); err != nil {
 				return nil, err
 			}
@@ -1851,8 +1850,20 @@ func (s *Service) fetchShelfIDsForBooks(ctx context.Context, userID uuid.UUID, b
 }
 
 func insertBookHashTx(ctx context.Context, tx pgx.Tx, hash string, bookID uuid.UUID, kind, variant string, rev int) error {
+	_, err := claimBookHashTx(ctx, tx, hash, bookID, kind, variant, rev)
+	return err
+}
+
+func claimBookHashTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	hash string,
+	bookID uuid.UUID,
+	kind, variant string,
+	rev int,
+) (bool, error) {
 	if strings.TrimSpace(hash) == "" {
-		return nil
+		return false, nil
 	}
 	q, args, err := bqb.New(
 		`INSERT INTO book_hashes (kosync_hash, book_id, kind, variant, metadata_rev)
@@ -1865,12 +1876,13 @@ func insertBookHashTx(ctx context.Context, tx pgx.Tx, hash string, bookID uuid.U
 		hash, bookID, kind, variant, rev,
 	).ToPgsql()
 	if err != nil {
-		return fmt.Errorf("build insert book_hash query: %w", err)
+		return false, fmt.Errorf("build insert book_hash query: %w", err)
 	}
-	if _, err := tx.Exec(ctx, q, args...); err != nil {
-		return fmt.Errorf("insert book_hash: %w", err)
+	tag, err := tx.Exec(ctx, q, args...)
+	if err != nil {
+		return false, fmt.Errorf("insert book_hash: %w", err)
 	}
-	return nil
+	return tag.RowsAffected() == 1, nil
 }
 
 type rowScanner interface {
