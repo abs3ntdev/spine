@@ -169,6 +169,10 @@ func (s *Server) handleUploadBook(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, err.Error())
 			return
 		}
+		if errors.Is(err, library.ErrInvalidEPUB) {
+			writeError(w, http.StatusUnprocessableEntity, library.ErrInvalidEPUB.Error())
+			return
+		}
 		s.log.Error("import uploaded epub", "filename", header.Filename, "error", err)
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("failed to import book: %v", err))
 		return
@@ -490,6 +494,10 @@ func (s *Server) handleReplaceBookEPUB(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if errors.Is(err, library.ErrBookNotFound) || errors.Is(err, library.ErrFileNotFound) {
 			writeError(w, http.StatusNotFound, "book not found")
+			return
+		}
+		if errors.Is(err, library.ErrInvalidEPUB) {
+			writeError(w, http.StatusUnprocessableEntity, library.ErrInvalidEPUB.Error())
 			return
 		}
 		s.log.Error("replace book epub", "book_id", bookID, "filename", header.Filename, "error", err)
