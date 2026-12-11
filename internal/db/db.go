@@ -30,8 +30,8 @@ func validateSchema(schema string) error {
 	return nil
 }
 
-// Open configures a PostgreSQL connection pool, optionally scoping connections
-// to a custom schema via search_path, and verifies connectivity with Ping.
+// Open pins the pool's search_path to the configured schema, if provided,
+// and verifies connectivity with Ping.
 func Open(ctx context.Context, databaseURL, schema string) (*pgxpool.Pool, error) {
 	if err := validateSchema(schema); err != nil {
 		return nil, err
@@ -42,11 +42,12 @@ func Open(ctx context.Context, databaseURL, schema string) (*pgxpool.Pool, error
 		return nil, fmt.Errorf("parse database url: %w", err)
 	}
 
-	if schema != "" && schema != "public" {
+	if schema != "" {
 		if poolCfg.ConnConfig.RuntimeParams == nil {
 			poolCfg.ConnConfig.RuntimeParams = make(map[string]string)
 		}
-		poolCfg.ConnConfig.RuntimeParams["search_path"] = schema
+		// Match the quoted identifiers used by CREATE SCHEMA and River.
+		poolCfg.ConnConfig.RuntimeParams["search_path"] = pgx.Identifier{schema}.Sanitize()
 	}
 
 	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
