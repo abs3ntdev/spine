@@ -19,6 +19,7 @@ import { coverUrl, formatAuthors } from '../lib/format'
 import { useTheme } from '../lib/theme'
 import type { BookDetail } from '../lib/types'
 import { BookCover } from './BookCover'
+import { Overlay } from './Modal'
 
 interface CommandPaletteProps {
   open: boolean
@@ -61,11 +62,8 @@ export function CommandPalette({ open, onClose, onOpenUpload }: CommandPalettePr
       setActiveIndex(0)
       return
     }
-    const prevOverflow = document.body.style.overflow
-    document.body.style.overflow = 'hidden'
     const focusTimer = window.setTimeout(() => inputRef.current?.focus(), 10)
     return () => {
-      document.body.style.overflow = prevOverflow
       window.clearTimeout(focusTimer)
     }
   }, [open])
@@ -78,7 +76,7 @@ export function CommandPalette({ open, onClose, onOpenUpload }: CommandPalettePr
   }, [query])
 
   const booksQuery = useQuery({
-    queryKey: ['command-palette', 'books', debouncedQuery],
+    queryKey: ['books', 'command-palette', debouncedQuery],
     queryFn: () =>
       api.listBooks({
         q: debouncedQuery || undefined,
@@ -191,10 +189,7 @@ export function CommandPalette({ open, onClose, onOpenUpload }: CommandPalettePr
   useEffect(() => {
     if (!open) return
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault()
-        onClose()
-      } else if (e.key === 'ArrowDown') {
+      if (e.key === 'ArrowDown') {
         e.preventDefault()
         setActiveIndex((prev) => (allItems.length === 0 ? 0 : (prev + 1) % allItems.length))
       } else if (e.key === 'ArrowUp') {
@@ -226,10 +221,9 @@ export function CommandPalette({ open, onClose, onOpenUpload }: CommandPalettePr
   const actionOffset = bookItems.length + filteredNav.length
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-start justify-center px-4 pt-[12vh] sm:pt-[15vh]"
-      role="dialog"
-      aria-modal="true"
+    <Overlay
+      onDismiss={onClose}
+      className="items-start justify-center px-4 pt-[12vh] sm:pt-[15vh]"
       aria-label="Command palette"
     >
       <div
@@ -388,6 +382,6 @@ export function CommandPalette({ open, onClose, onOpenUpload }: CommandPalettePr
           <span className="font-mono text-[10px] text-fg-subtle">Spine</span>
         </div>
       </div>
-    </div>
+    </Overlay>
   )
 }

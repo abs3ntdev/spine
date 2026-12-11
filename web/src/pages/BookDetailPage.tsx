@@ -33,6 +33,7 @@ import { BookCover } from '../components/BookCover'
 import { CoverPickerModal } from '../components/CoverPickerModal'
 import { EditBookModal } from '../components/EditBookModal'
 import { api } from '../lib/api'
+import { forgetBooks, invalidateBooks } from '../lib/bookCache'
 import {
   coverUrl,
   downloadBookUrl,
@@ -144,6 +145,10 @@ function slugifyFilename(title: string): string {
 
 export function BookDetailPage() {
   const { id } = useParams<{ id: string }>()
+  return id ? <BookDetailView key={id} id={id} /> : null
+}
+
+function BookDetailView({ id }: { id: string }) {
   const navigate = useNavigate()
   const qc = useQueryClient()
   const replaceInputRef = useRef<HTMLInputElement>(null)
@@ -165,38 +170,33 @@ export function BookDetailPage() {
 
   const bookQuery = useQuery({
     queryKey: ['book', id],
-    queryFn: () => api.getBook(id!),
-    enabled: Boolean(id),
+    queryFn: () => api.getBook(id),
   })
 
   const eventsQuery = useQuery({
     queryKey: ['book', id, 'events'],
-    queryFn: () => api.getProgressEvents(id!),
-    enabled: Boolean(id),
+    queryFn: () => api.getProgressEvents(id),
   })
 
   const syncHistoryQuery = useQuery({
     queryKey: ['sync', 'events', 'book', id],
-    queryFn: () => api.listSyncEvents({ book_id: id!, limit: 10 }),
-    enabled: Boolean(id) && syncHistoryOpen,
+    queryFn: () => api.listSyncEvents({ book_id: id, limit: 10 }),
+    enabled: syncHistoryOpen,
   })
 
   const annotationsQuery = useQuery({
     queryKey: ['book', id, 'annotations'],
-    queryFn: () => api.listBookAnnotations(id!),
-    enabled: Boolean(id),
+    queryFn: () => api.listBookAnnotations(id),
   })
 
   const bookmarksQuery = useQuery({
     queryKey: ['book', id, 'bookmarks'],
-    queryFn: () => api.listBookBookmarks(id!),
-    enabled: Boolean(id),
+    queryFn: () => api.listBookBookmarks(id),
   })
 
   const sessionsQuery = useQuery({
     queryKey: ['book', id, 'sessions'],
-    queryFn: () => api.listBookSessions(id!),
-    enabled: Boolean(id),
+    queryFn: () => api.listBookSessions(id),
   })
 
   const shelvesQuery = useQuery({
@@ -206,14 +206,9 @@ export function BookDetailPage() {
 
   const progressMutation = useMutation({
     mutationFn: (payload: { percentage: number; status?: string; force?: boolean }) =>
-      api.updateProgress(id!, payload),
+      api.updateProgress(id, payload),
     onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ['book', id] })
-      void qc.invalidateQueries({ queryKey: ['book', id, 'events'] })
-      void qc.invalidateQueries({ queryKey: ['sync', 'events'] })
-      void qc.invalidateQueries({ queryKey: ['books'] })
-      void qc.invalidateQueries({ queryKey: ['series'] })
-      void qc.invalidateQueries({ queryKey: ['reading-log'] })
+      invalidateBooks(qc, id)
       setCustomPct('')
     },
   })
@@ -221,40 +216,35 @@ export function BookDetailPage() {
   const toggleShelfMutation = useMutation({
     mutationFn: async ({ shelfId, inShelf }: { shelfId: string; inShelf: boolean }) => {
       if (inShelf) {
-        await api.removeBookFromShelf(shelfId, id!)
+        await api.removeBookFromShelf(shelfId, id)
       } else {
-        await api.addBookToShelf(shelfId, id!)
+        await api.addBookToShelf(shelfId, id)
       }
     },
     onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ['book', id] })
+      invalidateBooks(qc, id)
       void qc.invalidateQueries({ queryKey: ['shelves'] })
-      void qc.invalidateQueries({ queryKey: ['books'] })
     },
   })
 
   const deleteMutation = useMutation({
-    mutationFn: () => api.deleteBook(id!),
+    mutationFn: () => api.deleteBook(id),
     onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ['books'] })
+      forgetBooks(qc, [id])
+      invalidateBooks(qc, id)
       void qc.invalidateQueries({ queryKey: ['shelves'] })
-      void qc.invalidateQueries({ queryKey: ['series'] })
-      navigate('/', { replace: true })
     },
   })
 
   const uploadCoverMutation = useMutation({
-    mutationFn: (file: File) => api.uploadBookCover(id!, file),
+    mutationFn: (file: File) => api.uploadBookCover(id, file),
     onSuccess: (updated) => {
       setActionError(null)
       setStatusBanner('Cover image updated.')
       if (updated?.book) {
         qc.setQueryData(['book', id], updated)
       }
-      void qc.invalidateQueries({ queryKey: ['book', id] })
-      void qc.invalidateQueries({ queryKey: ['books'] })
-      void qc.invalidateQueries({ queryKey: ['series'] })
-      void qc.invalidateQueries({ queryKey: ['reading-log'] })
+      invalidateBooks(qc, id)
     },
     onError: (err) => {
       setStatusBanner(null)
@@ -263,19 +253,14 @@ export function BookDetailPage() {
   })
 
   const replaceFileMutation = useMutation({
-    mutationFn: (file: File) => api.replaceBookFile(id!, file),
+    mutationFn: (file: File) => api.replaceBookFile(id, file),
     onSuccess: (res) => {
       setActionError(null)
       setStatusBanner(formatReplaceSummary(res))
       if (res.book) {
         qc.setQueryData(['book', id], res.book)
       }
-      void qc.invalidateQueries({ queryKey: ['book', id] })
-      void qc.invalidateQueries({ queryKey: ['book', id, 'annotations'] })
-      void qc.invalidateQueries({ queryKey: ['book', id, 'bookmarks'] })
-      void qc.invalidateQueries({ queryKey: ['book', id, 'events'] })
-      void qc.invalidateQueries({ queryKey: ['sync', 'events'] })
-      void qc.invalidateQueries({ queryKey: ['books'] })
+      invalidateBooks(qc, id)
     },
     onError: (err) => {
       setStatusBanner(null)
@@ -285,7 +270,7 @@ export function BookDetailPage() {
 
   const updateAnnotationMutation = useMutation({
     mutationFn: ({ annId, note, color }: { annId: string; note: string; color: string }) =>
-      api.updateBookAnnotation(id!, annId, { note, color }),
+      api.updateBookAnnotation(id, annId, { note, color }),
     onSuccess: () => {
       setEditingAnnId(null)
       void qc.invalidateQueries({ queryKey: ['book', id, 'annotations'] })
@@ -293,14 +278,14 @@ export function BookDetailPage() {
   })
 
   const deleteAnnotationMutation = useMutation({
-    mutationFn: (annId: string) => api.deleteBookAnnotation(id!, annId),
+    mutationFn: (annId: string) => api.deleteBookAnnotation(id, annId),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['book', id, 'annotations'] })
     },
   })
 
   const deleteBookmarkMutation = useMutation({
-    mutationFn: (bmId: string) => api.deleteBookBookmark(id!, bmId),
+    mutationFn: (bmId: string) => api.deleteBookBookmark(id, bmId),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['book', id, 'bookmarks'] })
     },
@@ -459,7 +444,9 @@ export function BookDetailPage() {
               <span className="text-xs font-medium text-danger-fg">Delete?</span>
               <button
                 type="button"
-                onClick={() => deleteMutation.mutate()}
+                onClick={() => deleteMutation.mutate(undefined, {
+                  onSuccess: () => navigate('/', { replace: true }),
+                })}
                 disabled={deleteMutation.isPending}
                 className="rounded-md bg-danger-solid px-2 py-0.5 text-xs font-medium text-white cursor-pointer"
               >
@@ -504,6 +491,9 @@ export function BookDetailPage() {
         </div>
       )}
 
+      {deleteMutation.isError && (
+        <p role="alert" className="text-sm text-danger-fg">{deleteMutation.error.message}</p>
+      )}
       {actionError && (
         <div className="flex items-center justify-between gap-3 rounded-xl border border-danger-border bg-danger-soft px-4 py-3 text-sm text-danger-fg">
           <span>{actionError}</span>
@@ -975,6 +965,9 @@ export function BookDetailPage() {
           {/* Shelves Section */}
           <section className="rounded-xl border border-border bg-surface-raised p-5 space-y-3">
             <h2 className="font-display text-lg text-fg">Shelves</h2>
+            {toggleShelfMutation.isError && (
+              <p role="alert" className="text-sm text-danger-fg">{toggleShelfMutation.error.message}</p>
+            )}
             {shelves.length === 0 ? (
               <p className="text-sm text-fg-muted">
                 Create a shelf in the sidebar to organize this book.

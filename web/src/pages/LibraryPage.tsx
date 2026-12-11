@@ -28,6 +28,7 @@ import { BookCover } from '../components/BookCover'
 import { Modal } from '../components/Modal'
 import { UploadModal } from '../components/UploadModal'
 import { api } from '../lib/api'
+import { forgetBooks, invalidateBooks } from '../lib/bookCache'
 import {
   coverUrl,
   downloadBookUrl,
@@ -145,7 +146,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
   // Escape exits select mode / clears selection / closes menus
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return
+      if (e.key !== 'Escape' || document.querySelector('dialog[open]')) return
       if (bulkDeleteOpen) return
       if (openCardMenuId) {
         setOpenCardMenuId(null)
@@ -272,6 +273,11 @@ export function LibraryPage({ user }: LibraryPageProps) {
     placeholderData: (prev) => prev,
   })
 
+  const showActionError = (err: Error) => {
+    setFeedbackMessage(null)
+    setFeedbackError(err.message)
+  }
+
   const bulkMutation = useMutation({
     mutationFn: (payload: BulkBooksRequest) => api.bulkBooks(payload),
     onSuccess: (res, variables) => {
@@ -294,6 +300,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
           STATUS_OPTIONS.find((s) => s.value === variables.status)?.label ?? variables.status
         showFeedback(`Marked ${count} ${noun} as ${label}`)
       } else if (variables.action === 'delete') {
+        forgetBooks(qc, variables.book_ids)
         showFeedback(`Deleted ${count} ${noun}`)
       }
 
@@ -307,30 +314,27 @@ export function LibraryPage({ user }: LibraryPageProps) {
         }
       }
 
-      void qc.invalidateQueries({ queryKey: ['books'] })
+      invalidateBooks(qc)
       void qc.invalidateQueries({ queryKey: ['shelves'] })
-      void qc.invalidateQueries({ queryKey: ['series'] })
-      void qc.invalidateQueries({ queryKey: ['reading-log'] })
     },
-    onError: (err) => {
-      setFeedbackMessage(null)
-      setFeedbackError(err instanceof Error ? err.message : 'Bulk action failed.')
-    },
+    onError: showActionError,
   })
 
   const markReadMutation = useMutation({
     mutationFn: (bookId: string) =>
       api.updateProgress(bookId, { percentage: 1, status: 'finished', force: true }),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ['books'] })
-      void qc.invalidateQueries({ queryKey: ['series'] })
-      void qc.invalidateQueries({ queryKey: ['reading-log'] })
+    onSuccess: (_, bookId) => {
+      invalidateBooks(qc, bookId)
+      showFeedback('Marked as read')
     },
+    onError: showActionError,
   })
 
   const deleteShelfMutation = useMutation({
     mutationFn: (id: string) => api.deleteShelf(id),
+    onError: showActionError,
     onSuccess: () => {
+      invalidateBooks(qc)
       void qc.invalidateQueries({ queryKey: ['shelves'] })
       navigate('/', { replace: true })
     },
@@ -720,7 +724,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
               </div>
             )}
             {feedbackError && (
-              <div className="inline-flex items-center gap-2 rounded-full border border-danger-border bg-danger-soft px-3.5 py-1.5 text-xs font-medium text-danger-fg">
+              <div role="alert" className="inline-flex items-center gap-2 rounded-full border border-danger-border bg-danger-soft px-3.5 py-1.5 text-xs font-medium text-danger-fg">
                 <span>{feedbackError}</span>
                 <button
                   type="button"
@@ -1086,6 +1090,9 @@ export function LibraryPage({ user }: LibraryPageProps) {
           <span className="font-mono font-medium text-fg tabular-nums">{selectedIds.size}</span>{' '}
           {selectedIds.size === 1 ? 'volume' : 'volumes'} from Spine. This cannot be undone.
         </p>
+        {bulkMutation.isError && bulkMutation.variables.action === 'delete' && (
+          <p role="alert" className="mt-3 text-sm text-danger-fg">{bulkMutation.error.message}</p>
+        )}
       </Modal>
 
       <UploadModal
@@ -1290,7 +1297,7 @@ function BookGridCard({
           <span
             title="Finished"
             className={`absolute top-2 right-2 flex h-5 w-5 items-center justify-center rounded-full bg-success-solid text-white shadow-xs transition-opacity ${
-              selectMode ? '' : 'group-hover:opacity-0 group-focus-within:opacity-0'
+              selectMode ? '' : 'group-hover:opacity-0 group-focus-within:opacity-0 [@media(hover:none)]:hidden'
             }`}
           >
             <Check className="h-3 w-3" />
@@ -1304,7 +1311,7 @@ function BookGridCard({
             className={`absolute top-2 right-2 z-20 transition-opacity ${
               menuOpen
                 ? 'opacity-100'
-                : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100'
+                : 'pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100'
             }`}
           >
             <button
@@ -1334,7 +1341,7 @@ function BookGridCard({
             <a
               href={downloadBookUrl(book.id, 'standard')}
               title="Download EPUB"
-              className="pointer-events-auto inline-flex items-center gap-1 rounded-md border border-border bg-surface-raised/95 px-2 py-1 text-[11px] font-medium text-fg backdrop-blur-xs hover:bg-fill-hover"
+              className="group-hover:pointer-events-auto focus:pointer-events-auto inline-flex items-center gap-1 rounded-md border border-border bg-surface-raised/95 px-2 py-1 text-[11px] font-medium text-fg backdrop-blur-xs hover:bg-fill-hover"
             >
               <Download className="h-3 w-3" />
               EPUB
@@ -1344,7 +1351,7 @@ function BookGridCard({
                 type="button"
                 onClick={onMarkRead}
                 title="Mark as read"
-                className="pointer-events-auto inline-flex items-center gap-1 rounded-md bg-primary px-2 py-1 text-[11px] font-medium text-primary-fg hover:bg-primary-hover cursor-pointer"
+                className="group-hover:pointer-events-auto focus:pointer-events-auto inline-flex items-center gap-1 rounded-md bg-primary px-2 py-1 text-[11px] font-medium text-primary-fg hover:bg-primary-hover cursor-pointer"
               >
                 <Check className="h-3 w-3" />
                 Mark read

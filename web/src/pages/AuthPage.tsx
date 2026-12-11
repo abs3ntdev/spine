@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react'
-import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { useNavigate } from 'react-router'
+import { useMutation } from '@tanstack/react-query'
+import { setSession } from '../lib/session'
 import { Loader2, Moon, Sun } from 'lucide-react'
 import { api } from '../lib/api'
 import { useTheme } from '../lib/theme'
@@ -10,8 +10,6 @@ interface AuthPageProps {
 }
 
 export function AuthPage({ mode }: AuthPageProps) {
-  const navigate = useNavigate()
-  const qc = useQueryClient()
   const { theme, toggleTheme } = useTheme()
 
   const [username, setUsername] = useState('')
@@ -34,10 +32,8 @@ export function AuthPage({ mode }: AuthPageProps) {
         password,
       })
     },
-    onSuccess: async () => {
-      await qc.invalidateQueries({ queryKey: ['auth', 'status'] })
-      navigate('/', { replace: true })
-    },
+    gcTime: 0,
+    onSuccess: ({ user }) => setSession(user),
   })
 
   const handleSubmit = (e: FormEvent) => {

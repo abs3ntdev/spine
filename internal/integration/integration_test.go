@@ -1796,6 +1796,53 @@ func TestEndToEndPostgres18(t *testing.T) {
 		noTokenSeriesResp.Body.Close()
 		assertStatus(t, noTokenSeriesResp, http.StatusBadRequest)
 	})
+
+	t.Run("patch_nullable_metadata", func(t *testing.T) {
+		endpoint := ts.URL + "/api/v1/books/" + uploadedDetail.Book.ID.String()
+		patch := func(fields map[string]any) model.Book {
+			t.Helper()
+			resp := doJSON(t, adminClient, http.MethodPatch, endpoint, fields, nil)
+			defer resp.Body.Close()
+			assertStatus(t, resp, http.StatusOK)
+			var detail model.BookDetail
+			decodeJSON(t, resp.Body, &detail)
+			return detail.Book
+		}
+
+		patch(map[string]any{
+			"hardcover_id": 42, "hardcover_edition_id": 43,
+			"series_name": "Cycle", "series_index": 1.5,
+			"isbn13": "9781234567890", "published_year": 2001, "page_count": 300,
+		})
+		book := patch(map[string]any{"description": "Only change the description"})
+		if book.HardcoverID == nil || *book.HardcoverID != 42 ||
+			book.HardcoverEditionID == nil || *book.HardcoverEditionID != 43 ||
+			book.SeriesIndex == nil || *book.SeriesIndex != 1.5 ||
+			book.ISBN13 == nil || *book.ISBN13 != "9781234567890" ||
+			book.PublishedYear == nil || *book.PublishedYear != 2001 ||
+			book.PageCount == nil || *book.PageCount != 300 {
+			t.Fatalf("omitted metadata not preserved: %+v", book)
+		}
+
+		book = patch(map[string]any{"hardcover_edition_id": nil})
+		if book.HardcoverEditionID != nil || book.HardcoverID == nil {
+			t.Error("clearing the edition should retain only the Hardcover book link")
+		}
+		patch(map[string]any{"hardcover_edition_id": 44})
+		book = patch(map[string]any{
+			"locked_fields": []string{"title"}, "hardcover_id": nil,
+			"series_index": nil, "isbn13": nil, "published_year": nil, "page_count": nil,
+		})
+		if book.HardcoverID != nil || book.HardcoverEditionID != nil {
+			t.Error("unlinking Hardcover should clear both IDs")
+		}
+		if book.SeriesIndex != nil || book.SeriesName == nil || *book.SeriesName != "Cycle" {
+			t.Error("clearing the index should retain only the series name")
+		}
+		if book.ISBN13 != nil || book.PublishedYear != nil || book.PageCount != nil {
+			t.Error("explicit null should clear ISBN, year and page count even alongside lock changes")
+		}
+	})
 }
 
 // --- Database isolation helper ---

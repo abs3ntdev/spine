@@ -2,8 +2,9 @@ import { useEffect, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Check, ChevronDown, ChevronRight, FileText, Loader2, Sparkles } from 'lucide-react'
 import { api } from '../lib/api'
+import { invalidateBooks } from '../lib/bookCache'
 import { formatBytes } from '../lib/format'
-import type { Download, Shelf } from '../lib/types'
+import type { CandidateFile, Download, Shelf } from '../lib/types'
 import { HardcoverPicker, type HardcoverSelection } from './HardcoverPicker'
 import { Modal } from './Modal'
 
@@ -18,6 +19,10 @@ interface FileSelectionState {
   shelfId: string
   hardcover: HardcoverSelection | null
   pickerOpen: boolean
+}
+
+function isSupported(file: CandidateFile) {
+  return file.format ? /^k?epub$/i.test(file.format) : /\.epub$/i.test(file.name)
 }
 
 function cleanFileNameForSearch(name: string): string {
@@ -37,9 +42,8 @@ export function ReviewImportModal({ download, onClose, shelves }: ReviewImportMo
     const initial: Record<string, FileSelectionState> = {}
     const files = download.candidate_files ?? []
     for (const f of files) {
-      const isEpub = f.name.toLowerCase().endsWith('.epub') || f.format?.toLowerCase() === 'epub'
       initial[f.path] = {
-        selected: isEpub || files.length === 1,
+        selected: isSupported(f),
         shelfId: download.target_shelf_id ?? '',
         hardcover: null,
         pickerOpen: false,
@@ -53,22 +57,21 @@ export function ReviewImportModal({ download, onClose, shelves }: ReviewImportMo
       if (!download) throw new Error('No download selected')
       const files = download.candidate_files ?? []
       const selections = files
-        .filter((f) => rows[f.path]?.selected)
+        .filter((f) => isSupported(f) && rows[f.path]?.selected)
         .map((f) => {
           const state = rows[f.path]
           return {
             path: f.path,
             hardcover_id: state?.hardcover?.book.id,
             hardcover_edition_id: state?.hardcover?.edition?.id,
-            shelf_id: state?.shelfId || undefined,
+            shelf_id: state.shelfId,
           }
         })
       return api.importDownload(download.id, selections)
     },
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['downloads'] })
-      void qc.invalidateQueries({ queryKey: ['books'] })
-      void qc.invalidateQueries({ queryKey: ['series'] })
+      invalidateBooks(qc)
       void qc.invalidateQueries({ queryKey: ['shelves'] })
       onClose()
     },
@@ -128,7 +131,7 @@ export function ReviewImportModal({ download, onClose, shelves }: ReviewImportMo
     >
       <div className="space-y-4">
         <p className="text-sm text-fg-muted">
-          This release contains multiple ebook files. Choose which volumes to import into Spine and
+          Choose which EPUB files to import into Spine and
           optionally match each file to its Hardcover entry.
         </p>
 
@@ -152,6 +155,7 @@ export function ReviewImportModal({ download, onClose, shelves }: ReviewImportMo
                   <label className="flex items-center gap-3 flex-1 min-w-0 cursor-pointer">
                     <input
                       type="checkbox"
+                      disabled={!isSupported(file)}
                       checked={state.selected}
                       onChange={(e) => updateRow(file.path, { selected: e.target.checked })}
                       className="h-4 w-4 rounded accent-primary"
@@ -162,6 +166,7 @@ export function ReviewImportModal({ download, onClose, shelves }: ReviewImportMo
                       <p className="font-mono text-xs text-fg-muted tabular-nums">
                         {formatBytes(file.size_bytes)}
                         {file.format ? ` · ${file.format.toUpperCase()}` : ''}
+                        {!isSupported(file) && ' · Unsupported format (EPUB only)'}
                       </p>
                     </div>
                   </label>

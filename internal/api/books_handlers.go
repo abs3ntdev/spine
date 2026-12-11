@@ -245,16 +245,14 @@ func (s *Server) handleUpdateBook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Detect explicit null series_name in JSON to allow clearing a series.
+	// Pointer fields alone cannot distinguish an omitted key from explicit null.
 	var rawMap map[string]json.RawMessage
-	_ = json.Unmarshal(rawBody, &rawMap)
-	clearSeries := false
-	if rawVal, ok := rawMap["series_name"]; ok {
-		trimmed := strings.TrimSpace(string(rawVal))
-		if trimmed == "null" || trimmed == `""` {
-			clearSeries = true
-		}
+	if err := json.Unmarshal(rawBody, &rawMap); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid metadata object")
+		return
 	}
+	isNull := func(key string) bool { return string(rawMap[key]) == "null" }
+	clearSeries := isNull("series_name") || (req.SeriesName != nil && strings.TrimSpace(*req.SeriesName) == "")
 
 	hcTok, _ := s.auth.DecryptHardcoverToken(user)
 
@@ -263,6 +261,12 @@ func (s *Server) handleUpdateBook(w http.ResponseWriter, r *http.Request) {
 		Authors:              req.Authors,
 		SeriesName:           req.SeriesName,
 		ClearSeries:          clearSeries,
+		ClearSeriesIndex:     isNull("series_index"),
+		ClearISBN13:          isNull("isbn13"),
+		ClearPublishedYear:   isNull("published_year"),
+		ClearPageCount:       isNull("page_count"),
+		ClearHardcover:       isNull("hardcover_id"),
+		ClearEdition:         isNull("hardcover_edition_id"),
 		SeriesIndex:          req.SeriesIndex,
 		Description:          req.Description,
 		Tags:                 req.Tags,

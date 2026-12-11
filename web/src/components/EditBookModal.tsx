@@ -11,6 +11,7 @@ import {
   Unlock,
 } from 'lucide-react'
 import { api } from '../lib/api'
+import { invalidateBooks } from '../lib/bookCache'
 import { coverUrl as buildCoverUrl } from '../lib/format'
 import type { Book, UpdateBookInput } from '../lib/types'
 import { BookCover } from './BookCover'
@@ -24,28 +25,42 @@ interface EditBookModalProps {
   book: Book
 }
 
+function bookFields(book: Book) {
+  return {
+    title: book.title,
+    authors: (book.authors ?? []).map((a) => a.name).join(', ') || book.authors_text,
+    series_name: book.series_name ?? '',
+    series_index: String(book.series_index ?? ''),
+    published_year: String(book.published_year ?? ''),
+    page_count: String(book.page_count ?? ''),
+    isbn13: book.isbn13 ?? '',
+    tags: (book.tags ?? []).join(', '),
+    description: book.description ?? '',
+    cover_url: '',
+  }
+}
+
+type FieldValues = Partial<ReturnType<typeof bookFields>>
+
+function optionalNumber(value?: string) {
+  if (value === undefined) return undefined
+  return value.trim() && Number.isFinite(Number(value)) ? Number(value) : null
+}
+
 export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
   const qc = useQueryClient()
   const coverInputRef = useRef<HTMLInputElement>(null)
   const [tab, setTab] = useState<'fields' | 'hardcover'>('fields')
   const [coverPickerOpen, setCoverPickerOpen] = useState(false)
 
-  const [title, setTitle] = useState(book.title)
-  const [authorsStr, setAuthorsStr] = useState(
-    (book.authors ?? []).map((a) => a.name).join(', ') || book.authors_text,
-  )
-  const [seriesName, setSeriesName] = useState(book.series_name ?? '')
-  const [seriesIndex, setSeriesIndex] = useState(
-    book.series_index != null ? String(book.series_index) : '',
-  )
-  const [publishedYear, setPublishedYear] = useState(
-    book.published_year != null ? String(book.published_year) : '',
-  )
-  const [pageCount, setPageCount] = useState(book.page_count != null ? String(book.page_count) : '')
-  const [isbn13, setIsbn13] = useState(book.isbn13 ?? '')
-  const [tagsStr, setTagsStr] = useState((book.tags ?? []).join(', '))
-  const [description, setDescription] = useState(book.description ?? '')
-  const [coverUrl, setCoverUrl] = useState('')
+  // Existing values are display fallbacks, not overrides of the server's Hardcover refresh.
+  const [matched, setMatched] = useState<FieldValues>({})
+  const [edits, setEdits] = useState<FieldValues>({})
+  const changes = { ...matched, ...edits }
+  const fields = { ...bookFields(book), ...changes }
+  const edit = (key: keyof FieldValues, value: string) => {
+    setEdits((prev) => ({ ...prev, [key]: value }))
+  }
   const [coverRev, setCoverRev] = useState(book.metadata_rev)
   const [coverUpdatedAt, setCoverUpdatedAt] = useState(book.updated_at)
   const [hasCover, setHasCover] = useState(Boolean(book.cover_path))
@@ -70,16 +85,8 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
     if (!open) return
     setTab('fields')
     setCoverPickerOpen(false)
-    setTitle(book.title)
-    setAuthorsStr((book.authors ?? []).map((a) => a.name).join(', ') || book.authors_text)
-    setSeriesName(book.series_name ?? '')
-    setSeriesIndex(book.series_index != null ? String(book.series_index) : '')
-    setPublishedYear(book.published_year != null ? String(book.published_year) : '')
-    setPageCount(book.page_count != null ? String(book.page_count) : '')
-    setIsbn13(book.isbn13 ?? '')
-    setTagsStr((book.tags ?? []).join(', '))
-    setDescription(book.description ?? '')
-    setCoverUrl('')
+    setMatched({})
+    setEdits({})
     setCoverRev(book.metadata_rev)
     setCoverUpdatedAt(book.updated_at)
     setHasCover(Boolean(book.cover_path))
@@ -100,31 +107,32 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
     const { book: hc, edition } = sel
     setHardcoverId(hc.id)
     setHardcoverEditionId(edition?.id ?? hc.default_edition_id ?? null)
-    if (!lockedFields.includes('title')) {
-      setTitle(edition?.title || hc.title)
+    const next: FieldValues = {}
+    const remainingEdits = { ...edits }
+    const apply = (
+      key: keyof FieldValues,
+      value: string | number | null | undefined,
+      lock: string = key,
+    ) => {
+      if (isLocked(lock)) {
+        if (matched[key] !== undefined) next[key] = matched[key]
+      } else if (value != null && String(value).trim()) {
+        next[key] = String(value)
+        delete remainingEdits[key]
+      }
     }
-    if (!lockedFields.includes('authors') && hc.authors && hc.authors.length > 0) {
-      setAuthorsStr(hc.authors.map((a) => a.name).join(', '))
-    }
-    if (!lockedFields.includes('series')) {
-      setSeriesName(hc.series_name ?? '')
-      setSeriesIndex(hc.series_index != null ? String(hc.series_index) : '')
-    }
-    const year = edition?.release_year ?? hc.published_year
-    setPublishedYear(year != null ? String(year) : '')
-    const pages = edition?.pages ?? hc.page_count
-    setPageCount(pages != null ? String(pages) : '')
-    setIsbn13(edition?.isbn13 || hc.isbn13 || '')
-    if (!lockedFields.includes('tags') && hc.tags && hc.tags.length > 0) {
-      setTagsStr(hc.tags.join(', '))
-    }
-    if (!lockedFields.includes('description') && hc.description) {
-      setDescription(hc.description)
-    }
-    const chosenCover = edition?.cover_url || hc.cover_url
-    if (!lockedFields.includes('cover') && chosenCover) {
-      setCoverUrl(chosenCover)
-    }
+    apply('title', edition?.title || hc.title)
+    apply('authors', hc.authors?.map((a) => a.name).join(', '))
+    apply('series_name', hc.series_name, 'series')
+    apply('series_index', hc.series_index, 'series')
+    apply('published_year', edition?.release_year ?? hc.published_year)
+    apply('page_count', edition?.pages ?? hc.page_count)
+    apply('isbn13', edition?.isbn13?.trim() || hc.isbn13)
+    apply('tags', hc.tags?.join(', '))
+    apply('description', hc.description)
+    apply('cover_url', edition?.cover_url || hc.cover_url, 'cover')
+    setMatched(next)
+    setEdits(remainingEdits)
     setTab('fields')
   }
 
@@ -134,9 +142,7 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
       if (updated?.book) {
         qc.setQueryData(['book', book.id], updated)
       }
-      void qc.invalidateQueries({ queryKey: ['book', book.id] })
-      void qc.invalidateQueries({ queryKey: ['books'] })
-      void qc.invalidateQueries({ queryKey: ['series'] })
+      invalidateBooks(qc, book.id)
       onClose()
     },
   })
@@ -153,9 +159,7 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
       if (updated?.book) {
         qc.setQueryData(['book', book.id], updated)
       }
-      void qc.invalidateQueries({ queryKey: ['book', book.id] })
-      void qc.invalidateQueries({ queryKey: ['books'] })
-      void qc.invalidateQueries({ queryKey: ['series'] })
+      invalidateBooks(qc, book.id)
     },
     onError: (err) => {
       setCoverUploadSuccess(null)
@@ -179,35 +183,32 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault()
-    const authors = authorsStr
-      .split(',')
+    // An absent field is left to the refresh; an edited empty string is a clear.
+    const values = hcSelection ? changes : fields
+    const authors = values.authors
+      ?.split(',')
       .map((s) => s.trim())
       .filter(Boolean)
       .map((name) => ({ name }))
-    const tags = tagsStr
-      .split(',')
+    const tags = values.tags
+      ?.split(',')
       .map((s) => s.trim())
       .filter(Boolean)
-    const parsedSeriesIdx = seriesIndex.trim() ? Number(seriesIndex) : null
-    const parsedYear = publishedYear.trim() ? Number.parseInt(publishedYear, 10) : null
-    const parsedPages = pageCount.trim() ? Number.parseInt(pageCount, 10) : null
-
     const payload: UpdateBookInput = {
-      title: title.trim() || book.title,
+      title: values.title?.trim() || undefined,
       authors,
-      series_name: seriesName.trim() ? seriesName.trim() : null,
-      series_index:
-        parsedSeriesIdx !== null && !Number.isNaN(parsedSeriesIdx) ? parsedSeriesIdx : null,
-      published_year: parsedYear !== null && !Number.isNaN(parsedYear) ? parsedYear : null,
-      page_count: parsedPages !== null && !Number.isNaN(parsedPages) ? parsedPages : null,
-      isbn13: isbn13.trim() ? isbn13.trim() : null,
+      series_name: values.series_name === undefined ? undefined : values.series_name.trim() || null,
+      series_index: optionalNumber(values.series_index),
+      published_year: optionalNumber(values.published_year),
+      page_count: optionalNumber(values.page_count),
+      isbn13: values.isbn13 === undefined ? undefined : values.isbn13.trim() || null,
       tags,
-      description,
+      description: values.description,
       hardcover_id: hardcoverId,
-      hardcover_edition_id: hardcoverEditionId,
+      hardcover_edition_id: hardcoverEditionId ?? (hcSelection ? undefined : null),
       locked_fields: lockedFields,
       ...(hcSelection ? { refresh_from_hardcover: true } : {}),
-      ...(coverUrl ? { cover_url: coverUrl } : {}),
+      cover_url: values.cover_url || undefined,
     }
 
     updateMutation.mutate(payload)
@@ -346,8 +347,8 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
                   id="edit-title"
                   type="text"
                   required
-                  value={title}
-                  onChange={(e) => setTitle(e.target.value)}
+                  value={fields.title}
+                  onChange={(e) => edit('title', e.target.value)}
                   className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-fg focus:border-border-strong focus:outline-none"
                 />
               </div>
@@ -369,8 +370,8 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
                 <input
                   id="edit-authors"
                   type="text"
-                  value={authorsStr}
-                  onChange={(e) => setAuthorsStr(e.target.value)}
+                  value={fields.authors}
+                  onChange={(e) => edit('authors', e.target.value)}
                   className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-fg focus:border-border-strong focus:outline-none"
                 />
               </div>
@@ -389,8 +390,8 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
                 <input
                   id="edit-series"
                   type="text"
-                  value={seriesName}
-                  onChange={(e) => setSeriesName(e.target.value)}
+                  value={fields.series_name}
+                  onChange={(e) => edit('series_name', e.target.value)}
                   placeholder="e.g. The Stormlight Archive"
                   className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
                 />
@@ -407,8 +408,8 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
                   id="edit-series-index"
                   type="number"
                   step="0.1"
-                  value={seriesIndex}
-                  onChange={(e) => setSeriesIndex(e.target.value)}
+                  value={fields.series_index}
+                  onChange={(e) => edit('series_index', e.target.value)}
                   placeholder="e.g. 1"
                   className="w-full rounded-lg border border-border bg-surface px-3 py-2 font-mono text-sm text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
                 />
@@ -421,8 +422,8 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
                 <input
                   id="edit-isbn"
                   type="text"
-                  value={isbn13}
-                  onChange={(e) => setIsbn13(e.target.value)}
+                  value={fields.isbn13}
+                  onChange={(e) => edit('isbn13', e.target.value)}
                   className="w-full rounded-lg border border-border bg-surface px-3 py-2 font-mono text-sm text-fg focus:border-border-strong focus:outline-none"
                 />
               </div>
@@ -438,8 +439,8 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
                   <input
                     id="edit-year"
                     type="number"
-                    value={publishedYear}
-                    onChange={(e) => setPublishedYear(e.target.value)}
+                    value={fields.published_year}
+                    onChange={(e) => edit('published_year', e.target.value)}
                     className="w-full rounded-lg border border-border bg-surface px-3 py-2 font-mono text-sm text-fg focus:border-border-strong focus:outline-none"
                   />
                 </div>
@@ -453,8 +454,8 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
                   <input
                     id="edit-pages"
                     type="number"
-                    value={pageCount}
-                    onChange={(e) => setPageCount(e.target.value)}
+                    value={fields.page_count}
+                    onChange={(e) => edit('page_count', e.target.value)}
                     className="w-full rounded-lg border border-border bg-surface px-3 py-2 font-mono text-sm text-fg focus:border-border-strong focus:outline-none"
                   />
                 </div>
@@ -474,8 +475,8 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
                 <input
                   id="edit-tags"
                   type="text"
-                  value={tagsStr}
-                  onChange={(e) => setTagsStr(e.target.value)}
+                  value={fields.tags}
+                  onChange={(e) => edit('tags', e.target.value)}
                   placeholder="science fiction, classic, space opera"
                   className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
                 />
@@ -485,10 +486,10 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
                 <div className="flex flex-wrap items-center gap-4">
                   <BookCover
                     src={
-                      coverUrl ||
+                      fields.cover_url ||
                       (hasCover ? buildCoverUrl(book.id, coverRev, coverUpdatedAt) : null)
                     }
-                    title={title || book.title}
+                    title={fields.title || book.title}
                     size="sm"
                   />
                   <div className="flex-1 min-w-0 space-y-2">
@@ -568,8 +569,8 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
                   <input
                     id="edit-cover-url"
                     type="url"
-                    value={coverUrl}
-                    onChange={(e) => setCoverUrl(e.target.value)}
+                    value={fields.cover_url}
+                    onChange={(e) => edit('cover_url', e.target.value)}
                     placeholder="Leave blank to keep existing cover"
                     className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
                   />
@@ -590,8 +591,8 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
                 <textarea
                   id="edit-desc"
                   rows={4}
-                  value={description}
-                  onChange={(e) => setDescription(e.target.value)}
+                  value={fields.description}
+                  onChange={(e) => edit('description', e.target.value)}
                   className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-fg leading-relaxed focus:border-border-strong focus:outline-none"
                 />
               </div>
@@ -605,7 +606,7 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
         onClose={() => setCoverPickerOpen(false)}
         book={book}
         onApplied={(updated) => {
-          setCoverUrl('')
+          edit('cover_url', '')
           setCoverUploadError(null)
           setCoverUploadSuccess('Cover updated.')
           const nextRev = updated?.book?.metadata_rev
