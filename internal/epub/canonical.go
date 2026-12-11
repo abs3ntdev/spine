@@ -191,57 +191,9 @@ func SynthesizeXPointerFromCrossPoint(book *BookDOM, spine int, anchor string, p
 	return buildCanonicalPosition(book, spine, root, vmap, charOffset, xpath, pt.Node)
 }
 
-// FindSnippetPosition searches chapters via VisibleTextMap.Find(snippet) to re-anchor
-// a reading position across replaced EPUB files. Returns nil if not found or ambiguous across chapters.
+// FindSnippetPosition returns the start of a unique plain-text snippet (legacy behavior).
 func FindSnippetPosition(book *BookDOM, snippet string) *CanonicalPosition {
-	if book == nil || CollapseWhitespace(snippet) == "" {
-		return nil
-	}
-
-	type hit struct {
-		spine int
-		start int
-		root  *html.Node
-		vmap  *VisibleTextMap
-	}
-
-	var matched *hit
-	for spine := range book.Spine {
-		root := book.Chapter(spine)
-		if root == nil {
-			continue
-		}
-		vmap := NewVisibleTextMap(root)
-		start, _, ok := vmap.Find(snippet)
-		if !ok {
-			continue
-		}
-		if matched != nil {
-			// Ambiguous across multiple chapters.
-			return nil
-		}
-		matched = &hit{
-			spine: spine,
-			start: start,
-			root:  root,
-			vmap:  vmap,
-		}
-	}
-
-	if matched == nil {
-		return nil
-	}
-
-	docEl := getDocumentElement(matched.root)
-	pt := matched.vmap.PointAt(matched.start, false)
-	if docEl == nil || pt == nil {
-		return nil
-	}
-	xpath, ok := textXPointer(matched.spine, docEl, pt.Node, pt.RuneOffset)
-	if !ok {
-		return nil
-	}
-	return buildCanonicalPosition(book, matched.spine, matched.root, matched.vmap, matched.start, xpath, pt.Node)
+	return ReanchorProgress(nil, book, ProgressAnchor{Snippet: snippet})
 }
 
 func buildCanonicalPosition(

@@ -3,6 +3,7 @@ package epub
 import (
 	"archive/zip"
 	"bytes"
+	"cmp"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -40,19 +41,35 @@ type manifestItem struct {
 }
 
 type parsedOPF struct {
-	meta            Metadata
-	manifest        []manifestItem
-	manifestByID    map[string]manifestItem
-	metaCoverRef    string
-	coverItem       *manifestItem
-	coverZipPath    string
-	existingIDTexts []string
+	meta         Metadata
+	manifest     []manifestItem
+	manifestByID map[string]manifestItem
+	metaCoverRef string
+	coverItem    *manifestItem
+	coverZipPath string
+	epub3        bool
+	uniqueID     string
+	packageISBN  string
+}
+
+func (p *parsedOPF) isPackageIdentifier(attrs []xml.Attr) bool {
+	return p.uniqueID != "" && attrVal(attrs, "id") == p.uniqueID
+}
+
+func openEPUBZip(name string) (*zip.ReadCloser, error) {
+	zr, err := zip.OpenReader(name)
+	if err != nil && zr != nil {
+		// Strict path checking returns an open archive alongside ErrInsecurePath.
+		_ = zr.Close()
+		return nil, err
+	}
+	return zr, err
 }
 
 // ParseMetadata opens an EPUB archive and extracts Dublin Core metadata,
 // series info (calibre and EPUB3 collections), ISBN-13, and cover image bytes.
 func ParseMetadata(epubPath string) (*Metadata, error) {
-	zr, err := zip.OpenReader(epubPath)
+	zr, err := openEPUBZip(epubPath)
 	if err != nil {
 		return nil, fmt.Errorf("open epub zip: %w", err)
 	}
@@ -75,7 +92,10 @@ func ParseMetadata(epubPath string) (*Metadata, error) {
 
 	if parsed.coverZipPath != "" {
 		data, err := readZipEntry(&zr.Reader, parsed.coverZipPath)
-		if err == nil && len(data) > 0 {
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("read cover %q: %w", parsed.coverZipPath, err)
+		}
+		if len(data) > 0 {
 			parsed.meta.CoverData = data
 			mime := ""
 			if parsed.coverItem != nil {
@@ -94,7 +114,7 @@ func ParseMetadata(epubPath string) (*Metadata, error) {
 // BakeMetadata writes a valid EPUB zip to dstPath atomically, updating the OPF metadata
 // (and cover image if len(meta.CoverData) > 0) while preserving all XHTML/CSS/font/other entries intact.
 func BakeMetadata(srcPath, dstPath string, meta Metadata) error {
-	zr, err := zip.OpenReader(srcPath)
+	zr, err := openEPUBZip(srcPath)
 	if err != nil {
 		return fmt.Errorf("open source epub: %w", err)
 	}
@@ -117,42 +137,31 @@ func BakeMetadata(srcPath, dstPath string, meta Metadata) error {
 
 	var (
 		newCoverZipPath string
-		oldCoverZipPath string
-		coverItemID     string
-		coverHref       string
-		coverMIME       string
+		cover           manifestItem
 		needNewCover    = len(meta.CoverData) > 0
-		addedNewItem    = false
 	)
 
 	if needNewCover {
-		coverMIME = normalizeImageMIME(meta.CoverMIME, meta.CoverData)
-		ext := extForImageMIME(coverMIME)
+		cover.MediaType = normalizeImageMIME(meta.CoverMIME, meta.CoverData)
+		ext := extForImageMIME(cover.MediaType)
 
-		if parsed.coverItem != nil {
-			coverItemID = parsed.coverItem.ID
-			oldCoverZipPath = parsed.coverZipPath
-			oldExt := strings.ToLower(path.Ext(parsed.coverItem.Href))
-			if oldExt == ext && parsed.coverItem.Href != "" {
-				coverHref = parsed.coverItem.Href
-				newCoverZipPath = parsed.coverZipPath
-			} else {
-				baseNoExt := strings.TrimSuffix(parsed.coverItem.Href, path.Ext(parsed.coverItem.Href))
-				if baseNoExt == "" {
-					baseNoExt = "spine-cover"
-				}
-				coverHref = baseNoExt + ext
-				newCoverZipPath = resolveOPFRelative(opfPath, coverHref)
-			}
-		} else {
-			coverItemID = pickUniqueManifestID(parsed.manifestByID, "spine-cover-image")
-			coverHref = pickUniqueCoverHref(&zr.Reader, opfPath, "spine-cover", ext)
-			newCoverZipPath = resolveOPFRelative(opfPath, coverHref)
-			addedNewItem = true
+		old := parsed.coverItem
+		oldExt := strings.ToLower(path.Ext(parsed.coverZipPath))
+		if oldExt == ".jpeg" {
+			oldExt = ".jpg"
 		}
+		if old != nil && old.ID != "" && oldExt == ext {
+			cover.ID, cover.Href = old.ID, old.Href
+		} else {
+			// Other documents may reference the original image by path or ID.
+			// Keep both and promote a new, collision-free manifest item instead.
+			cover.ID = pickUniqueManifestID(parsed.manifestByID, "spine-cover-image")
+			cover.Href = pickUniqueCoverHref(&zr.Reader, opfPath, parsed.manifest, ext)
+		}
+		newCoverZipPath = resolveOPFRelative(opfPath, cover.Href)
 	}
 
-	updatedOPF, err := rewriteOPF(opfBytes, parsed, meta, coverItemID, coverHref, coverMIME, needNewCover, addedNewItem)
+	updatedOPF, err := rewriteOPF(opfBytes, parsed, meta, cover)
 	if err != nil {
 		return fmt.Errorf("rewrite opf: %w", err)
 	}
@@ -209,19 +218,12 @@ func BakeMetadata(srcPath, dstPath string, meta Metadata) error {
 			continue
 		}
 
-		if needNewCover {
-			// If replacing in-place at the exact same zip path, write new cover data here.
-			if f.Name == newCoverZipPath {
-				if err := writeDeflatedBytes(zw, newCoverZipPath, meta.CoverData, f.Modified); err != nil {
-					return fmt.Errorf("write cover %q: %w", newCoverZipPath, err)
-				}
-				coverWritten = true
-				continue
+		if needNewCover && f.Name == newCoverZipPath {
+			if err := writeDeflatedBytes(zw, newCoverZipPath, meta.CoverData, f.Modified); err != nil {
+				return fmt.Errorf("write cover %q: %w", newCoverZipPath, err)
 			}
-			// If cover extension changed, drop the old cover entry.
-			if oldCoverZipPath != "" && oldCoverZipPath != newCoverZipPath && f.Name == oldCoverZipPath {
-				continue
-			}
+			coverWritten = true
+			continue
 		}
 
 		// Copy all other entries verbatim without altering bytes or recompressing.
@@ -265,6 +267,8 @@ func findOPFPath(zr *zip.Reader) (string, error) {
 		if opfPath, err := parseContainerXML(containerData); err == nil && opfPath != "" {
 			return opfPath, nil
 		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("read container.xml: %w", err)
 	}
 
 	for _, f := range zr.File {
@@ -301,30 +305,44 @@ func parseContainerXML(data []byte) (string, error) {
 	return "", errors.New("container.xml missing rootfile full-path")
 }
 
+func readZipFile(f *zip.File) ([]byte, error) {
+	rc, err := f.Open()
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+	return io.ReadAll(rc)
+}
+
 func readZipEntry(zr *zip.Reader, target string) ([]byte, error) {
 	cleanTarget := strings.TrimPrefix(path.Clean(target), "/")
 	for _, f := range zr.File {
 		if f.Name == target || strings.TrimPrefix(path.Clean(f.Name), "/") == cleanTarget {
-			rc, err := f.Open()
-			if err != nil {
-				return nil, err
-			}
-			defer rc.Close()
-			return io.ReadAll(rc)
+			return readZipFile(f)
 		}
 	}
 	// Case-insensitive fallback for quirky EPUBs.
 	for _, f := range zr.File {
 		if strings.EqualFold(strings.TrimPrefix(path.Clean(f.Name), "/"), cleanTarget) {
-			rc, err := f.Open()
-			if err != nil {
-				return nil, err
-			}
-			defer rc.Close()
-			return io.ReadAll(rc)
+			return readZipFile(f)
 		}
 	}
-	return nil, fmt.Errorf("zip entry %q not found", target)
+	return nil, fmt.Errorf("zip entry %q: %w", target, os.ErrNotExist)
+}
+
+const (
+	opfNS = "http://www.idpf.org/2007/opf"
+	dcNS  = "http://purl.org/dc/elements/1.1/"
+)
+
+// Accept unqualified legacy fields but do not confuse extension elements
+// with Dublin Core or OPF fields sharing the same local name.
+func metadataName(name xml.Name) string {
+	local := strings.ToLower(name.Local)
+	if name.Space == "" || name.Space == opfNS || name.Space == dcNS {
+		return local
+	}
+	return ""
 }
 
 func parseOPF(data []byte, opfPath string) (*parsedOPF, error) {
@@ -366,8 +384,12 @@ func parseOPF(data []byte, opfPath string) (*parsedOPF, error) {
 
 		switch t := tok.(type) {
 		case xml.StartElement:
-			local := strings.ToLower(t.Name.Local)
+			local := metadataName(t.Name)
 			switch local {
+			case "package":
+				version := strings.TrimSpace(attrVal(t.Attr, "version"))
+				out.epub3 = version == "3" || strings.HasPrefix(version, "3.")
+				out.uniqueID = attrVal(t.Attr, "unique-identifier")
 			case "metadata":
 				inMetadata = true
 				continue
@@ -425,22 +447,18 @@ func parseOPF(data []byte, opfPath string) (*parsedOPF, error) {
 						out.meta.Language = text
 					}
 				case "identifier":
-					scheme := strings.ToLower(attrVal(t.Attr, "scheme"))
 					text, err := readElementText(dec)
 					if err != nil {
 						return nil, err
 					}
-					if text != "" {
-						out.existingIDTexts = append(out.existingIDTexts, text)
-						if isbn := extractISBN13(text); isbn != "" {
-							if strings.Contains(scheme, "isbn") || strings.HasPrefix(isbn, "978") || strings.HasPrefix(isbn, "979") {
-								if out.meta.ISBN13 == "" {
-									out.meta.ISBN13 = isbn
-								}
-							} else if isbnFallback == "" {
-								isbnFallback = isbn
-							}
-						}
+					isbn, identified := identifierISBN(text, t.Attr)
+					switch {
+					case !identified:
+						isbnFallback = cmp.Or(isbnFallback, isbn)
+					case out.isPackageIdentifier(t.Attr):
+						out.packageISBN = isbn
+					case out.meta.ISBN13 == "":
+						out.meta.ISBN13 = isbn
 					}
 				case "meta":
 					name := strings.TrimSpace(attrVal(t.Attr, "name"))
@@ -498,7 +516,7 @@ func parseOPF(data []byte, opfPath string) (*parsedOPF, error) {
 			}
 
 		case xml.EndElement:
-			local := strings.ToLower(t.Name.Local)
+			local := metadataName(t.Name)
 			if local == "metadata" {
 				inMetadata = false
 			} else if local == "manifest" {
@@ -507,9 +525,8 @@ func parseOPF(data []byte, opfPath string) (*parsedOPF, error) {
 		}
 	}
 
-	if out.meta.ISBN13 == "" {
-		out.meta.ISBN13 = isbnFallback
-	}
+	// A separate ISBN may correct the immutable package identifier.
+	out.meta.ISBN13 = cmp.Or(out.meta.ISBN13, out.packageISBN, isbnFallback)
 
 	// Resolve series (prefer EPUB3 belongs-to-collection, fall back to calibre:series).
 	if len(collections) > 0 {
@@ -647,8 +664,11 @@ var isbn13Pattern = regexp.MustCompile(`(?:^|[^0-9])(97[89][0-9]{10})(?:[^0-9]|$
 var digits13Pattern = regexp.MustCompile(`^[0-9]{13}$`)
 
 func extractISBN13(raw string) string {
-	s := strings.TrimSpace(raw)
-	s = strings.TrimPrefix(strings.ToLower(s), "urn:isbn:")
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if strings.HasPrefix(s, "urn:") && !strings.HasPrefix(s, "urn:isbn:") {
+		return ""
+	}
+	s = strings.TrimPrefix(s, "urn:isbn:")
 	s = strings.TrimPrefix(s, "isbn:")
 	s = strings.TrimSpace(s)
 
@@ -673,179 +693,74 @@ func extractISBN13(raw string) string {
 	return ""
 }
 
-var (
-	reMetadataBlock = regexp.MustCompile(`(?is)(<(?:[a-zA-Z0-9_-]+:)?metadata\b[^>]*>)([\s\S]*?)(</(?:[a-zA-Z0-9_-]+:)?metadata\s*>)`)
-	reManifestBlock = regexp.MustCompile(`(?is)(<(?:[a-zA-Z0-9_-]+:)?manifest\b[^>]*>)([\s\S]*?)(</(?:[a-zA-Z0-9_-]+:)?manifest\s*>)`)
-	rePackageOpen   = regexp.MustCompile(`(?is)<(?:[a-zA-Z0-9_-]+:)?package\b[^>]*>`)
-	reXmlnsAttr     = regexp.MustCompile(`\bxmlns(?::[a-zA-Z0-9_-]+)?\s*=\s*(?:"[^"]*"|'[^']*')`)
-)
-
-func rewriteOPF(
-	opfBytes []byte,
-	parsed *parsedOPF,
-	meta Metadata,
-	coverItemID, coverHref, coverMIME string,
-	updateCover, addNewCoverItem bool,
-) ([]byte, error) {
-	opf := string(opfBytes)
-
-	pkgOpen := rePackageOpen.FindString(opf)
-
-	// 1. Rewrite <metadata>...</metadata>.
-	metaLoc := reMetadataBlock.FindStringSubmatchIndex(opf)
-	if metaLoc == nil {
-		return nil, errors.New("opf missing <metadata> element")
-	}
-
-	openTag := opf[metaLoc[2]:metaLoc[3]]
-	inner := opf[metaLoc[4]:metaLoc[5]]
-	closeTag := opf[metaLoc[6]:metaLoc[7]]
-
-	// Ensure xmlns:dc is declared on either <package> or <metadata>.
-	if !strings.Contains(pkgOpen, "xmlns:dc=") && !strings.Contains(openTag, "xmlns:dc=") {
-		openTag = strings.TrimSuffix(openTag, ">") + ` xmlns:dc="http://purl.org/dc/elements/1.1/">`
-	}
-
-	// Collect namespace declarations from <package> and <metadata> so xml.Decoder parses child fragments cleanly.
-	nsDecls := collectNSDecls(pkgOpen + " " + openTag)
-	keptChildren, err := filterMetadataChildren(inner, nsDecls, meta, updateCover)
-	if err != nil {
-		return nil, err
-	}
-
-	var metaBuilder strings.Builder
-	metaBuilder.WriteString(openTag)
-	metaBuilder.WriteString("\n")
-	for _, rawChild := range keptChildren {
-		metaBuilder.WriteString("    ")
-		metaBuilder.WriteString(strings.TrimSpace(rawChild))
-		metaBuilder.WriteString("\n")
-	}
-
-	if meta.Title != "" {
-		metaBuilder.WriteString("    <dc:title>")
-		metaBuilder.WriteString(escapeXMLText(meta.Title))
-		metaBuilder.WriteString("</dc:title>\n")
-	}
-	for _, author := range meta.Authors {
-		author = strings.TrimSpace(author)
-		if author == "" {
-			continue
-		}
-		metaBuilder.WriteString("    <dc:creator>")
-		metaBuilder.WriteString(escapeXMLText(author))
-		metaBuilder.WriteString("</dc:creator>\n")
-	}
-	if meta.Description != "" {
-		metaBuilder.WriteString("    <dc:description>")
-		metaBuilder.WriteString(escapeXMLText(meta.Description))
-		metaBuilder.WriteString("</dc:description>\n")
-	}
-	for _, tag := range meta.Tags {
-		tag = strings.TrimSpace(tag)
-		if tag == "" {
-			continue
-		}
-		metaBuilder.WriteString("    <dc:subject>")
-		metaBuilder.WriteString(escapeXMLText(tag))
-		metaBuilder.WriteString("</dc:subject>\n")
-	}
-	if meta.Language != "" {
-		metaBuilder.WriteString("    <dc:language>")
-		metaBuilder.WriteString(escapeXMLText(meta.Language))
-		metaBuilder.WriteString("</dc:language>\n")
-	}
-	if meta.ISBN13 != "" && !hasExistingISBN(parsed.existingIDTexts, meta.ISBN13) {
-		metaBuilder.WriteString("    <dc:identifier>urn:isbn:")
-		metaBuilder.WriteString(escapeXMLText(meta.ISBN13))
-		metaBuilder.WriteString("</dc:identifier>\n")
-	}
-	if meta.SeriesName != "" {
-		metaBuilder.WriteString(`    <meta name="calibre:series" content="`)
-		metaBuilder.WriteString(escapeXMLAttr(meta.SeriesName))
-		metaBuilder.WriteString("\"/>\n")
-
-		if meta.SeriesIndex != nil {
-			idxStr := strconv.FormatFloat(*meta.SeriesIndex, 'f', -1, 64)
-			metaBuilder.WriteString(`    <meta name="calibre:series_index" content="`)
-			metaBuilder.WriteString(escapeXMLAttr(idxStr))
-			metaBuilder.WriteString("\"/>\n")
-		}
-
-		metaBuilder.WriteString(`    <meta property="belongs-to-collection" id="spine-series">`)
-		metaBuilder.WriteString(escapeXMLText(meta.SeriesName))
-		metaBuilder.WriteString("</meta>\n")
-		metaBuilder.WriteString(`    <meta refines="#spine-series" property="collection-type">series</meta>` + "\n")
-
-		if meta.SeriesIndex != nil {
-			idxStr := strconv.FormatFloat(*meta.SeriesIndex, 'f', -1, 64)
-			metaBuilder.WriteString(`    <meta refines="#spine-series" property="group-position">`)
-			metaBuilder.WriteString(escapeXMLText(idxStr))
-			metaBuilder.WriteString("</meta>\n")
-		}
-	}
-	if updateCover && coverItemID != "" {
-		metaBuilder.WriteString(`    <meta name="cover" content="`)
-		metaBuilder.WriteString(escapeXMLAttr(coverItemID))
-		metaBuilder.WriteString("\"/>\n")
-	}
-
-	metaBuilder.WriteString("  ")
-	metaBuilder.WriteString(closeTag)
-
-	opf = opf[:metaLoc[0]] + metaBuilder.String() + opf[metaLoc[1]:]
-
-	// 2. Update <manifest> if cover image was provided.
-	if updateCover {
-		manifestLoc := reManifestBlock.FindStringSubmatchIndex(opf)
-		if manifestLoc == nil {
-			return nil, errors.New("opf missing <manifest> element")
-		}
-		mOpen := opf[manifestLoc[2]:manifestLoc[3]]
-		mInner := opf[manifestLoc[4]:manifestLoc[5]]
-		mClose := opf[manifestLoc[6]:manifestLoc[7]]
-
-		mNS := collectNSDecls(pkgOpen + " " + mOpen)
-		updatedInner, err := updateManifestCover(mInner, mNS, coverItemID, coverHref, coverMIME, addNewCoverItem)
-		if err != nil {
-			return nil, err
-		}
-		opf = opf[:manifestLoc[0]] + mOpen + updatedInner + mClose + opf[manifestLoc[1]:]
-	}
-
-	return []byte(opf), nil
-}
-
-type rawChildElement struct {
-	raw       string
-	localName string
-	attrs     []xml.Attr
-}
-
-func parseTopLevelChildren(inner, nsDecls string) ([]rawChildElement, error) {
-	prefix := "<spine_wrapper " + nsDecls + ">"
-	wrapped := prefix + inner + "</spine_wrapper>"
-	baseOffset := int64(len(prefix))
-
-	dec := xml.NewDecoder(strings.NewReader(wrapped))
-	// Consume wrapper start element.
+// Decode in the package's namespace context and splice only the two sections
+// we edit. Re-encoding the whole document would lose lexical XML prefixes.
+func rewriteOPF(data []byte, parsed *parsedOPF, meta Metadata, cover manifestItem) ([]byte, error) {
+	dec := xml.NewDecoder(bytes.NewReader(data))
+	var out bytes.Buffer
+	var last int64
+	var metadataFound, manifestFound bool
 	for {
-		tok, err := dec.Token()
-		if err != nil {
-			return nil, err
-		}
-		if _, ok := tok.(xml.StartElement); ok {
-			break
-		}
-	}
-
-	var children []rawChildElement
-	for {
-		startOff := dec.InputOffset()
+		start := dec.InputOffset()
 		tok, err := dec.Token()
 		if errors.Is(err, io.EOF) {
 			break
 		}
+		if err != nil {
+			return nil, err
+		}
+		se, ok := tok.(xml.StartElement)
+		if !ok || se.Name.Local == "package" {
+			continue
+		}
+		name := metadataName(se.Name)
+		if name != "metadata" && !(name == "manifest" && cover.ID != "") {
+			if err := dec.Skip(); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		open := string(data[start:dec.InputOffset()])
+		qualified := open[1:strings.IndexAny(open, " \t\r\n/>")]
+		prefix := strings.TrimSuffix(qualified, se.Name.Local)
+		children, err := readChildren(dec, data)
+		if err != nil {
+			return nil, err
+		}
+		out.Write(data[last:start])
+		out.WriteString(strings.TrimSuffix(strings.TrimSuffix(open, ">"), "/") + ">")
+		if name == "metadata" {
+			metadataFound = true
+			writeMetadata(&out, prefix, children, parsed, meta, cover.ID)
+		} else {
+			manifestFound = true
+			if err := writeManifest(&out, prefix, children, cover, parsed.epub3); err != nil {
+				return nil, err
+			}
+		}
+		fmt.Fprintf(&out, "\n  </%s>", qualified)
+		last = dec.InputOffset()
+	}
+	if !metadataFound || (cover.ID != "" && !manifestFound) {
+		return nil, errors.New("opf missing metadata or manifest")
+	}
+	out.Write(data[last:])
+	return out.Bytes(), nil
+}
+
+type rawChildElement struct {
+	raw       string
+	openEnd   int64
+	text      string
+	localName string
+	attrs     []xml.Attr
+}
+
+func readChildren(dec *xml.Decoder, data []byte) ([]rawChildElement, error) {
+	var children []rawChildElement
+	for {
+		startOff := dec.InputOffset()
+		tok, err := dec.Token()
 		if err != nil {
 			return nil, err
 		}
@@ -854,46 +769,114 @@ func parseTopLevelChildren(inner, nsDecls string) ([]rawChildElement, error) {
 		case xml.EndElement:
 			return children, nil
 		case xml.StartElement:
-			if err := dec.Skip(); err != nil {
+			openEnd := dec.InputOffset() - startOff
+			text, err := readElementText(dec)
+			if err != nil {
 				return nil, err
 			}
-			endOff := dec.InputOffset()
-			sIdx := int(startOff - baseOffset)
-			eIdx := int(endOff - baseOffset)
-			if sIdx < 0 {
-				sIdx = 0
-			}
-			if eIdx > len(inner) {
-				eIdx = len(inner)
-			}
-			frag := inner[sIdx:eIdx]
-			if lt := strings.IndexByte(frag, '<'); lt > 0 {
-				frag = frag[lt:]
-			}
-			attrsCopy := make([]xml.Attr, len(t.Attr))
-			copy(attrsCopy, t.Attr)
 			children = append(children, rawChildElement{
-				raw:       frag,
-				localName: strings.ToLower(t.Name.Local),
-				attrs:     attrsCopy,
+				raw:       string(data[startOff:dec.InputOffset()]),
+				openEnd:   openEnd,
+				text:      text,
+				localName: metadataName(t.Name),
+				attrs:     t.Attr,
 			})
 		}
 	}
-	return children, nil
 }
 
-func filterMetadataChildren(inner, nsDecls string, meta Metadata, updateCover bool) ([]string, error) {
-	children, err := parseTopLevelChildren(inner, nsDecls)
-	if err != nil {
-		return nil, fmt.Errorf("parse metadata children: %w", err)
+func writeMetadata(
+	out *bytes.Buffer,
+	prefix string,
+	children []rawChildElement,
+	parsed *parsedOPF,
+	meta Metadata,
+	coverID string,
+) {
+	kept, hasISBN := filterMetadataChildren(children, parsed, meta, coverID != "")
+	for _, raw := range kept {
+		out.WriteString("\n    " + raw)
 	}
+	// Scope the DC binding to generated elements; a publisher may already
+	// bind the literal prefix "dc" to another vocabulary.
+	dc := func(name, value string) {
+		if value != "" {
+			fmt.Fprintf(out, "\n    <dc:%s xmlns:dc=\"%s\">%s</dc:%s>", name, dcNS, escapeXMLText(value), name)
+		}
+	}
+	dc("title", meta.Title)
+	for _, author := range meta.Authors {
+		dc("creator", strings.TrimSpace(author))
+	}
+	dc("description", meta.Description)
+	for _, tag := range meta.Tags {
+		dc("subject", strings.TrimSpace(tag))
+	}
+	dc("language", meta.Language)
+	if meta.ISBN13 != "" && !hasISBN {
+		dc("identifier", "urn:isbn:"+meta.ISBN13)
+	}
+	name := prefix + "meta"
+	legacy := func(key, value string) {
+		fmt.Fprintf(out, "\n    <%s name=\"%s\" content=\"%s\"/>", name, key, escapeXMLAttr(value))
+	}
+	property := func(key, attrs, value string) {
+		fmt.Fprintf(out, "\n    <%s property=\"%s\"%s>%s</%s>", name, key, attrs, escapeXMLText(value), name)
+	}
+	if coverID != "" {
+		legacy("cover", coverID)
+	}
+	if parsed.epub3 {
+		property("dcterms:modified", "", time.Now().UTC().Format(time.RFC3339))
+	}
+	if meta.SeriesName == "" {
+		return
+	}
+	legacy("calibre:series", meta.SeriesName)
+	var index string
+	if meta.SeriesIndex != nil {
+		index = strconv.FormatFloat(*meta.SeriesIndex, 'f', -1, 64)
+		legacy("calibre:series_index", index)
+	}
+	if parsed.epub3 {
+		property("belongs-to-collection", ` id="spine-series"`, meta.SeriesName)
+		property("collection-type", ` refines="#spine-series"`, "series")
+		if index != "" {
+			property("group-position", ` refines="#spine-series"`, index)
+		}
+	}
+}
 
+func filterMetadataChildren(
+	children []rawChildElement,
+	parsed *parsedOPF,
+	meta Metadata,
+	updateCover bool,
+) ([]string, bool) {
+	hasISBN := meta.ISBN13 != "" && meta.ISBN13 == parsed.packageISBN
 	droppedIDs := make(map[string]struct{})
 	dropFlags := make([]bool, len(children))
 
 	for i, ch := range children {
 		drop := false
 		switch ch.localName {
+		case "identifier":
+			// IDPF font obfuscation derives its key from the package identifier.
+			if meta.ISBN13 == "" || parsed.isPackageIdentifier(ch.attrs) {
+				continue
+			}
+			isbn, identified := identifierISBN(ch.text, ch.attrs)
+			if !identified {
+				continue
+			}
+			if hasISBN {
+				drop = true
+			} else if isbn != meta.ISBN13 {
+				open := ch.raw[:ch.openEnd]
+				close := ch.raw[strings.LastIndex(ch.raw, "</"):]
+				children[i].raw = open + "urn:isbn:" + escapeXMLText(meta.ISBN13) + close
+			}
+			hasISBN = true
 		case "title":
 			drop = meta.Title != ""
 		case "creator":
@@ -914,6 +897,9 @@ func filterMetadataChildren(inner, nsDecls string, meta Metadata, updateCover bo
 				}
 			}
 			if updateCover && name == "cover" {
+				drop = true
+			}
+			if parsed.epub3 && prop == "dcterms:modified" && attrVal(ch.attrs, "refines") == "" {
 				drop = true
 			}
 		}
@@ -944,101 +930,79 @@ func filterMetadataChildren(inner, nsDecls string, meta Metadata, updateCover bo
 			kept = append(kept, ch.raw)
 		}
 	}
-	return kept, nil
+	return kept, hasISBN
 }
 
-func updateManifestCover(inner, nsDecls, coverItemID, coverHref, coverMIME string, addNew bool) (string, error) {
-	if addNew {
-		itemTag := fmt.Sprintf("\n    <item id=%q href=%q media-type=%q properties=\"cover-image\"/>\n  ",
-			coverItemID, coverHref, coverMIME)
-		return inner + itemTag, nil
+// Unmarked 13-digit values are a parsing fallback, not safe rewrite targets.
+func identifierISBN(text string, attrs []xml.Attr) (string, bool) {
+	isbn := extractISBN13(text)
+	if isbn == "" {
+		return "", false
 	}
+	identified := strings.HasPrefix(isbn, "978") || strings.HasPrefix(isbn, "979") ||
+		strings.Contains(strings.ToLower(attrVal(attrs, "scheme")), "isbn") ||
+		strings.Contains(strings.ToLower(text), "isbn:")
+	return isbn, identified
+}
 
-	children, err := parseTopLevelChildren(inner, nsDecls)
-	if err != nil {
-		return "", fmt.Errorf("parse manifest children: %w", err)
-	}
-
-	var b strings.Builder
-	b.WriteString("\n")
-	replaced := false
+func writeManifest(out *bytes.Buffer, prefix string, children []rawChildElement, cover manifestItem, epub3 bool) error {
+	found := false
 	for _, ch := range children {
-		if ch.localName == "item" && strings.TrimSpace(attrVal(ch.attrs, "id")) == coverItemID {
-			props := strings.TrimSpace(attrVal(ch.attrs, "properties"))
-			if !hasWordToken(props, "cover-image") {
-				if props == "" {
-					props = "cover-image"
-				} else {
-					props = props + " cover-image"
-				}
+		out.WriteString("\n    ")
+		selected := attrVal(ch.attrs, "id") == cover.ID
+		props := attrVal(ch.attrs, "properties")
+		if ch.localName != "item" || (!selected && !hasWordToken(props, "cover-image")) {
+			out.WriteString(ch.raw)
+			continue
+		}
+		// RawToken retains the original prefixes, including extension attributes.
+		tok, err := xml.NewDecoder(strings.NewReader(ch.raw)).RawToken()
+		if err != nil {
+			return err
+		}
+		se := tok.(xml.StartElement)
+		out.WriteString("<" + qualifiedName(se.Name))
+		for _, attr := range se.Attr {
+			key := qualifiedName(attr.Name)
+			if key == "properties" || (selected && key == "media-type") {
+				continue
 			}
-			b.WriteString("    <item id=\"")
-			b.WriteString(escapeXMLAttr(coverItemID))
-			b.WriteString("\" href=\"")
-			b.WriteString(escapeXMLAttr(coverHref))
-			b.WriteString("\" media-type=\"")
-			b.WriteString(escapeXMLAttr(coverMIME))
-			b.WriteString("\" properties=\"")
-			b.WriteString(escapeXMLAttr(props))
-			b.WriteString("\"/>\n")
-			replaced = true
-			continue
+			fmt.Fprintf(out, ` %s="%s"`, key, escapeXMLAttr(attr.Value))
 		}
-		b.WriteString("    ")
-		b.WriteString(strings.TrimSpace(ch.raw))
-		b.WriteString("\n")
+		if selected {
+			found = true
+			fmt.Fprintf(out, ` media-type="%s"`, escapeXMLAttr(cover.MediaType))
+		}
+		remaining := make([]string, 0)
+		for _, prop := range strings.Fields(props) {
+			if prop != "cover-image" {
+				remaining = append(remaining, prop)
+			}
+		}
+		if epub3 && selected {
+			remaining = append(remaining, "cover-image")
+		}
+		if len(remaining) > 0 {
+			fmt.Fprintf(out, ` properties="%s"`, escapeXMLAttr(strings.Join(remaining, " ")))
+		}
+		out.WriteString("/>")
 	}
-	if !replaced {
-		b.WriteString("    <item id=\"")
-		b.WriteString(escapeXMLAttr(coverItemID))
-		b.WriteString("\" href=\"")
-		b.WriteString(escapeXMLAttr(coverHref))
-		b.WriteString("\" media-type=\"")
-		b.WriteString(escapeXMLAttr(coverMIME))
-		b.WriteString("\" properties=\"cover-image\"/>\n")
+	if !found {
+		fmt.Fprintf(out, "\n    <%sitem id=\"%s\" href=\"%s\" media-type=\"%s\"",
+			prefix, escapeXMLAttr(cover.ID), escapeXMLAttr(cover.Href), escapeXMLAttr(cover.MediaType))
+		if epub3 {
+			out.WriteString(` properties="cover-image"`)
+		}
+		out.WriteString("/>")
 	}
-	b.WriteString("  ")
-	return b.String(), nil
+	return nil
 }
 
-func collectNSDecls(s string) string {
-	seen := make(map[string]struct{})
-	var decls []string
-	for _, m := range reXmlnsAttr.FindAllString(s, -1) {
-		key, _, _ := strings.Cut(m, "=")
-		key = strings.TrimSpace(key)
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = struct{}{}
-		decls = append(decls, m)
+func qualifiedName(name xml.Name) string {
+	if name.Space != "" {
+		return name.Space + ":" + name.Local
 	}
-	// Ensure standard EPUB namespaces exist so fragment parsing never fails on undeclared prefixes.
-	defaults := map[string]string{
-		"xmlns:dc":      `xmlns:dc="http://purl.org/dc/elements/1.1/"`,
-		"xmlns:opf":     `xmlns:opf="http://www.idpf.org/2007/opf"`,
-		"xmlns:dcterms": `xmlns:dcterms="http://purl.org/dc/terms/"`,
-		"xmlns:xsi":     `xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"`,
-	}
-	for k, v := range defaults {
-		if _, ok := seen[k]; !ok {
-			decls = append(decls, v)
-		}
-	}
-	return strings.Join(decls, " ")
-}
-
-func hasExistingISBN(existing []string, isbn13 string) bool {
-	target := extractISBN13(isbn13)
-	if target == "" {
-		target = strings.TrimSpace(isbn13)
-	}
-	for _, id := range existing {
-		if extractISBN13(id) == target {
-			return true
-		}
-	}
-	return false
+	return name.Local
 }
 
 func pickUniqueManifestID(byID map[string]manifestItem, base string) string {
@@ -1053,18 +1017,22 @@ func pickUniqueManifestID(byID map[string]manifestItem, base string) string {
 	}
 }
 
-func pickUniqueCoverHref(zr *zip.Reader, opfPath, baseName, ext string) string {
+func pickUniqueCoverHref(zr *zip.Reader, opfPath string, manifest []manifestItem, ext string) string {
+	const baseName = "spine-cover"
 	existing := make(map[string]struct{}, len(zr.File))
 	for _, f := range zr.File {
-		existing[strings.TrimPrefix(path.Clean(f.Name), "/")] = struct{}{}
+		existing[strings.ToLower(strings.TrimPrefix(path.Clean(f.Name), "/"))] = struct{}{}
+	}
+	for _, item := range manifest {
+		existing[strings.ToLower(resolveOPFRelative(opfPath, item.Href))] = struct{}{}
 	}
 	cand := baseName + ext
-	if _, ok := existing[resolveOPFRelative(opfPath, cand)]; !ok {
+	if _, ok := existing[strings.ToLower(resolveOPFRelative(opfPath, cand))]; !ok {
 		return cand
 	}
 	for i := 2; ; i++ {
 		cand = fmt.Sprintf("%s-%d%s", baseName, i, ext)
-		if _, ok := existing[resolveOPFRelative(opfPath, cand)]; !ok {
+		if _, ok := existing[strings.ToLower(resolveOPFRelative(opfPath, cand))]; !ok {
 			return cand
 		}
 	}

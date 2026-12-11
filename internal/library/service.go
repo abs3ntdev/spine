@@ -1080,6 +1080,9 @@ func (s *Service) ReplaceBookEPUB(
 		book.SeriesName, book.SeriesIndex, book.ISBN13, parsed.Language, book.Tags,
 		coverData, coverMIME,
 	)
+	// Capture the original snippet windows before retiring the previous revision.
+	// An unreadable original still permits verified locators or legacy text search.
+	oldDOM, _ := epub.OpenBookDOM(stdFile.FilePath)
 	destPath, err := change.bake(bookID, srcPath, bakeMeta)
 	if err != nil {
 		return nil, fmt.Errorf("bake replacement epub: %w", err)
@@ -1164,7 +1167,7 @@ func (s *Service) ReplaceBookEPUB(
 	if newDOM != nil {
 		// Re-anchor every user's reading_progress on this book using stored context_snippet.
 		rpQ, rpArgs, err := bqb.New(
-			`SELECT user_id, context_snippet
+			`SELECT user_id, context_snippet, progress_locator, spine_index, char_offset
 			 FROM reading_progress
 			 WHERE book_id = ? AND context_snippet <> ''`,
 			book.ID,
@@ -1173,8 +1176,8 @@ func (s *Service) ReplaceBookEPUB(
 			return nil, fmt.Errorf("build reanchor progress query: %w", err)
 		}
 		type rpRow struct {
-			userID  uuid.UUID
-			snippet string
+			userID uuid.UUID
+			anchor epub.ProgressAnchor
 		}
 		rpRows, err := tx.Query(ctx, rpQ, rpArgs...)
 		if err != nil {
@@ -1183,7 +1186,8 @@ func (s *Service) ReplaceBookEPUB(
 		var progressTargets []rpRow
 		for rpRows.Next() {
 			var r rpRow
-			if scanErr := rpRows.Scan(&r.userID, &r.snippet); scanErr != nil {
+			a := &r.anchor
+			if scanErr := rpRows.Scan(&r.userID, &a.Snippet, &a.Locator, &a.Spine, &a.CharOffset); scanErr != nil {
 				rpRows.Close()
 				return nil, fmt.Errorf("scan reading progress for reanchor: %w", scanErr)
 			}
@@ -1196,7 +1200,7 @@ func (s *Service) ReplaceBookEPUB(
 		rpRows.Close()
 
 		for _, target := range progressTargets {
-			canon := epub.FindSnippetPosition(newDOM, target.snippet)
+			canon := epub.ReanchorProgress(oldDOM, newDOM, target.anchor)
 			if canon == nil {
 				continue
 			}
@@ -1207,10 +1211,11 @@ func (s *Service) ReplaceBookEPUB(
 				     char_offset = ?,
 				     true_percentage = ?,
 				     chapter_title = ?,
+				     context_snippet = ?,
 				     position_json = NULL,
 				     updated_at = NOW()
 				 WHERE user_id = ? AND book_id = ?`,
-				canon.XPath, canon.Spine, canon.CharOffset, canon.TruePercentage, canon.ChapterTitle,
+				canon.XPath, canon.Spine, canon.CharOffset, canon.TruePercentage, canon.ChapterTitle, canon.ContextSnippet,
 				target.userID, book.ID,
 			).ToPgsql()
 			if err != nil {
@@ -1282,7 +1287,7 @@ func reanchorAnnotationsTx(
 	onlyUnanchored bool,
 ) (int, int, error) {
 	q := bqb.New(
-		`SELECT id, spine, text, ko_datetime
+		`SELECT id, spine, text, ko_datetime, pos0, pos1
 		 FROM annotations
 		 WHERE book_id = ? AND deleted = FALSE AND text <> ''`,
 		bookID,
@@ -1303,6 +1308,7 @@ func reanchorAnnotationsTx(
 		spine      int
 		text       string
 		koDatetime *string
+		loc        epub.XPointerRange
 	}
 	rows, err := tx.Query(ctx, sqlStr, args...)
 	if err != nil {
@@ -1311,7 +1317,7 @@ func reanchorAnnotationsTx(
 	var targets []annRow
 	for rows.Next() {
 		var r annRow
-		if scanErr := rows.Scan(&r.id, &r.spine, &r.text, &r.koDatetime); scanErr != nil {
+		if scanErr := rows.Scan(&r.id, &r.spine, &r.text, &r.koDatetime, &r.loc.Pos0, &r.loc.Pos1); scanErr != nil {
 			rows.Close()
 			return 0, 0, fmt.Errorf("scan annotation for reanchor: %w", scanErr)
 		}
@@ -1327,20 +1333,8 @@ func reanchorAnnotationsTx(
 	unanchored := 0
 
 	for _, target := range targets {
-		xpRange := epub.ClippingToXPointers(dom, target.spine, target.text, nil, nil)
+		xpRange := epub.ReanchorAnnotation(dom, target.loc, target.text)
 		matchedSpine := target.spine
-		if xpRange == nil {
-			for sp := 0; sp < len(dom.Spine); sp++ {
-				if sp == target.spine {
-					continue
-				}
-				if candidate := epub.ClippingToXPointers(dom, sp, target.text, nil, nil); candidate != nil {
-					xpRange = candidate
-					matchedSpine = sp
-					break
-				}
-			}
-		}
 
 		if xpRange == nil || xpRange.Pos0 == "" {
 			updQ, updArgs, qErr := bqb.New(

@@ -2,6 +2,7 @@ package library
 
 import (
 	"archive/zip"
+	"bufio"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"strings"
 
 	"github.com/abs3ntdev/spine/internal/epub"
 )
@@ -119,12 +121,31 @@ func readEPUBXML(archive fs.FS, name string, target any) error {
 		return fmt.Errorf("missing EPUB entry %q", name)
 	}
 	defer f.Close()
-	dec := xml.NewDecoder(f)
+	r := bufio.NewReader(f)
+	prefix, err := r.Peek(2)
+	if err != nil {
+		return fmt.Errorf("read EPUB entry %q: %w", name, err)
+	}
+	utf16 := epub.UTF16Decoder(prefix)
+	if utf16 != nil {
+		r = bufio.NewReader(utf16.Reader(r))
+	}
+	dec := xml.NewDecoder(r)
+	if utf16 != nil {
+		// The XML declaration still names the original encoding. Don't decode twice.
+		dec.CharsetReader = func(charset string, input io.Reader) (io.Reader, error) {
+			switch strings.ToUpper(charset) {
+			case "UTF-16", "UTF-16LE", "UTF-16BE":
+				return input, nil
+			}
+			return nil, fmt.Errorf("unexpected encoding %q in UTF-16 document", charset)
+		}
+	}
 	dec.Entity = xml.HTMLEntity
 	if err := dec.Decode(target); err != nil {
 		return fmt.Errorf("decode EPUB entry %q: %w", name, err)
 	}
 	// Read to EOF so archive/zip checks the entry's CRC.
-	_, err = io.Copy(io.Discard, f)
+	_, err = io.Copy(io.Discard, r)
 	return err
 }

@@ -12,6 +12,8 @@ import (
 	"sync"
 
 	"golang.org/x/net/html"
+	"golang.org/x/text/encoding"
+	"golang.org/x/text/encoding/unicode"
 )
 
 // BookDOM holds parsed spine, TOC, character length metrics, and lazily cached chapter DOMs for an EPUB.
@@ -30,7 +32,7 @@ type BookDOM struct {
 
 // OpenBookDOM opens an EPUB file on disk and builds its BookDOM (spine, TOC, and chapter char lengths).
 func OpenBookDOM(path string) (*BookDOM, error) {
-	zr, err := zip.OpenReader(path)
+	zr, err := openEPUBZip(path)
 	if err != nil {
 		return nil, fmt.Errorf("open epub zip: %w", err)
 	}
@@ -71,43 +73,39 @@ func openBookDOMFromZip(zr *zip.Reader) (*BookDOM, error) {
 		}
 	}
 
-	readFromZip := func(p string) ([]byte, string, bool) {
+	// Missing optional resources are common. An existing entry that fails to
+	// decompress or verify must not silently shorten the book's text map.
+	readFromZip := func(p string) ([]byte, string, error) {
 		clean := normalizeZipPath(p)
-		if f, ok := zipByPath[clean]; ok {
-			b, err := readZipFileBytes(f)
-			if err == nil {
-				return b, clean, true
-			}
-		}
 		decoded := clean
 		if u, err := url.PathUnescape(clean); err == nil {
 			decoded = normalizeZipPath(u)
 		}
-		if decoded != clean {
-			if f, ok := zipByPath[decoded]; ok {
-				b, err := readZipFileBytes(f)
-				if err == nil {
-					return b, decoded, true
-				}
-			}
+		f := zipByPath[clean]
+		if f == nil {
+			f = zipByPath[decoded]
 		}
-		if f, ok := zipByLower[strings.ToLower(decoded)]; ok {
-			b, err := readZipFileBytes(f)
-			if err == nil {
-				return b, normalizeZipPath(f.Name), true
-			}
+		if f == nil {
+			f = zipByLower[strings.ToLower(decoded)]
 		}
-		if f, ok := zipByLower[strings.ToLower(clean)]; ok {
-			b, err := readZipFileBytes(f)
-			if err == nil {
-				return b, normalizeZipPath(f.Name), true
-			}
+		if f == nil {
+			f = zipByLower[strings.ToLower(clean)]
 		}
-		return nil, "", false
+		if f == nil {
+			return nil, "", nil
+		}
+		data, err := readZipFile(f)
+		if err != nil {
+			return nil, "", fmt.Errorf("read %q: %w", f.Name, err)
+		}
+		return data, normalizeZipPath(f.Name), nil
 	}
 
-	opfBytes, _, ok := readFromZip(opfPath)
-	if !ok {
+	opfBytes, actual, err := readFromZip(opfPath)
+	if err != nil {
+		return nil, err
+	}
+	if actual == "" {
 		return nil, fmt.Errorf("epub package document %q not found", opfPath)
 	}
 
@@ -149,20 +147,31 @@ func openBookDOMFromZip(zr *zip.Reader) (*BookDOM, error) {
 
 	// Parse TOC: prefer EPUB3 nav.xhtml, fall back to EPUB2 toc.ncx.
 	if opfInfo.navPath != "" {
-		if navBytes, actualNavPath, ok := readFromZip(opfInfo.navPath); ok {
+		navBytes, actualNavPath, err := readFromZip(opfInfo.navPath)
+		if err != nil {
+			return nil, err
+		}
+		if actualNavPath != "" {
 			parseEPUB3NavTOC(navBytes, actualNavPath, spineByPath, spineByLower, book.TOC)
 		}
 	}
 	if len(book.TOC) == 0 && opfInfo.ncxPath != "" {
-		if ncxBytes, actualNCXPath, ok := readFromZip(opfInfo.ncxPath); ok {
+		ncxBytes, actualNCXPath, err := readFromZip(opfInfo.ncxPath)
+		if err != nil {
+			return nil, err
+		}
+		if actualNCXPath != "" {
 			parseEPUB2NCXTOC(ncxBytes, actualNCXPath, spineByPath, spineByLower, book.TOC)
 		}
 	}
 
 	// Read spine chapter bytes and compute visible character lengths.
 	for i, sp := range book.Spine {
-		data, _, ok := readFromZip(sp)
-		if !ok {
+		data, actual, err := readFromZip(sp)
+		if err != nil {
+			return nil, err
+		}
+		if actual == "" {
 			continue
 		}
 		book.entries[sp] = data
@@ -521,21 +530,28 @@ func hasWordTokenFold(s, target string) bool {
 	return false
 }
 
-func readZipFileBytes(f *zip.File) ([]byte, error) {
-	rc, err := f.Open()
-	if err != nil {
-		return nil, err
+// UTF16Decoder detects a UTF-16 BOM or opening '<' in the first two bytes
+// of an XML document. It returns nil for UTF-8.
+func UTF16Decoder(data []byte) *encoding.Decoder {
+	switch {
+	case bytes.HasPrefix(data, []byte{0xff, 0xfe}), bytes.HasPrefix(data, []byte{'<', 0}):
+		return unicode.UTF16(unicode.LittleEndian, unicode.UseBOM).NewDecoder()
+	case bytes.HasPrefix(data, []byte{0xfe, 0xff}), bytes.HasPrefix(data, []byte{0, '<'}):
+		return unicode.UTF16(unicode.BigEndian, unicode.UseBOM).NewDecoder()
 	}
-	defer rc.Close()
-	return io.ReadAll(rc)
+	return nil
 }
 
 // parseChapterHTML parses an EPUB XHTML document into an *html.Node tree,
 // expanding non-void XHTML self-closing tags (like <a id="x"/> or <title/>)
 // so golang.org/x/net/html matches XHTML/crengine/htmlparser2 structure.
 func parseChapterHTML(data []byte) *html.Node {
-	// Strip optional UTF-8 BOM.
-	data = bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
+	// Decode before expanding tags. HTML parsing and rune offsets require UTF-8.
+	if decoder := UTF16Decoder(data); decoder != nil {
+		data, _ = decoder.Bytes(data)
+	} else {
+		data = bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
+	}
 	expanded := expandSelfClosingXHTML(data)
 	doc, err := html.Parse(bytes.NewReader(expanded))
 	if err != nil {

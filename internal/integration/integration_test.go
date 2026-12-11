@@ -1070,22 +1070,75 @@ func TestEndToEndPostgres18(t *testing.T) {
 			t.Fatalf("expected 2 locked_fields, got %+v", lockedDetail.Book.LockedFields)
 		}
 
-		// F. Replace EPUB (#2) with shifted paragraphs and verify automatic annotation re-anchoring!
+		// F. Sync a fresh KOReader position after the manual finish, which can clear device locators.
+		const originalLocator = "/body/DocFragment[2]/body/p[1]/text().55"
+		positionPut := doJSON(
+			t,
+			http.DefaultClient,
+			http.MethodPut,
+			ts.URL+"/syncs/progress",
+			map[string]any{
+				"document":   stdPartialMD5,
+				"progress":   originalLocator,
+				"percentage": 0.90,
+				"device":     "Kobo Libra 2",
+				"device_id":  "kobo-libra-01",
+			},
+			adminHeaders,
+		)
+		defer positionPut.Body.Close()
+		assertStatus(t, positionPut, http.StatusOK)
+
+		bookURL := ts.URL + "/api/v1/books/" + uploadedDetail.Book.ID.String()
+		originalResp := doReq(t, adminClient, http.MethodGet, bookURL, nil, nil)
+		defer originalResp.Body.Close()
+		assertStatus(t, originalResp, http.StatusOK)
+		var original model.BookDetail
+		decodeJSON(t, originalResp.Body, &original)
+		before := original.ReadingProgress
+		if before == nil || before.ProgressLocator != originalLocator {
+			t.Fatalf("position before replacement: want %s, got %+v", originalLocator, before)
+		}
+		if before.CharOffset == nil || *before.CharOffset != len("Chapter Two")+55 ||
+			!strings.Contains(before.ContextSnippet, "Chapter TwoSecond chapter") {
+			t.Fatalf("unexpected original EPUB position: %+v", before)
+		}
+
 		shiftedEPUB := filepath.Join(t.TempDir(), "left-hand-of-spine-v2.epub")
 		buildSyntheticEPUB(t, shiftedEPUB, "The Left Hand of Spine", "Ursula K. Tester", makeColorPNG(t, 600, 600), map[string][]byte{
 			"text/ch1.xhtml": []byte(`<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Chapter One</h1><p>Added epigraph shifting paragraphs down.</p><p>First chapter paragraph with a reference to the cover.</p></body></html>`),
 			"text/ch2.xhtml": []byte(`<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Chapter Two</h1><p>New intro sentence.</p><p>Second chapter paragraph for XPointer verification across devices.</p></body></html>`),
 		})
-		repResp := uploadEPUB(t, adminClient, ts.URL+"/api/v1/books/"+uploadedDetail.Book.ID.String()+"/replace", shiftedEPUB, "left-hand-of-spine-v2.epub")
-		defer repResp.Body.Close()
-		assertStatus(t, repResp, http.StatusOK)
-		var repOut struct {
-			ReanchoredAnnotations int `json:"reanchored_annotations"`
-			UnanchoredAnnotations int `json:"unanchored_annotations"`
+		replaceURL := bookURL + "/replace"
+		const wantLocator = "/body/DocFragment[2]/body/p[2]/text().55"
+		// Replacing with the same file again must not move the cursor back.
+		for range 2 {
+			repResp := uploadEPUB(t, adminClient, replaceURL, shiftedEPUB, filepath.Base(shiftedEPUB))
+			assertStatus(t, repResp, http.StatusOK)
+			var repOut library.ReplaceEPUBResult
+			decodeJSON(t, repResp.Body, &repOut)
+			repResp.Body.Close()
+			if repOut.ReanchoredAnnotations < 2 || repOut.UnanchoredAnnotations != 0 {
+				t.Fatalf("expected >=2 reanchored annotations and 0 unanchored after EPUB replacement, got %+v", repOut)
+			}
+			rp := repOut.Book.ReadingProgress
+			if repOut.ReanchoredProgress != 1 || rp == nil || rp.ProgressLocator != wantLocator {
+				t.Fatalf("reanchored %d progress rows, want %s, got %+v", repOut.ReanchoredProgress, wantLocator, rp)
+			}
+			if rp.CharOffset == nil || *rp.CharOffset != len("Chapter TwoNew intro sentence.")+55 ||
+				!strings.Contains(rp.ContextSnippet, "sentence.Second chapter") {
+				t.Fatalf("stale progress after replacement: %+v", rp)
+			}
 		}
-		decodeJSON(t, repResp.Body, &repOut)
-		if repOut.ReanchoredAnnotations < 2 || repOut.UnanchoredAnnotations != 0 {
-			t.Fatalf("expected >=2 reanchored annotations and 0 unanchored after EPUB replacement, got %+v", repOut)
+		pull := doReq(t, http.DefaultClient, http.MethodGet, ts.URL+"/syncs/progress/"+stdPartialMD5, nil, adminHeaders)
+		defer pull.Body.Close()
+		assertStatus(t, pull, http.StatusOK)
+		var synced struct {
+			Progress string `json:"progress"`
+		}
+		decodeJSON(t, pull.Body, &synced)
+		if synced.Progress != wantLocator {
+			t.Fatalf("pull via historical hash: got %q, want %q", synced.Progress, wantLocator)
 		}
 	})
 

@@ -7,7 +7,6 @@ import (
 	"image"
 	"image/jpeg"
 	"image/png"
-	"io"
 	"math"
 	"os"
 	"path"
@@ -32,7 +31,7 @@ func OptimizeForPicco(srcPath, dstPath string, maxDim int) error {
 		maxDim = defaultPiccoMaxDim
 	}
 
-	zr, err := zip.OpenReader(srcPath)
+	zr, err := openEPUBZip(srcPath)
 	if err != nil {
 		return fmt.Errorf("open source epub: %w", err)
 	}
@@ -105,15 +104,6 @@ func OptimizeForPicco(srcPath, dstPath string, maxDim int) error {
 	return nil
 }
 
-func readZipFile(f *zip.File) ([]byte, error) {
-	rc, err := f.Open()
-	if err != nil {
-		return nil, err
-	}
-	defer rc.Close()
-	return io.ReadAll(rc)
-}
-
 func optimizeImageBytes(orig []byte, ext string, maxDim int) ([]byte, bool) {
 	src, _, err := image.Decode(bytes.NewReader(orig))
 	if err != nil {
@@ -127,9 +117,11 @@ func optimizeImageBytes(orig []byte, ext string, maxDim int) ([]byte, bool) {
 		return nil, false
 	}
 
-	// Convert to 8-bit grayscale.
+	// Composite on white paper before scaling. Gray has no alpha channel;
+	// copying premultiplied colors directly would turn transparent ink black.
 	gray := image.NewGray(image.Rect(0, 0, w, h))
-	draw.Draw(gray, gray.Bounds(), src, bounds.Min, draw.Src)
+	draw.Draw(gray, gray.Bounds(), image.White, image.Point{}, draw.Src)
+	draw.Draw(gray, gray.Bounds(), src, bounds.Min, draw.Over)
 
 	outImg := gray
 	if w > maxDim || h > maxDim {
