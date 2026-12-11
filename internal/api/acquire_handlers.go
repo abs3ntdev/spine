@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,12 +9,15 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nullism/bqb"
 
+	"github.com/abs3ntdev/spine/internal/acquisition"
 	"github.com/abs3ntdev/spine/internal/auth"
 	"github.com/abs3ntdev/spine/internal/db"
 	"github.com/abs3ntdev/spine/internal/jobs"
@@ -215,7 +219,7 @@ func (s *Server) handleAcquireDownload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to allocate download id")
 		return
 	}
-	tag := "spine-" + downloadID.String()[:12]
+	tag := acquisition.DownloadTag(downloadID)
 
 	insQ, insArgs, err := bqb.New(
 		`INSERT INTO downloads (
@@ -259,35 +263,49 @@ func (s *Server) handleAcquireDownload(w http.ResponseWriter, r *http.Request) {
 		addErr = s.qbit.AddURL(r.Context(), dlURL, s.cfg.QBittorrent.Category, tag)
 	}
 
-	if addErr != nil {
+	// The torrent may already be running even if the HTTP caller disconnected.
+	finalize, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
+	defer cancel()
+	if errors.Is(addErr, acquisition.ErrSubmissionUnknown) {
+		s.log.Warn("checking uncertain torrent submission by tag", "download_id", dl.ID, "error", addErr)
+	} else if addErr != nil {
 		s.log.Error("qbittorrent add torrent failed", "download_id", dl.ID, "error", addErr)
-		failQ, failArgs, _ := bqb.New(
-			`UPDATE downloads SET status = ?, error_message = ?, updated_at = NOW() WHERE id = ?`,
-			model.DownloadStatusFailed, addErr.Error(), dl.ID,
-		).ToPgsql()
-		_, _ = s.pool.Exec(r.Context(), failQ, failArgs...)
+		_, err := s.pool.Exec(finalize, `UPDATE downloads SET status = 'failed', error_message = $1,
+			updated_at = NOW() WHERE id = $2 AND status = 'queued'`, addErr.Error(), dl.ID)
+		if err != nil {
+			s.log.Error("record submission failure", "download_id", dl.ID, "error", err)
+		}
 		writeError(w, http.StatusBadGateway, fmt.Sprintf("qBittorrent failed to add torrent: %v", addErr))
 		return
 	}
 
-	if err := jobs.EnqueueMonitorDownload(r.Context(), s.river, dl.ID, tag); err != nil {
-		s.log.Error("enqueue monitor_download failed", "download_id", dl.ID, "error", err)
-		writeError(w, http.StatusInternalServerError, "torrent added, but failed to schedule monitor job")
+	if err := jobs.EnqueueMonitorDownload(finalize, s.river, dl.ID, tag); err != nil {
+		// Recovery scans queued rows. Don't invite the caller to submit the torrent twice.
+		s.log.Error("monitor deferred to recovery", "download_id", dl.ID, "error", err)
+		writeJSON(w, http.StatusAccepted, dl)
 		return
 	}
 
+	if addErr != nil {
+		writeJSON(w, http.StatusAccepted, dl)
+		return
+	}
 	writeJSON(w, http.StatusCreated, dl)
 }
 
+// Administrators may manage all downloads (including those of deleted users).
+// Other users see only their own; inaccessible IDs behave as missing.
 func (s *Server) handleAcquireListDownloads(w http.ResponseWriter, r *http.Request) {
+	user := auth.UserFromContext(r.Context())
 	q, args, err := bqb.New(
 		`SELECT id, requested_by, hardcover_id, hardcover_edition_id, hardcover_title,
 		        release_title, indexer_name, prowlarr_guid, download_url, qbit_hash,
 		        target_shelf_id, status, progress, candidate_files, book_id, error_message,
 		        created_at, updated_at
-		 FROM downloads
+		 FROM downloads WHERE requested_by = ? OR ?
 		 ORDER BY created_at DESC
 		 LIMIT 100`,
+		user.ID, user.Role == model.RoleAdmin,
 	).ToPgsql()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to build list downloads query")
@@ -349,15 +367,29 @@ func (s *Server) handleAcquireImportDownload(w http.ResponseWriter, r *http.Requ
 		        release_title, indexer_name, prowlarr_guid, download_url, qbit_hash,
 		        target_shelf_id, status, progress, candidate_files, book_id, error_message,
 		        created_at, updated_at
-		 FROM downloads WHERE id = ?`,
-		downloadID,
+		 FROM downloads WHERE id = ? AND (requested_by = ? OR ?)
+		 FOR NO KEY UPDATE NOWAIT`,
+		downloadID, user.ID, user.Role == model.RoleAdmin,
 	).ToPgsql()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to build query")
 		return
 	}
-	dl, err := scanDownload(s.pool.QueryRow(r.Context(), selQ, selArgs...))
+	// Serialize reviews without blocking the key-share locks taken by the
+	// independently committed candidate receipts' foreign keys.
+	tx, err := s.pool.Begin(r.Context())
 	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to start review")
+		return
+	}
+	defer tx.Rollback(r.Context()) //nolint:errcheck
+	dl, err := scanDownload(tx.QueryRow(r.Context(), selQ, selArgs...))
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "55P03" {
+			writeError(w, http.StatusConflict, "download is already being reviewed")
+			return
+		}
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "download not found")
 			return
@@ -366,30 +398,52 @@ func (s *Server) handleAcquireImportDownload(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	// Verify selected paths belong to this download's discovered candidate_files when present.
-	allowedPaths := make(map[string]bool, len(dl.CandidateFiles))
-	for _, cf := range dl.CandidateFiles {
-		allowedPaths[cf.Path] = true
+	if dl.Status != model.DownloadStatusNeedsReview {
+		writeError(w, http.StatusConflict, "download does not need review")
+		return
 	}
 
-	hcTok, _ := s.auth.DecryptHardcoverToken(user)
-	var firstBookID *uuid.UUID
-	for _, sel := range req.Selections {
-		if len(allowedPaths) > 0 && !allowedPaths[sel.Path] {
-			writeError(w, http.StatusBadRequest, fmt.Sprintf("path %q is not a candidate file for this download", sel.Path))
+	// Validate the entire request before importing its first file. Never clean
+	// or normalize a caller's path into a match.
+	allowed := make(map[string]bool, len(dl.CandidateFiles))
+	for _, cf := range dl.CandidateFiles {
+		allowed[cf.Path] = acquisition.SupportedEPUB(cf)
+	}
+	shelves := make([]*uuid.UUID, len(req.Selections))
+	for i, sel := range req.Selections {
+		if !allowed[sel.Path] {
+			writeError(w, http.StatusBadRequest, "expected distinct EPUB candidates for this download")
 			return
 		}
-
-		shelfID := dl.TargetShelfID
-		if sel.ShelfID != nil && strings.TrimSpace(*sel.ShelfID) != "" {
+		delete(allowed, sel.Path)
+		if sel.ShelfID == nil {
+			shelves[i] = dl.TargetShelfID
+		} else if *sel.ShelfID != "" {
 			id, err := uuid.Parse(strings.TrimSpace(*sel.ShelfID))
 			if err != nil {
 				writeError(w, http.StatusBadRequest, "invalid shelf_id")
 				return
 			}
-			shelfID = &id
+			shelves[i] = &id
 		}
+	}
 
+	hcTok, _ := s.auth.DecryptHardcoverToken(user)
+	var firstBookID uuid.UUID
+	for i, sel := range req.Selections {
+		var bookID uuid.UUID
+		err := tx.QueryRow(r.Context(), `SELECT book_id FROM download_imports
+			WHERE download_id = $1 AND candidate_path = $2`, dl.ID, sel.Path).Scan(&bookID)
+		if err == nil {
+			if i == 0 {
+				firstBookID = bookID
+			}
+			continue
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			writeError(w, http.StatusInternalServerError, "failed to load prior imports")
+			return
+		}
 		hcID := sel.HardcoverID
 		hcEdID := sel.HardcoverEditionID
 		if hcID == nil && len(req.Selections) == 1 {
@@ -411,10 +465,12 @@ func (s *Server) handleAcquireImportDownload(w http.ResponseWriter, r *http.Requ
 
 		uid := user.ID
 		detail, err := s.library.ImportEPUB(r.Context(), library.ImportParams{
+			DownloadID:         &dl.ID,
+			HardcoverID:        hcID,
 			SourcePath:         sel.Path,
 			OriginalFilename:   filepath.Base(sel.Path),
 			UploadedBy:         &uid,
-			ShelfID:            shelfID,
+			ShelfID:            shelves[i],
 			HardcoverBook:      hcBook,
 			HardcoverEditionID: hcEdID,
 		})
@@ -423,9 +479,8 @@ func (s *Server) handleAcquireImportDownload(w http.ResponseWriter, r *http.Requ
 			writeError(w, http.StatusInternalServerError, fmt.Sprintf("failed to import %s: %v", filepath.Base(sel.Path), err))
 			return
 		}
-		if firstBookID == nil {
-			idCopy := detail.Book.ID
-			firstBookID = &idCopy
+		if i == 0 {
+			firstBookID = detail.Book.ID
 		}
 		if err := jobs.EnqueueOptimizePicco(r.Context(), s.river, detail.Book.ID); err != nil {
 			s.log.Warn("enqueue optimize_picco after download selection import failed", "book_id", detail.Book.ID, "error", err)
@@ -434,25 +489,29 @@ func (s *Server) handleAcquireImportDownload(w http.ResponseWriter, r *http.Requ
 
 	updQ, updArgs, err := bqb.New(
 		`UPDATE downloads
-		 SET status = ?, book_id = COALESCE(?, book_id), error_message = '', updated_at = NOW()
+		 SET status = ?, book_id = ?, error_message = '', updated_at = NOW()
 		 WHERE id = ?
 		 RETURNING id, requested_by, hardcover_id, hardcover_edition_id, hardcover_title,
 		           release_title, indexer_name, prowlarr_guid, download_url, qbit_hash,
 		           target_shelf_id, status, progress, candidate_files, book_id, error_message,
 		           created_at, updated_at`,
-		model.DownloadStatusCompleted, db.NullUUID(firstBookID), dl.ID,
+		model.DownloadStatusCompleted, firstBookID, dl.ID,
 	).ToPgsql()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to update download status")
 		return
 	}
 
-	updated, err := scanDownload(s.pool.QueryRow(r.Context(), updQ, updArgs...))
+	updated, err := scanDownload(tx.QueryRow(r.Context(), updQ, updArgs...))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load updated download")
 		return
 	}
 
+	if err := tx.Commit(r.Context()); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to complete download")
+		return
+	}
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -462,7 +521,9 @@ func (s *Server) handleAcquireDeleteDownload(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusBadRequest, "invalid download id")
 		return
 	}
-	q, args, err := bqb.New(`DELETE FROM downloads WHERE id = ?`, downloadID).ToPgsql()
+	user := auth.UserFromContext(r.Context())
+	q, args, err := bqb.New(`DELETE FROM downloads WHERE id = ? AND (requested_by = ? OR ?)`,
+		downloadID, user.ID, user.Role == model.RoleAdmin).ToPgsql()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to build delete query")
 		return
@@ -498,7 +559,9 @@ func scanDownload(row downloadRowScanner) (*model.Download, error) {
 		return nil, err
 	}
 	if len(candsJSON) > 0 {
-		_ = json.Unmarshal(candsJSON, &dl.CandidateFiles)
+		if err := json.Unmarshal(candsJSON, &dl.CandidateFiles); err != nil {
+			return nil, err
+		}
 	}
 	if dl.CandidateFiles == nil {
 		dl.CandidateFiles = []model.CandidateFile{}

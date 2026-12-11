@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -16,6 +17,7 @@ import (
 	"github.com/nullism/bqb"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverpgxv5"
+	"github.com/riverqueue/river/rivertype"
 
 	"github.com/abs3ntdev/spine/internal/acquisition"
 	"github.com/abs3ntdev/spine/internal/auth"
@@ -49,6 +51,10 @@ func (MonitorDownloadArgs) InsertOpts() river.InsertOpts {
 		MaxAttempts: 10,
 		UniqueOpts: river.UniqueOpts{
 			ByArgs: true,
+			ByState: []rivertype.JobState{
+				rivertype.JobStateAvailable, rivertype.JobStatePending, rivertype.JobStateRunning,
+				rivertype.JobStateRetryable, rivertype.JobStateScheduled,
+			},
 		},
 	}
 }
@@ -80,11 +86,15 @@ type PushHardcoverProgressArgs struct {
 func (PushHardcoverProgressArgs) Kind() string { return "push_hardcover_progress" }
 
 func (PushHardcoverProgressArgs) InsertOpts() river.InsertOpts {
+	// Run at the end of the window so an update during a push always gets
+	// its own next window, rather than colliding with a completed job.
+	const window = 2 * time.Minute
 	return river.InsertOpts{
 		MaxAttempts: 5,
+		ScheduledAt: time.Now().Truncate(window).Add(window),
 		UniqueOpts: river.UniqueOpts{
 			ByArgs:   true,
-			ByPeriod: 2 * time.Minute,
+			ByPeriod: window,
 		},
 	}
 }
@@ -111,6 +121,7 @@ func NewClient(_ context.Context, pool *pgxpool.Pool, deps Deps) (*river.Client[
 
 	workers := river.NewWorkers()
 	river.AddWorker(workers, &monitorDownloadWorker{deps: deps})
+	river.AddWorker(workers, &recoverDownloadsWorker{deps: deps})
 	river.AddWorker(workers, &optimizePiccoWorker{deps: deps})
 	river.AddWorker(workers, &pushHardcoverProgressWorker{deps: deps})
 	river.AddWorker(workers, &cleanupWorker{deps: deps})
@@ -129,6 +140,11 @@ func NewClient(_ context.Context, pool *pgxpool.Pool, deps Deps) (*river.Client[
 		Workers: workers,
 		PeriodicJobs: []*river.PeriodicJob{
 			river.NewPeriodicJob(
+				river.PeriodicInterval(time.Minute),
+				func() (river.JobArgs, *river.InsertOpts) { return recoverDownloadsArgs{}, nil },
+				&river.PeriodicJobOpts{RunOnStart: true},
+			),
+			river.NewPeriodicJob(
 				river.PeriodicInterval(6*time.Hour),
 				func() (river.JobArgs, *river.InsertOpts) {
 					return CleanupArgs{}, nil
@@ -142,7 +158,7 @@ func NewClient(_ context.Context, pool *pgxpool.Pool, deps Deps) (*river.Client[
 // EnqueueMonitorDownload schedules a download monitoring job.
 func EnqueueMonitorDownload(ctx context.Context, client *river.Client[pgx.Tx], downloadID uuid.UUID, tag string) error {
 	if client == nil {
-		return nil
+		return errors.New("monitor queue unavailable")
 	}
 	_, err := client.Insert(ctx, MonitorDownloadArgs{
 		DownloadID: downloadID,
@@ -185,10 +201,6 @@ func (w *monitorDownloadWorker) Timeout(_ *river.Job[MonitorDownloadArgs]) time.
 }
 
 func (w *monitorDownloadWorker) Work(ctx context.Context, job *river.Job[MonitorDownloadArgs]) error {
-	if w.deps.QBit == nil || !w.deps.QBit.Configured() {
-		return w.markDownloadFailed(ctx, job.Args.DownloadID, "qBittorrent is not configured")
-	}
-
 	dl, err := w.loadDownload(ctx, job.Args.DownloadID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -200,9 +212,31 @@ func (w *monitorDownloadWorker) Work(ctx context.Context, job *river.Job[Monitor
 	switch dl.Status {
 	case model.DownloadStatusCompleted, model.DownloadStatusFailed, model.DownloadStatusNeedsReview:
 		return nil
+	case model.DownloadStatusImporting:
+		// A previous attempt may have committed the book but lost the final
+		// status update. Neither the torrent nor its files need still exist.
+		if len(dl.CandidateFiles) != 1 {
+			break // Interrupted before discovery finished.
+		}
+		var bookID uuid.UUID
+		err := w.deps.Pool.QueryRow(ctx, `SELECT book_id FROM download_imports
+			WHERE download_id = $1 AND candidate_path = $2`, dl.ID, dl.CandidateFiles[0].Path).Scan(&bookID)
+		if err == nil {
+			return w.finishImport(ctx, dl.ID, bookID)
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("load committed import: %w", err)
+		}
 	}
 
-	torrent, err := w.findTorrent(ctx, dl.QBitHash, job.Args.Tag)
+	if !w.deps.QBit.Configured() {
+		return w.markDownloadFailed(ctx, dl.ID, "qBittorrent is not configured")
+	}
+
+	torrent, err := w.findTorrent(ctx, dl.QBitHash, acquisition.DownloadTag(dl.ID))
+	if errors.Is(err, acquisition.ErrTorrentMismatch) {
+		return w.markDownloadFailed(ctx, dl.ID, err.Error())
+	}
 	if err != nil {
 		return fmt.Errorf("query qbittorrent: %w", err)
 	}
@@ -241,7 +275,7 @@ func (w *monitorDownloadWorker) Work(ctx context.Context, job *river.Job[Monitor
 		return w.markDownloadFailed(ctx, dl.ID, fmt.Sprintf("discover epubs at %q: %v", localPath, err))
 	}
 
-	if len(candidates) != 1 || (candidates[0].Format != "epub" && candidates[0].Format != "kepub") {
+	if len(candidates) != 1 || !acquisition.SupportedEPUB(candidates[0]) {
 		msg := "no EPUB files found in completed download"
 		if len(candidates) > 1 {
 			msg = fmt.Sprintf("found %d candidate files; manual selection required", len(candidates))
@@ -249,6 +283,10 @@ func (w *monitorDownloadWorker) Work(ctx context.Context, job *river.Job[Monitor
 			msg = fmt.Sprintf("download contains non-EPUB format (%s); manual review required", candidates[0].Format)
 		}
 		return w.markDownloadNeedsReview(ctx, dl.ID, candidates, msg)
+	}
+
+	if _, err := w.deps.Pool.Exec(ctx, `UPDATE downloads SET candidate_files = $1 WHERE id = $2`, candidates, dl.ID); err != nil {
+		return fmt.Errorf("save automatic candidate: %w", err)
 	}
 
 	var hcBook *model.HardcoverBook
@@ -269,6 +307,8 @@ func (w *monitorDownloadWorker) Work(ctx context.Context, job *river.Job[Monitor
 	}
 
 	detail, err := w.deps.Library.ImportEPUB(ctx, library.ImportParams{
+		DownloadID:         &dl.ID,
+		HardcoverID:        dl.HardcoverID,
 		SourcePath:         candidates[0].Path,
 		OriginalFilename:   candidates[0].Name,
 		UploadedBy:         dl.RequestedBy,
@@ -277,21 +317,31 @@ func (w *monitorDownloadWorker) Work(ctx context.Context, job *river.Job[Monitor
 		HardcoverEditionID: dl.HardcoverEditionID,
 	})
 	if err != nil {
-		return w.markDownloadFailed(ctx, dl.ID, fmt.Sprintf("import epub: %v", err))
+		var duplicate *library.DuplicateBookError
+		if errors.As(err, &duplicate) || errors.Is(err, library.ErrDuplicateHardcoverBook) {
+			return w.markDownloadFailed(ctx, dl.ID, err.Error())
+		}
+		return fmt.Errorf("import epub: %w", err)
 	}
+	return w.finishImport(ctx, dl.ID, detail.Book.ID)
+}
 
-	if err := w.markDownloadCompleted(ctx, dl.ID, detail.Book.ID, candidates); err != nil {
+func (w *monitorDownloadWorker) finishImport(ctx context.Context, id, bookID uuid.UUID) error {
+	_, err := w.deps.Pool.Exec(ctx, `UPDATE downloads SET status = 'completed', progress = 1,
+		book_id = $1, error_message = '', updated_at = NOW() WHERE id = $2 AND status = 'importing'`, bookID, id)
+	if err != nil {
 		return err
 	}
 
+	extractDir := filepath.Join(w.deps.Config.CacheDir, "extract", id.String())
 	if err := os.RemoveAll(extractDir); err != nil {
 		w.deps.Log.Warn("failed to remove extract directory after import",
-			"download_id", dl.ID, "dir", extractDir, "error", err)
+			"download_id", id, "dir", extractDir, "error", err)
 	}
 
-	if client := river.ClientFromContext[pgx.Tx](ctx); client != nil {
-		if err := EnqueueOptimizePicco(ctx, client, detail.Book.ID); err != nil {
-			w.deps.Log.Warn("enqueue optimize_picco after download import failed", "book_id", detail.Book.ID, "error", err)
+	if client, err := river.ClientFromContextSafely[pgx.Tx](ctx); err == nil {
+		if err := EnqueueOptimizePicco(ctx, client, bookID); err != nil {
+			w.deps.Log.Warn("enqueue optimize_picco after download import failed", "book_id", bookID, "error", err)
 		}
 	}
 
@@ -301,21 +351,21 @@ func (w *monitorDownloadWorker) Work(ctx context.Context, job *river.Job[Monitor
 func (w *monitorDownloadWorker) findTorrent(ctx context.Context, hash, tag string) (*acquisition.TorrentInfo, error) {
 	if hash != "" {
 		ti, err := w.deps.QBit.GetByHash(ctx, hash)
-		if err == nil && ti != nil {
-			return ti, nil
+		if errors.Is(err, acquisition.ErrTorrentNotFound) {
+			return nil, nil // Never fall back to a tag once pinned.
 		}
-		if err != nil && !errors.Is(err, acquisition.ErrTorrentNotFound) {
-			return nil, err
-		}
+		return ti, err
 	}
 	if tag != "" {
 		list, err := w.deps.QBit.ListByTag(ctx, tag)
 		if err != nil {
 			return nil, err
 		}
-		if len(list) > 0 {
-			ti := list[0]
-			return &ti, nil
+		if len(list) > 1 || (len(list) == 1 && strings.TrimSpace(list[0].Hash) == "") {
+			return nil, acquisition.ErrTorrentMismatch
+		}
+		if len(list) == 1 {
+			return &list[0], nil
 		}
 	}
 	return nil, nil
@@ -347,38 +397,27 @@ func (w *monitorDownloadWorker) loadDownload(ctx context.Context, id uuid.UUID) 
 		return nil, err
 	}
 	if len(candsJSON) > 0 {
-		_ = json.Unmarshal(candsJSON, &dl.CandidateFiles)
+		if err := json.Unmarshal(candsJSON, &dl.CandidateFiles); err != nil {
+			return nil, err
+		}
 	}
 	return &dl, nil
 }
 
 func (w *monitorDownloadWorker) updateDownloadProgress(ctx context.Context, id uuid.UUID, hash, status string, progress float64) error {
 	q, args, err := bqb.New(
-		`UPDATE downloads SET qbit_hash = ?, status = ?, progress = ?, updated_at = NOW() WHERE id = ?`,
-		hash, status, progress, id,
+		`UPDATE downloads SET qbit_hash = ?, status = ?, progress = ?, updated_at = NOW()
+		 WHERE id = ? AND (qbit_hash = '' OR lower(qbit_hash) = lower(?))
+		 AND status IN ('queued', 'downloading', 'importing')`,
+		hash, status, progress, id, hash,
 	).ToPgsql()
 	if err != nil {
 		return err
 	}
-	_, err = w.deps.Pool.Exec(ctx, q, args...)
-	return err
-}
-
-func (w *monitorDownloadWorker) markDownloadCompleted(ctx context.Context, id, bookID uuid.UUID, candidates []model.CandidateFile) error {
-	candsJSON, err := json.Marshal(candidates)
-	if err != nil {
-		return err
+	result, err := w.deps.Pool.Exec(ctx, q, args...)
+	if err == nil && result.RowsAffected() == 0 {
+		return errors.New("download status or hash changed during polling")
 	}
-	q, args, err := bqb.New(
-		`UPDATE downloads
-		 SET status = ?, progress = 1.0, book_id = ?, candidate_files = ?, error_message = '', updated_at = NOW()
-		 WHERE id = ?`,
-		model.DownloadStatusCompleted, bookID, candsJSON, id,
-	).ToPgsql()
-	if err != nil {
-		return err
-	}
-	_, err = w.deps.Pool.Exec(ctx, q, args...)
 	return err
 }
 
@@ -493,9 +532,31 @@ func (w *pushHardcoverProgressWorker) Work(ctx context.Context, job *river.Job[P
 		return nil
 	}
 
-	pct := job.Args.Percentage
-	if rp, err := w.deps.Library.GetReadingProgress(ctx, user.ID, book.ID); err == nil && rp != nil {
-		pct = rp.Percentage
+	// Different debounce windows (or retries) can overlap across processes.
+	// Serialize the read and remote write, not local progress edits. Never use
+	// the queued percentage: even a newer job can carry an older snapshot.
+	tx, err := w.deps.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	key := "hardcover:" + user.ID.String() + ":" + book.ID.String()
+	var acquired bool
+	err = tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))`, key).Scan(&acquired)
+	if err != nil {
+		return fmt.Errorf("lock hardcover progress: %w", err)
+	}
+	if !acquired {
+		return river.JobSnooze(time.Second)
+	}
+	var pct float64
+	err = tx.QueryRow(ctx, `SELECT percentage FROM reading_progress WHERE user_id = $1 AND book_id = $2`,
+		user.ID, book.ID).Scan(&pct)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("load hardcover progress: %w", err)
 	}
 
 	if err := w.deps.Hardcover.PushProgress(ctx, token, *book.HardcoverID, book.HardcoverEditionID, pct, book.PageCount); err != nil {
@@ -524,7 +585,7 @@ func (w *cleanupWorker) Work(ctx context.Context, _ *river.Job[CleanupArgs]) err
 	}
 
 	var removedExtractDirs int
-	if w.deps.Config != nil && w.deps.Config.CacheDir != "" {
+	if w.deps.Pool != nil && w.deps.Config != nil && w.deps.Config.CacheDir != "" {
 		extractRoot := filepath.Join(w.deps.Config.CacheDir, "extract")
 		entries, err := os.ReadDir(extractRoot)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -540,6 +601,17 @@ func (w *cleanupWorker) Work(ctx context.Context, _ *river.Job[CleanupArgs]) err
 					continue
 				}
 				if info.ModTime().Before(cutoff) {
+					if id, err := uuid.Parse(entry.Name()); err == nil {
+						var pending bool
+						err = w.deps.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM downloads
+							WHERE id = $1 AND status NOT IN ('completed', 'failed'))`, id).Scan(&pending)
+						if err != nil {
+							return fmt.Errorf("check pending extraction: %w", err)
+						}
+						if pending {
+							continue
+						}
+					}
 					target := filepath.Join(extractRoot, entry.Name())
 					if rmErr := os.RemoveAll(target); rmErr != nil {
 						w.deps.Log.Warn("cleanup: remove stale extract dir failed", "dir", target, "error", rmErr)
