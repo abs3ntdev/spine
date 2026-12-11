@@ -25,7 +25,6 @@ import (
 	"github.com/nullism/bqb"
 
 	"github.com/abs3ntdev/spine/internal/config"
-	"github.com/abs3ntdev/spine/internal/db"
 	"github.com/abs3ntdev/spine/internal/epub"
 	"github.com/abs3ntdev/spine/internal/hardcover"
 	"github.com/abs3ntdev/spine/internal/model"
@@ -203,7 +202,10 @@ func (s *Service) ListBooks(ctx context.Context, f ListBooksFilter) (*ListBooksR
 		where.And(`b.search_tsv @@ plainto_tsquery('simple', ?)`, q)
 	}
 	if f.ShelfID != nil {
-		where.And(`EXISTS (SELECT 1 FROM shelf_books sb WHERE sb.book_id = b.id AND sb.shelf_id = ?)`, *f.ShelfID)
+		where.And(`EXISTS (
+			SELECT 1 FROM shelf_books sb JOIN shelves sh ON sh.id = sb.shelf_id
+			WHERE sb.book_id = b.id AND sh.id = ? AND (sh.owner_user_id = ? OR sh.is_shared)
+		)`, *f.ShelfID, f.UserID)
 	}
 	if series := strings.TrimSpace(f.Series); series != "" {
 		where.And(`b.series_name = ?`, series)
@@ -723,18 +725,11 @@ func (s *Service) ImportEPUB(ctx context.Context, p ImportParams) (*model.BookDe
 
 	shelfIDs := []uuid.UUID{}
 	if p.ShelfID != nil {
-		sbQ, sbArgs, err := bqb.New(
-			`INSERT INTO shelf_books (shelf_id, book_id, added_by)
-			 VALUES (?, ?, ?)
-			 ON CONFLICT (shelf_id, book_id) DO NOTHING`,
-			*p.ShelfID, book.ID, db.NullUUID(p.UploadedBy),
-		).ToPgsql()
-		if err != nil {
+		if err := addBookToShelfTx(ctx, tx, p.UploadedBy, *p.ShelfID, book.ID); err != nil {
 			_ = os.Remove(destPath)
-			return nil, fmt.Errorf("build insert shelf_book query: %w", err)
-		}
-		if _, err := tx.Exec(ctx, sbQ, sbArgs...); err != nil {
-			_ = os.Remove(destPath)
+			if coverRelPath != "" {
+				_ = os.Remove(s.GetCoverFilePath(book))
+			}
 			return nil, fmt.Errorf("add imported book to shelf: %w", err)
 		}
 		shelfIDs = append(shelfIDs, *p.ShelfID)

@@ -227,7 +227,7 @@ func (s *Server) requestLogger(next http.Handler) http.Handler {
 		}
 		s.log.Debug("http request",
 			"method", r.Method,
-			"path", r.URL.Path,
+			"path", chi.RouteContext(r.Context()).RoutePattern(),
 			"status", status,
 			"duration_ms", time.Since(start).Milliseconds(),
 		)

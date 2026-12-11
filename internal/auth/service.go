@@ -88,20 +88,20 @@ func (s *Service) EnsureBootstrapAdmin(ctx context.Context) error {
 
 	username := strings.TrimSpace(s.cfg.BootstrapUsername)
 	password := s.cfg.BootstrapPassword
-	if username == "" || password == "" {
+	if username == "" && password == "" {
 		return nil
 	}
+	if username == "" || strings.TrimSpace(password) == "" {
+		return errors.New("bootstrap requires both a username and a password")
+	}
+	switch strings.ToLower(strings.TrimSpace(password)) {
+	case "change-me", "changeme", "change_me", "password", "admin":
+		return errors.New("replace the placeholder bootstrap password or leave both bootstrap settings empty")
+	}
 
-	u, err := s.CreateUser(ctx, CreateUserParams{
-		Username:       username,
-		DisplayName:    username,
-		Password:       password,
-		Role:           model.RoleAdmin,
-		KOSyncUsername: username,
-		KOSyncPassword: password,
-	})
+	u, err := s.CreateInitialAdmin(ctx, CreateUserParams{Username: username, Password: password})
 	if err != nil {
-		if errors.Is(err, ErrUserExists) {
+		if errors.Is(err, ErrSetupCompleted) {
 			return nil
 		}
 		return fmt.Errorf("create bootstrap admin: %w", err)
@@ -120,8 +120,43 @@ func (s *Service) HasUsers(ctx context.Context) (bool, error) {
 	return exists, nil
 }
 
+// CreateInitialAdmin is shared by web setup and startup bootstrap. Earlier
+// HasUsers checks only avoid hashing passwords on already configured servers.
+func (s *Service) CreateInitialAdmin(ctx context.Context, p CreateUserParams) (*model.User, error) {
+	p.Role = model.RoleAdmin
+	return s.createUser(ctx, p, true)
+}
+
 // CreateUser inserts a new user account and seeds their default shelves.
 func (s *Service) CreateUser(ctx context.Context, p CreateUserParams) (*model.User, error) {
+	return s.createUser(ctx, p, false)
+}
+
+// The unique indexes cover each column separately. Serialize identity writes
+// before checking either namespace (or the empty table) in a fresh snapshot.
+func lockUsernames(ctx context.Context, tx pgx.Tx) error {
+	if _, err := tx.Exec(ctx, `LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+		return fmt.Errorf("lock usernames: %w", err)
+	}
+	return nil
+}
+
+func checkUsernames(ctx context.Context, tx pgx.Tx, except *uuid.UUID, names ...string) error {
+	var taken bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM users WHERE id IS DISTINCT FROM $1
+		AND (username = ANY($2) OR kosync_username = ANY($2))
+	)`, except, names).Scan(&taken)
+	if err != nil {
+		return fmt.Errorf("check usernames: %w", err)
+	}
+	if taken {
+		return ErrUserExists
+	}
+	return nil
+}
+
+func (s *Service) createUser(ctx context.Context, p CreateUserParams, initial bool) (*model.User, error) {
 	username := strings.TrimSpace(p.Username)
 	if username == "" {
 		return nil, errors.New("username is required")
@@ -163,11 +198,26 @@ func (s *Service) CreateUser(ctx context.Context, p CreateUserParams) (*model.Us
 		return nil, fmt.Errorf("generate opds token: %w", err)
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return nil, fmt.Errorf("begin tx: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
+
+	if err := lockUsernames(ctx, tx); err != nil {
+		return nil, err
+	}
+	if initial {
+		var exists bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM users)`).Scan(&exists); err != nil {
+			return nil, fmt.Errorf("check setup state: %w", err)
+		}
+		if exists {
+			return nil, ErrSetupCompleted
+		}
+	} else if err := checkUsernames(ctx, tx, nil, username, kosyncUsername); err != nil {
+		return nil, err
+	}
 
 	q, args, err := bqb.New(
 		`INSERT INTO users (username, display_name, password_hash, role, kosync_username, kosync_key_hash, opds_token)
@@ -339,10 +389,11 @@ func (s *Service) UpdateProfile(ctx context.Context, userID uuid.UUID, p UpdateP
 		}
 		q.Comma(`password_hash = ?`, hash)
 	}
+	var kosyncUsername string
 	if p.KOSyncUsername != nil {
-		ku := strings.TrimSpace(*p.KOSyncUsername)
-		if ku != "" {
-			q.Comma(`kosync_username = ?`, ku)
+		kosyncUsername = strings.TrimSpace(*p.KOSyncUsername)
+		if kosyncUsername != "" {
+			q.Comma(`kosync_username = ?`, kosyncUsername)
 		}
 	}
 	if p.KOSyncPassword != nil && *p.KOSyncPassword != "" {
@@ -376,7 +427,21 @@ func (s *Service) UpdateProfile(ctx context.Context, userID uuid.UUID, p UpdateP
 		return nil, fmt.Errorf("build update profile query: %w", err)
 	}
 
-	u, err := scanUser(s.pool.QueryRow(ctx, sqlStr, args...))
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return nil, fmt.Errorf("begin profile update: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	if kosyncUsername != "" {
+		if err := lockUsernames(ctx, tx); err != nil {
+			return nil, err
+		}
+		if err := checkUsernames(ctx, tx, &userID, kosyncUsername); err != nil {
+			return nil, err
+		}
+	}
+
+	u, err := scanUser(tx.QueryRow(ctx, sqlStr, args...))
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
@@ -386,6 +451,9 @@ func (s *Service) UpdateProfile(ctx context.Context, userID uuid.UUID, p UpdateP
 			return nil, ErrUserNotFound
 		}
 		return nil, fmt.Errorf("update profile: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit profile update: %w", err)
 	}
 	return u, nil
 }
@@ -503,7 +571,7 @@ func (s *Service) AuthenticateOPDSToken(ctx context.Context, token string) (*mod
 }
 
 // AuthenticateBasic authenticates HTTP Basic Auth credentials for OPDS clients,
-// accepting either the user's web password or their KOSync device password.
+// accepting a web or KOSync credential pair only if the name identifies one account.
 func (s *Service) AuthenticateBasic(ctx context.Context, username, password string) (*model.User, error) {
 	username = strings.TrimSpace(username)
 	if username == "" || password == "" {
@@ -513,26 +581,36 @@ func (s *Service) AuthenticateBasic(ctx context.Context, username, password stri
 	q, args, err := bqb.New(
 		`SELECT id, username, display_name, password_hash, role, kosync_username, kosync_key_hash,
 		        opds_token, hardcover_token_enc, hardcover_token_updated_at, created_at, updated_at
-		 FROM users WHERE username = ? OR kosync_username = ? LIMIT 1`,
+		 FROM users WHERE username = ? OR kosync_username = ?`,
 		username, username,
 	).ToPgsql()
 	if err != nil {
 		return nil, fmt.Errorf("build basic auth lookup query: %w", err)
 	}
 
-	u, err := scanUser(s.pool.QueryRow(ctx, q, args...))
+	rows, err := s.pool.Query(ctx, q, args...)
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrInvalidCredentials
-		}
 		return nil, fmt.Errorf("lookup basic auth user: %w", err)
 	}
-
-	if ok, err := crypto.VerifyPassword(password, u.PasswordHash); err == nil && ok {
-		return u, nil
+	u, err := pgx.CollectExactlyOneRow(rows, func(row pgx.CollectableRow) (*model.User, error) {
+		return scanUser(row)
+	})
+	if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, pgx.ErrTooManyRows) {
+		return nil, ErrInvalidCredentials
 	}
-	if ok, err := crypto.VerifyPassword(MD5Hex(password), u.KOSyncKeyHash); err == nil && ok {
-		return u, nil
+	if err != nil {
+		return nil, fmt.Errorf("scan basic auth user: %w", err)
+	}
+
+	if username == u.Username {
+		if ok, err := crypto.VerifyPassword(password, u.PasswordHash); err == nil && ok {
+			return u, nil
+		}
+	}
+	if username == u.KOSyncUsername {
+		if ok, err := crypto.VerifyPassword(MD5Hex(password), u.KOSyncKeyHash); err == nil && ok {
+			return u, nil
+		}
 	}
 	return nil, ErrInvalidCredentials
 }
