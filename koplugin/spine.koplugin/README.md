@@ -6,7 +6,8 @@ All-in-one, zero-config KOReader plugin for [Spine](https://github.com/abs3ntdev
 
 - **Direct Spine Library Browser**: Browse **Currently Reading**, **My Shelves**, **Recently Added**, or **Search Spine...** directly inside KOReader (`Tools → Spine Sync → Browse Spine Library`). Tapping a book downloads it (if not already on device), pre-seeds reading progress and highlights/bookmarks into `.sdr`, and opens it immediately. Long-press to download without opening.
 - **Shelf Auto-Sync**: Automatically downloads books from a configured Spine shelf (default: `kobo`) into your Kobo download folder whenever Wi-Fi is already on (on Wi-Fi connect or wake from sleep), pre-seeding `.sdr` progress and highlights before first open. Never auto-deletes local files and never turns Wi-Fi on.
-- **Reading Progress Sync**: Built-in progress sync (`PUT`/`GET /syncs/progress`) with crengine XPointer precision, regression protection, and configurable auto-apply or confirmation prompt. Does not modify KOReader's built-in `kosync` plugin.
+- **Reading Progress Sync**: Built-in progress sync (`PUT`/`GET /syncs/progress`) with crengine XPointer precision, regression protection, stale-push protection, and configurable auto-apply or confirmation prompt. Does not modify KOReader's built-in `kosync` plugin.
+  - **Stale-Push Protection**: Tracks real local page turns (`onPageUpdate`) separately from programmatic remote pull jumps and persisted last-synced progress. Opening, closing, or putting a device to sleep without turning a page never pushes an unchanged or stale position back to Spine, so an idle Kobo cannot overwrite newer progress from another device. When a real page turn is pushed, the recorded page-turn timestamp is sent rather than the later sleep/close time.
 - **Highlights & Bookmarks Sync**: Two-way sync (including deletions) between KOReader and Spine in a single round-trip per book.
 - **Reading Sessions**: Reads KOReader's `statistics.sqlite3`, groups consecutive page turns within 5 minutes into sessions, and uploads each completed session once to Spine.
 - **OPDS Catalog Auto-Registration**: Automatically registers or updates the `"Spine"` OPDS catalog in KOReader when `opds_url` is provided (or via **Tools → Spine Sync → Add/update Spine OPDS catalog**).
@@ -52,4 +53,4 @@ All-in-one, zero-config KOReader plugin for [Spine](https://github.com/abs3ntdev
 ## Privacy & Storage
 
 - Settings (`server_url`, `username`, `auth_key`, `download_dir`, `sync_shelf_slug`, `auto_sync_shelf`, etc.) are stored in KOReader's settings directory as `spine_sync.lua`.
-- Sync state (progress timestamps, annotation keys & revisions, cached file hashes, and uploaded session IDs) is stored in `spine_sync_state.lua`.
+- Sync state (progress state & timestamps, annotation keys & revisions, cached file hashes, and uploaded session IDs) is stored in `spine_sync_state.lua`.

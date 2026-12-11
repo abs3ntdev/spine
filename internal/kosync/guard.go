@@ -25,25 +25,35 @@ const (
 	// StatusReadingThreshold marks a book as reading strictly above 1% progress.
 	StatusReadingThreshold = 0.01
 
+	// StaleTimestampGrace allows small clock skew between reading devices and the server
+	// before treating a client-supplied timestamp as a stale overwrite.
+	StaleTimestampGrace = 5 * time.Second
+	// NoOpPercentageEpsilon is the maximum percentage difference considered identical
+	// when short-circuiting a duplicate progress push.
+	NoOpPercentageEpsilon = 0.0001
+
 	RejectReasonZeroRegression = "blocked accidental 0% regression"
+	RejectReasonStaleTimestamp = "blocked stale timestamp overwrite"
 )
 
 // ExistingProgress captures the relevant state of a user's current progress record
 // before applying an incoming update.
 type ExistingProgress struct {
-	Percentage     float64
-	TruePercentage *float64
-	SpineIndex     *int
-	CharOffset     *int
-	Status         string
-	StartedAt      *time.Time
-	FinishedAt     *time.Time
-	UpdatedAt      time.Time
+	Percentage      float64
+	ProgressLocator string
+	TruePercentage  *float64
+	SpineIndex      *int
+	CharOffset      *int
+	Status          string
+	StartedAt       *time.Time
+	FinishedAt      *time.Time
+	UpdatedAt       time.Time
 }
 
 // ProgressDecision is the deterministic outcome of evaluating an incoming progress update.
 type ProgressDecision struct {
 	Accepted         bool
+	NoOp             bool
 	PingPongSmoothed bool
 	TriggerHardcover bool
 	RejectReason     string
@@ -93,6 +103,21 @@ func EvaluateProgressWithCanonical(
 	hasCrossPointPosition bool,
 	now time.Time,
 ) ProgressDecision {
+	return EvaluateProgressWithTimestamp(existing, incomingPercentage, "", incomingCanon, hasCrossPointPosition, 0, now)
+}
+
+// EvaluateProgressWithTimestamp applies identical-position no-op short-circuiting,
+// stale client timestamp overwrite protection, the canonical-aware 0%-regression guard,
+// CrossPoint anti-ping-pong smoothing, and lifecycle status/timestamp computation.
+func EvaluateProgressWithTimestamp(
+	existing *ExistingProgress,
+	incomingPercentage float64,
+	incomingLocator string,
+	incomingCanon *epub.CanonicalPosition,
+	hasCrossPointPosition bool,
+	clientTimestamp int64,
+	now time.Time,
+) ProgressDecision {
 	nowUTC := now.UTC()
 	pct := ClampPercentage(incomingPercentage)
 
@@ -102,6 +127,44 @@ func EvaluateProgressWithCanonical(
 	}
 
 	if existing != nil {
+		existingTS := existing.UpdatedAt.UTC()
+		if existingTS.IsZero() {
+			existingTS = nowUTC
+		}
+
+		// Short-circuit identical-position pushes so devices re-syncing the same spot
+		// do not bump updated_at or re-trigger Hardcover pushes.
+		sameLocator := (incomingLocator != "" && existing.ProgressLocator != "" && incomingLocator == existing.ProgressLocator) ||
+			(incomingLocator == "" && existing.ProgressLocator == "")
+		if !hasCrossPointPosition && sameLocator && math.Abs(pct-ClampPercentage(existing.Percentage)) < NoOpPercentageEpsilon {
+			return ProgressDecision{
+				Accepted:         true,
+				NoOp:             true,
+				TriggerHardcover: false,
+				Percentage:       existing.Percentage,
+				Status:           existing.Status,
+				StartedAt:        existing.StartedAt,
+				FinishedAt:       existing.FinishedAt,
+				Timestamp:        existingTS,
+			}
+		}
+
+		// Block stale client timestamp overwrites (allowing a small grace window for clock skew).
+		if clientTimestamp > 0 && !existing.UpdatedAt.IsZero() {
+			if time.Unix(clientTimestamp, 0).UTC().Before(existing.UpdatedAt.UTC().Add(-StaleTimestampGrace)) {
+				return ProgressDecision{
+					Accepted:         false,
+					TriggerHardcover: false,
+					RejectReason:     RejectReasonStaleTimestamp,
+					Percentage:       existing.Percentage,
+					Status:           existing.Status,
+					StartedAt:        existing.StartedAt,
+					FinishedAt:       existing.FinishedAt,
+					Timestamp:        existing.UpdatedAt.UTC(),
+				}
+			}
+		}
+
 		effectiveExisting := ClampPercentage(existing.Percentage)
 		if existing.TruePercentage != nil && ClampPercentage(*existing.TruePercentage) > effectiveExisting {
 			effectiveExisting = ClampPercentage(*existing.TruePercentage)
@@ -110,10 +173,6 @@ func EvaluateProgressWithCanonical(
 		// Block accidental 0% regression when either the device-reported percentage or the
 		// canonical EPUB percentage drops below 1% while existing progress exceeds 5%.
 		if effectiveExisting > GuardExistingThreshold && (pct < GuardIncomingThreshold || effectiveIncoming < GuardIncomingThreshold) {
-			ts := existing.UpdatedAt.UTC()
-			if ts.IsZero() {
-				ts = nowUTC
-			}
 			return ProgressDecision{
 				Accepted:         false,
 				TriggerHardcover: false,
@@ -122,7 +181,7 @@ func EvaluateProgressWithCanonical(
 				Status:           existing.Status,
 				StartedAt:        existing.StartedAt,
 				FinishedAt:       existing.FinishedAt,
-				Timestamp:        ts,
+				Timestamp:        existingTS,
 			}
 		}
 
@@ -137,10 +196,6 @@ func EvaluateProgressWithCanonical(
 				delta = -delta
 			}
 			if delta <= PingPongThresholdChars {
-				ts := existing.UpdatedAt.UTC()
-				if ts.IsZero() {
-					ts = nowUTC
-				}
 				return ProgressDecision{
 					Accepted:         true,
 					PingPongSmoothed: true,
@@ -149,7 +204,7 @@ func EvaluateProgressWithCanonical(
 					Status:           existing.Status,
 					StartedAt:        existing.StartedAt,
 					FinishedAt:       existing.FinishedAt,
-					Timestamp:        ts,
+					Timestamp:        existingTS,
 				}
 			}
 		}

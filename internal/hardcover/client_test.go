@@ -1,8 +1,16 @@
 package hardcover
 
 import (
+	"context"
 	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestFormatBearerToken(t *testing.T) {
@@ -375,5 +383,185 @@ func TestParseUserReadingStatesResponse(t *testing.T) {
 	}
 	if s1.FinishedAt == nil || s1.FinishedAt.Day() != 15 {
 		t.Errorf("unexpected state[1] finished_at: %v", s1.FinishedAt)
+	}
+}
+
+func TestPushProgress_WantToReadSkipsUserBookRead(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		queries []string
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode graphql request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		queries = append(queries, body.Query)
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(body.Query, "insert_user_book(") {
+			obj, _ := body.Variables["object"].(map[string]any)
+			if gotStatus, _ := obj["status_id"].(float64); int(gotStatus) != StatusWantToRead {
+				t.Errorf("expected status_id %d for 1%% progress, got %v", StatusWantToRead, obj["status_id"])
+			}
+			_, _ = w.Write([]byte(`{"data":{"insert_user_book":{"id":900,"error":"","user_book":{"id":900,"status_id":1,"user_book_reads":[{"id":55}]}}}}`))
+			return
+		}
+		t.Errorf("unexpected mutation called for Want-to-Read progress: %s", body.Query)
+		_, _ = w.Write([]byte(`{"data":{}}`))
+	}))
+	defer srv.Close()
+
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	client := NewClient(srv.URL, "test-token", log)
+
+	pages := 320
+	if err := client.PushProgress(context.Background(), "user-token", 1234, nil, 0.01, &pages); err != nil {
+		t.Fatalf("PushProgress(0.01) failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(queries) != 1 {
+		t.Fatalf("expected exactly 1 GraphQL call (insert_user_book only), got %d: %v", len(queries), queries)
+	}
+	for _, q := range queries {
+		if strings.Contains(q, "insert_user_book_read") || strings.Contains(q, "update_user_book_read") {
+			t.Fatalf("Want-to-Read progress must not call insert_user_book_read or update_user_book_read, got: %s", q)
+		}
+	}
+}
+
+func TestPushProgress_UpdateNullUserBookReadFallsBackToInsert(t *testing.T) {
+	type recordedReq struct {
+		Query     string
+		Variables map[string]any
+	}
+
+	var (
+		mu   sync.Mutex
+		reqs []recordedReq
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode graphql request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		reqs = append(reqs, recordedReq{Query: body.Query, Variables: body.Variables})
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(body.Query, "insert_user_book("):
+			_, _ = w.Write([]byte(`{"data":{"insert_user_book":{"id":901,"error":"","user_book":{"id":901,"status_id":2,"user_book_reads":[{"id":77}]}}}}`))
+		case strings.Contains(body.Query, "update_user_book_read("):
+			if !strings.Contains(body.Query, "user_book_read") {
+				t.Errorf("update_user_book_read mutation must select user_book_read { id }: %s", body.Query)
+			}
+			// Simulate concurrently deleted read row returning null user_book_read.
+			_, _ = w.Write([]byte(`{"data":{"update_user_book_read":{"id":null,"error":null,"user_book_read":null}}}`))
+		case strings.Contains(body.Query, "insert_user_book_read("):
+			_, _ = w.Write([]byte(`{"data":{"insert_user_book_read":{"id":88,"error":null}}}`))
+		default:
+			t.Errorf("unexpected GraphQL query: %s", body.Query)
+			_, _ = w.Write([]byte(`{"data":{}}`))
+		}
+	}))
+	defer srv.Close()
+
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	client := NewClient(srv.URL, "test-token", log)
+
+	pages := 300
+	expectedToday := time.Now().Format("2006-01-02")
+	if err := client.PushProgress(context.Background(), "user-token", 1235, nil, 0.50, &pages); err != nil {
+		t.Fatalf("PushProgress(0.50) failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reqs) != 3 {
+		t.Fatalf("expected 3 GraphQL calls (insert_user_book, update_user_book_read, insert_user_book_read), got %d", len(reqs))
+	}
+	if !strings.Contains(reqs[0].Query, "insert_user_book(") {
+		t.Errorf("req[0] expected insert_user_book, got: %s", reqs[0].Query)
+	}
+	if !strings.Contains(reqs[1].Query, "update_user_book_read(") {
+		t.Errorf("req[1] expected update_user_book_read, got: %s", reqs[1].Query)
+	}
+	if !strings.Contains(reqs[2].Query, "insert_user_book_read(") {
+		t.Errorf("req[2] expected fallback insert_user_book_read, got: %s", reqs[2].Query)
+	}
+	readInput, ok := reqs[2].Variables["read"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected read variable map on fallback insert, got %#v", reqs[2].Variables)
+	}
+	if gotPages, _ := readInput["progress_pages"].(float64); int(gotPages) != 150 {
+		t.Errorf("expected progress_pages 150 on fallback insert, got %v", readInput["progress_pages"])
+	}
+	if gotStarted, _ := readInput["started_at"].(string); gotStarted != expectedToday {
+		t.Errorf("expected local started_at %q on fallback insert, got %q", expectedToday, gotStarted)
+	}
+}
+
+func TestPushProgress_UpdateExistingReadSucceedsWithoutFallback(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		queries []string
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Query string `json:"query"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode graphql request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		queries = append(queries, body.Query)
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(body.Query, "insert_user_book("):
+			_, _ = w.Write([]byte(`{"data":{"insert_user_book":{"id":902,"error":"","user_book":{"id":902,"status_id":2,"user_book_reads":[{"id":78}]}}}}`))
+		case strings.Contains(body.Query, "update_user_book_read("):
+			_, _ = w.Write([]byte(`{"data":{"update_user_book_read":{"id":78,"error":null,"user_book_read":{"id":78}}}}`))
+		default:
+			t.Errorf("unexpected GraphQL query: %s", body.Query)
+			_, _ = w.Write([]byte(`{"data":{}}`))
+		}
+	}))
+	defer srv.Close()
+
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	client := NewClient(srv.URL, "test-token", log)
+
+	pages := 200
+	if err := client.PushProgress(context.Background(), "user-token", 1236, nil, 0.40, &pages); err != nil {
+		t.Fatalf("PushProgress(0.40) failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(queries) != 2 {
+		t.Fatalf("expected exactly 2 GraphQL calls (insert_user_book + update_user_book_read), got %d", len(queries))
 	}
 }

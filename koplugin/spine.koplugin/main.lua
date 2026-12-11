@@ -95,7 +95,7 @@ if not ok_md5 then
     md5_mod = nil
 end
 
-local PLUGIN_VERSION = "0.3.0"
+local PLUGIN_VERSION = "0.3.1"
 local SESSION_GAP_SECONDS = 300 -- 5 minutes between consecutive page turns
 local MAX_SESSIONS_PER_BATCH = 20
 local MAX_SENT_SESSION_ENTRIES = 5000
@@ -159,6 +159,20 @@ end
 
 local function isRegressionGuardTriggered(local_pct, remote_pct)
     return (remote_pct < 0.01) and (local_pct > 0.05)
+end
+
+local function positionsDiffer(prog_a, pct_a, prog_b, pct_b)
+    local a_str = type(prog_a) == "string" and prog_a or ""
+    local b_str = type(prog_b) == "string" and prog_b or ""
+    if a_str ~= "" and b_str ~= "" and a_str ~= b_str then
+        return true
+    end
+    local a_num = tonumber(pct_a)
+    local b_num = tonumber(pct_b)
+    if a_num ~= nil and b_num ~= nil then
+        return math.abs(a_num - b_num) >= PROGRESS_DIFF_THRESHOLD
+    end
+    return a_str ~= b_str
 end
 
 local function md5Hex(str)
@@ -525,6 +539,10 @@ function SpineSync:init()
     self._last_shelf_sync_ts = 0
     self._last_sync_by_doc = {}
     self._last_pull_by_doc = {}
+    self._dirty_progress_by_doc = {}
+    self._last_observed_by_doc = {}
+    self._last_page_turn_by_doc = {}
+    self._applying_remote_jump = false
     self._pending_net_task = nil
     self._pending_resume_task = nil
     self._browser_menus = {}
@@ -1418,20 +1436,160 @@ end
 -- State helpers (progress timestamps, annotation revisions, hash cache, doc keys)
 
 function SpineSync:getProgressTimestamp(doc_hash)
-    local map = self.state:readSetting("progress_ts")
-    if type(map) ~= "table" then
+    if type(doc_hash) ~= "string" or doc_hash == "" or not self.state then
         return 0
     end
-    return tonumber(map[doc_hash]) or 0
+    local ts = 0
+    local map = self.state:readSetting("progress_ts")
+    if type(map) == "table" then
+        ts = tonumber(map[doc_hash]) or 0
+    end
+    local state_map = self.state:readSetting("progress_state")
+    if type(state_map) == "table" and type(state_map[doc_hash]) == "table" then
+        local state_ts = tonumber(state_map[doc_hash].timestamp) or 0
+        if state_ts > ts then
+            ts = state_ts
+        end
+    end
+    return ts
 end
 
 function SpineSync:saveProgressTimestamp(doc_hash, ts)
+    if type(doc_hash) ~= "string" or doc_hash == "" or not self.state then
+        return
+    end
+    local ts_num = tonumber(ts)
+    if ts_num == nil then
+        ts_num = os.time()
+    end
     local map = self.state:readSetting("progress_ts")
     if type(map) ~= "table" then
         map = {}
     end
-    map[doc_hash] = tonumber(ts) or os.time()
+    map[doc_hash] = ts_num
     self.state:saveSetting("progress_ts", map)
+
+    local state_map = self.state:readSetting("progress_state")
+    if type(state_map) == "table" and type(state_map[doc_hash]) == "table" then
+        state_map[doc_hash].timestamp = ts_num
+        self.state:saveSetting("progress_state", state_map)
+    end
+
+    self.state:flush()
+end
+
+function SpineSync:getProgressState(doc_hash)
+    if type(doc_hash) ~= "string" or doc_hash == "" or not self.state then
+        return {
+            progress = nil,
+            percentage = nil,
+            timestamp = 0,
+            last_page_turn_ts = 0,
+        }
+    end
+    local legacy_ts = 0
+    local ts_map = self.state:readSetting("progress_ts")
+    if type(ts_map) == "table" then
+        legacy_ts = tonumber(ts_map[doc_hash]) or 0
+    end
+
+    local state_map = self.state:readSetting("progress_state")
+    local entry = type(state_map) == "table" and state_map[doc_hash] or nil
+    if type(entry) == "table" then
+        local entry_ts = tonumber(entry.timestamp) or 0
+        if legacy_ts > entry_ts then
+            entry_ts = legacy_ts
+        end
+        local pct = tonumber(entry.percentage)
+        return {
+            progress = (type(entry.progress) == "string" and entry.progress ~= "") and entry.progress or nil,
+            percentage = pct ~= nil and clampPercentage(pct) or nil,
+            timestamp = entry_ts,
+            last_page_turn_ts = tonumber(entry.last_page_turn_ts) or 0,
+        }
+    end
+
+    return {
+        progress = nil,
+        percentage = nil,
+        timestamp = legacy_ts,
+        last_page_turn_ts = 0,
+    }
+end
+
+function SpineSync:saveProgressState(doc_hash, ts, progress, percentage, opts)
+    if type(doc_hash) ~= "string" or doc_hash == "" or not self.state then
+        return
+    end
+    opts = opts or {}
+    local ts_num = tonumber(ts)
+    if ts_num == nil then
+        ts_num = os.time()
+    end
+
+    local ts_map = self.state:readSetting("progress_ts")
+    if type(ts_map) ~= "table" then
+        ts_map = {}
+    end
+    if ts_num > 0 or ts_map[doc_hash] == nil then
+        ts_map[doc_hash] = ts_num
+    end
+    self.state:saveSetting("progress_ts", ts_map)
+
+    local state_map = self.state:readSetting("progress_state")
+    if type(state_map) ~= "table" then
+        state_map = {}
+    end
+    local prev = type(state_map[doc_hash]) == "table" and state_map[doc_hash] or {}
+    local next_progress = (type(progress) == "string" and progress ~= "") and progress or prev.progress
+    local pct_num = tonumber(percentage)
+    local next_pct = pct_num ~= nil and clampPercentage(pct_num) or prev.percentage
+    local next_turn_ts = tonumber(opts.last_page_turn_ts)
+    if next_turn_ts == nil then
+        next_turn_ts = tonumber(self._last_page_turn_by_doc and self._last_page_turn_by_doc[doc_hash])
+            or tonumber(prev.last_page_turn_ts)
+            or 0
+    end
+
+    state_map[doc_hash] = {
+        progress = next_progress,
+        percentage = next_pct,
+        timestamp = ts_num,
+        last_page_turn_ts = next_turn_ts,
+    }
+    self.state:saveSetting("progress_state", state_map)
+    self.state:flush()
+end
+
+function SpineSync:persistPendingPageTurn(doc_hash)
+    if not doc_hash and self:hasActiveDocument() then
+        doc_hash = self:getDocumentHash()
+    end
+    if type(doc_hash) ~= "string" or doc_hash == "" or not self.state then
+        return
+    end
+    local turn_ts = tonumber(self._last_page_turn_by_doc and self._last_page_turn_by_doc[doc_hash])
+    if not turn_ts or turn_ts <= 0 then
+        return
+    end
+    local state_map = self.state:readSetting("progress_state")
+    if type(state_map) ~= "table" then
+        state_map = {}
+    end
+    local entry = type(state_map[doc_hash]) == "table" and state_map[doc_hash] or nil
+    if entry and tonumber(entry.last_page_turn_ts) == turn_ts then
+        return
+    end
+    if not entry then
+        entry = {
+            timestamp = self:getProgressTimestamp(doc_hash),
+            last_page_turn_ts = turn_ts,
+        }
+    else
+        entry.last_page_turn_ts = turn_ts
+    end
+    state_map[doc_hash] = entry
+    self.state:saveSetting("progress_state", state_map)
     self.state:flush()
 end
 
@@ -1530,6 +1688,43 @@ function SpineSync:pushCurrentProgress(opts)
         return false, "no_progress"
     end
 
+    local saved = self:getProgressState(doc_hash)
+
+    if not opts.force then
+        if type(saved) == "table"
+            and type(saved.progress) == "string"
+            and saved.progress ~= ""
+            and type(saved.percentage) == "number"
+            and progress == saved.progress
+            and math.abs(percentage - saved.percentage) < PROGRESS_DIFF_THRESHOLD
+        then
+            logger.dbg("SpineSync: skipping progress push (unchanged):", doc_hash)
+            return true, {
+                skipped = true,
+                reason = "unchanged",
+                percentage = percentage,
+                progress = progress,
+                timestamp = saved.timestamp or 0,
+            }
+        end
+
+        if opts.auto and not self._dirty_progress_by_doc[doc_hash] then
+            logger.dbg("SpineSync: skipping auto progress push (not dirty):", doc_hash)
+            return true, {
+                skipped = true,
+                reason = "not_dirty",
+                percentage = percentage,
+                progress = progress,
+                timestamp = (type(saved) == "table" and saved.timestamp) or 0,
+            }
+        end
+    end
+
+    local push_ts = tonumber(self._last_page_turn_by_doc[doc_hash]) or 0
+    if push_ts <= 0 and type(saved) == "table" then
+        push_ts = tonumber(saved.last_page_turn_ts) or 0
+    end
+
     local payload = {
         document = doc_hash,
         progress = progress,
@@ -1537,6 +1732,9 @@ function SpineSync:pushCurrentProgress(opts)
         device = self:getDeviceModel(),
         device_id = self:getDeviceID(),
     }
+    if push_ts > 0 then
+        payload.timestamp = push_ts
+    end
     local metadata = self:getDocumentMetadata()
     if metadata then
         payload.metadata = metadata
@@ -1554,8 +1752,15 @@ function SpineSync:pushCurrentProgress(opts)
         return false, "Progress push failed (HTTP " .. tostring(status) .. ")"
     end
 
-    local ts = tonumber(resp.timestamp) or os.time()
-    self:saveProgressTimestamp(doc_hash, ts)
+    local ts = tonumber(resp.timestamp) or (push_ts > 0 and push_ts or os.time())
+    self:saveProgressState(doc_hash, ts, progress, percentage, {
+        last_page_turn_ts = push_ts,
+    })
+    self._dirty_progress_by_doc[doc_hash] = false
+    self._last_observed_by_doc[doc_hash] = {
+        progress = progress,
+        percentage = percentage,
+    }
     return true, {
         timestamp = ts,
         percentage = percentage,
@@ -1568,29 +1773,40 @@ function SpineSync:jumpToRemoteProgress(progress, percentage)
         return false
     end
 
-    if type(progress) == "string" and progress:match("^/body/") then
-        local ok = pcall(self.ui.handleEvent, self.ui, Event:new("GotoXPointer", progress))
-        if ok then
-            return true
-        end
-    end
-
-    if self.ui.document and type(self.ui.document.info) == "table" and self.ui.document.info.has_pages then
-        local page_num = tonumber(progress)
-        if page_num and page_num >= 1 then
-            local ok = pcall(self.ui.handleEvent, self.ui, Event:new("GotoPage", math.floor(page_num)))
+    local prev_flag = self._applying_remote_jump
+    self._applying_remote_jump = true
+    local ok_call, jumped = pcall(function()
+        if type(progress) == "string" and progress:match("^/body/") then
+            local ok = pcall(self.ui.handleEvent, self.ui, Event:new("GotoXPointer", progress))
             if ok then
                 return true
             end
         end
-    end
 
-    if type(percentage) == "number" then
-        local ok = pcall(self.ui.handleEvent, self.ui, Event:new("GotoPercent", clampPercentage(percentage) * 100))
-        return ok
-    end
+        if self.ui.document and type(self.ui.document.info) == "table" and self.ui.document.info.has_pages then
+            local page_num = tonumber(progress)
+            if page_num and page_num >= 1 then
+                local ok = pcall(self.ui.handleEvent, self.ui, Event:new("GotoPage", math.floor(page_num)))
+                if ok then
+                    return true
+                end
+            end
+        end
 
-    return false
+        if type(percentage) == "number" then
+            local ok = pcall(self.ui.handleEvent, self.ui, Event:new("GotoPercent", clampPercentage(percentage) * 100))
+            return ok
+        end
+
+        return false
+    end)
+    self._applying_remote_jump = prev_flag
+
+    if not ok_call then
+        logger.warn("SpineSync: error during jumpToRemoteProgress:", jumped)
+        return false
+    end
+    return jumped == true
 end
 
 function SpineSync:pullCurrentProgress(opts)
@@ -1635,7 +1851,14 @@ function SpineSync:pullCurrentProgress(opts)
         or (math.abs(remote_pct - local_pct) >= PROGRESS_DIFF_THRESHOLD)
 
     if not differs then
-        self:saveProgressTimestamp(doc_hash, remote_ts)
+        local synced_prog = (type(local_progress) == "string" and local_progress ~= "") and local_progress or remote_progress
+        local synced_pct = (type(local_progress) == "string" and local_progress ~= "") and local_pct or remote_pct
+        self:saveProgressState(doc_hash, remote_ts, synced_prog, synced_pct)
+        self._dirty_progress_by_doc[doc_hash] = false
+        self._last_observed_by_doc[doc_hash] = {
+            progress = synced_prog,
+            percentage = synced_pct,
+        }
         return true, { updated = false, reason = "same_position" }
     end
 
@@ -1644,8 +1867,24 @@ function SpineSync:pullCurrentProgress(opts)
     local pct_display = math.floor(remote_pct * 100 + 0.5)
 
     local function applyJump()
-        self:jumpToRemoteProgress(remote_progress, remote_pct)
-        self:saveProgressTimestamp(doc_hash, remote_ts)
+        local jumped = self:jumpToRemoteProgress(remote_progress, remote_pct)
+        local synced_prog = remote_progress
+        local synced_pct = remote_pct
+        if jumped then
+            local cur_prog, cur_pct = self:getCurrentProgress()
+            if type(cur_prog) == "string" and cur_prog ~= ""
+                and positionsDiffer(cur_prog, cur_pct, local_progress, local_pct)
+            then
+                synced_prog = cur_prog
+                synced_pct = cur_pct
+            end
+        end
+        self:saveProgressState(doc_hash, remote_ts, synced_prog, synced_pct)
+        self._dirty_progress_by_doc[doc_hash] = false
+        self._last_observed_by_doc[doc_hash] = {
+            progress = synced_prog,
+            percentage = synced_pct,
+        }
     end
 
     if self:isAutoApplyProgressEnabled() then
@@ -2260,7 +2499,8 @@ function SpineSync:syncInProgressBooks(opts)
                         end
                         updated_progress = updated_progress + 1
                     end
-                    self:saveProgressTimestamp(cand.hash, remote_ts)
+                    self:saveProgressState(cand.hash, remote_ts, remote_progress, remote_pct)
+                    self._dirty_progress_by_doc[cand.hash] = false
                 end
             end
 
@@ -2430,10 +2670,13 @@ function SpineSync:seedDownloadedBookState(dest_path, book, opts)
                 and type(book.partial_md5) == "string"
                 and #book.partial_md5 == 32
                 and book.partial_md5:match("^[0-9a-fA-F]+$")
-                and tonumber(book.timestamp)
-                and tonumber(book.timestamp) > 0
             then
-                self:saveProgressTimestamp(book.partial_md5:lower(), tonumber(book.timestamp))
+                self:saveProgressState(
+                    book.partial_md5:lower(),
+                    tonumber(book.timestamp) or 0,
+                    has_progress and book.progress or nil,
+                    pct ~= nil and clampPercentage(pct) or nil
+                )
             end
         else
             logger.warn("SpineSync: could not open DocSettings to seed book:", dest_path, opened)
@@ -3759,10 +4002,17 @@ function SpineSync:manualSync()
                         had_error = true
                         table.insert(lines, _("Progress push failed: ") .. tostring(push_res))
                     elseif ok_push and type(push_res) == "table" then
-                        table.insert(lines, string.format(
-                            _("Progress pushed (%d%%)."),
-                            math.floor((push_res.percentage or 0) * 100 + 0.5)
-                        ))
+                        if push_res.skipped then
+                            table.insert(lines, string.format(
+                                _("Progress already up to date (%d%%)."),
+                                math.floor((push_res.percentage or 0) * 100 + 0.5)
+                            ))
+                        else
+                            table.insert(lines, string.format(
+                                _("Progress pushed (%d%%)."),
+                                math.floor((push_res.percentage or 0) * 100 + 0.5)
+                            ))
+                        end
                     end
                 end
 
@@ -3879,7 +4129,10 @@ function SpineSync:pushActiveAndSessions(reason, opts)
     local timeout = opts.timeout or SUSPEND_HTTP_TIMEOUT
 
     if self:hasActiveDocument() then
-        local ok_prog, prog_err = self:pushCurrentProgress({ timeout = timeout })
+        local ok_prog, prog_err = self:pushCurrentProgress({
+            timeout = timeout,
+            auto = opts.auto == true,
+        })
         if not ok_prog and prog_err ~= "no_document" and prog_err ~= "no_progress" then
             logger.warn("SpineSync: progress push failed (" .. tostring(reason) .. "):", prog_err)
         end
@@ -3985,6 +4238,20 @@ end
 -- KOReader Event Hooks
 
 function SpineSync:onReaderReady()
+    if self:hasActiveDocument() then
+        local doc_hash = self:getDocumentHash()
+        if doc_hash then
+            local progress, percentage = self:getCurrentProgress()
+            if type(progress) == "string" and progress ~= "" then
+                self._last_observed_by_doc[doc_hash] = {
+                    progress = progress,
+                    percentage = percentage,
+                }
+            end
+            self._dirty_progress_by_doc[doc_hash] = false
+        end
+    end
+
     if not self:isAutoSyncEnabled() or not self:isConfigured() then
         return
     end
@@ -3996,6 +4263,41 @@ function SpineSync:onReaderReady()
         debounce = AUTO_SYNC_DEBOUNCE_SECONDS,
         timeout = 8,
     })
+end
+
+function SpineSync:onPageUpdate()
+    if self._applying_remote_jump then
+        return
+    end
+    if not self:hasActiveDocument() then
+        return
+    end
+    local doc_hash = self:getDocumentHash()
+    if not doc_hash then
+        return
+    end
+    local progress, percentage = self:getCurrentProgress()
+    if type(progress) ~= "string" or progress == "" then
+        return
+    end
+
+    local prev = self._last_observed_by_doc[doc_hash]
+    if type(prev) ~= "table" then
+        self._last_observed_by_doc[doc_hash] = {
+            progress = progress,
+            percentage = percentage,
+        }
+        return
+    end
+
+    if positionsDiffer(progress, percentage, prev.progress, prev.percentage) then
+        self._last_observed_by_doc[doc_hash] = {
+            progress = progress,
+            percentage = percentage,
+        }
+        self._last_page_turn_by_doc[doc_hash] = os.time()
+        self._dirty_progress_by_doc[doc_hash] = true
+    end
 end
 
 function SpineSync:onNetworkConnected()
@@ -4072,20 +4374,24 @@ end
 
 function SpineSync:onCloseDocument()
     self:cancelScheduledTasks()
+    local doc_hash = self:getDocumentHash()
     if not self:isAutoSyncEnabled() or not self:isConfigured() then
+        self:persistPendingPageTurn(doc_hash)
         return
     end
     if self._sync_in_progress then
+        self:persistPendingPageTurn(doc_hash)
         return
     end
     if not self:isOnline() then
         logger.dbg("SpineSync: offline, skipping close sync")
+        self:persistPendingPageTurn(doc_hash)
         return
     end
 
     local now = os.time()
-    local doc_hash = self:getDocumentHash()
     if doc_hash and (now - (self._last_sync_by_doc[doc_hash] or 0)) < CLOSE_SYNC_DEBOUNCE_SECONDS then
+        self:persistPendingPageTurn(doc_hash)
         return
     end
 
@@ -4094,11 +4400,13 @@ function SpineSync:onCloseDocument()
     local ok, err = pcall(function()
         self:pushActiveAndSessions("close_document", {
             closing = true,
+            auto = true,
             timeout = SUSPEND_HTTP_TIMEOUT,
             max_batches = 2,
         })
     end)
     self._sync_in_progress = false
+    self:persistPendingPageTurn(doc_hash)
     if not ok then
         logger.warn("SpineSync: unexpected error during close sync:", err)
     end
@@ -4106,10 +4414,13 @@ end
 
 function SpineSync:onSuspend()
     self:cancelScheduledTasks()
+    local doc_hash = self:getDocumentHash()
     if not self:isAutoSyncEnabled() or not self:isConfigured() then
+        self:persistPendingPageTurn(doc_hash)
         return
     end
     if self._sync_in_progress then
+        self:persistPendingPageTurn(doc_hash)
         return
     end
 
@@ -4120,11 +4431,13 @@ function SpineSync:onSuspend()
         local ok, err = pcall(function()
             self:pushActiveAndSessions("suspend", {
                 closing = false,
+                auto = true,
                 timeout = SUSPEND_HTTP_TIMEOUT,
                 max_batches = 2,
             })
         end)
         self._sync_in_progress = false
+        self:persistPendingPageTurn(doc_hash)
         if not ok then
             logger.warn("SpineSync: unexpected error during suspend sync:", err)
         end
@@ -4133,10 +4446,12 @@ function SpineSync:onSuspend()
 
     -- Wi-Fi is OFF: strictly respect opt-in enable_wifi_on_sleep (default false).
     if not self:isEnableWifiOnSleepEnabled() then
+        self:persistPendingPageTurn(doc_hash)
         return
     end
 
     if not NetworkMgr or type(NetworkMgr.enableWifi) ~= "function" then
+        self:persistPendingPageTurn(doc_hash)
         return
     end
 
@@ -4148,6 +4463,7 @@ function SpineSync:onSuspend()
         if self:waitForOnline(WIFI_WAKE_WAIT_SECONDS) then
             self:pushActiveAndSessions("suspend_wifi_wake", {
                 closing = false,
+                auto = true,
                 timeout = SUSPEND_HTTP_TIMEOUT,
                 max_batches = 2,
             })
@@ -4161,6 +4477,7 @@ function SpineSync:onSuspend()
         pcall(NetworkMgr.disableWifi, NetworkMgr)
     end
     self._sync_in_progress = false
+    self:persistPendingPageTurn(doc_hash)
 
     if not ok then
         logger.warn("SpineSync: error during suspend Wi-Fi wake sync:", err)

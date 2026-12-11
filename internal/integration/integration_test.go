@@ -421,6 +421,64 @@ func TestEndToEndPostgres18(t *testing.T) {
 		if progressResp.Progress != targetXPointer {
 			t.Fatalf("expected XPointer %q, got %q", targetXPointer, progressResp.Progress)
 		}
+		storedTS := progressResp.Timestamp
+
+		// Re-pushing identical (progress, percentage) must short-circuit as a no-op with unchanged timestamp.
+		time.Sleep(1100 * time.Millisecond)
+		noopResp := doJSON(t, http.DefaultClient, http.MethodPut, ts.URL+"/kosync/syncs/progress", map[string]any{
+			"document":   stdPartialMD5,
+			"progress":   targetXPointer,
+			"percentage": 0.42,
+			"device":     "Kobo Libra 2",
+			"device_id":  "kobo-libra-01",
+		}, aliceHeaders)
+		defer noopResp.Body.Close()
+		assertStatus(t, noopResp, http.StatusOK)
+
+		var noopPayload struct {
+			Document  string `json:"document"`
+			Timestamp int64  `json:"timestamp"`
+		}
+		decodeJSON(t, noopResp.Body, &noopPayload)
+		if noopPayload.Timestamp != storedTS {
+			t.Fatalf("expected no-op re-push to preserve timestamp %d, got %d", storedTS, noopPayload.Timestamp)
+		}
+
+		// Pushing an older position with timestamp = stored_ts - 120 must be rejected without overwriting progress.
+		staleResp := doJSON(t, http.DefaultClient, http.MethodPut, ts.URL+"/kosync/syncs/progress", map[string]any{
+			"document":   piccoPartialMD5,
+			"progress":   "/body/DocFragment[1]/body/p[1]/text().5",
+			"percentage": 0.20,
+			"device":     "BOOX Picco",
+			"device_id":  "picco-01",
+			"timestamp":  storedTS - 120,
+		}, aliceHeaders)
+		defer staleResp.Body.Close()
+		assertStatus(t, staleResp, http.StatusOK)
+
+		var stalePayload struct {
+			Document  string `json:"document"`
+			Timestamp int64  `json:"timestamp"`
+		}
+		decodeJSON(t, staleResp.Body, &stalePayload)
+		if stalePayload.Timestamp != storedTS {
+			t.Fatalf("expected stale overwrite to return existing timestamp %d, got %d", storedTS, stalePayload.Timestamp)
+		}
+
+		afterStaleResp := doReq(t, http.DefaultClient, http.MethodGet, ts.URL+"/kosync/syncs/progress/"+piccoPartialMD5, nil, aliceHeaders)
+		defer afterStaleResp.Body.Close()
+		assertStatus(t, afterStaleResp, http.StatusOK)
+
+		var afterStaleProgress struct {
+			Progress   string  `json:"progress"`
+			Percentage float64 `json:"percentage"`
+			Timestamp  int64   `json:"timestamp"`
+		}
+		decodeJSON(t, afterStaleResp.Body, &afterStaleProgress)
+		if math.Abs(afterStaleProgress.Percentage-0.42) > 1e-9 || afterStaleProgress.Progress != targetXPointer || afterStaleProgress.Timestamp != storedTS {
+			t.Fatalf("expected stale overwrite to leave stored progress unchanged (0.42, %q, %d), got (%v, %q, %d)",
+				targetXPointer, storedTS, afterStaleProgress.Percentage, afterStaleProgress.Progress, afterStaleProgress.Timestamp)
+		}
 
 		// Push accidental 0.0 regression from second device -> must be blocked.
 		regressResp := doJSON(t, http.DefaultClient, http.MethodPut, ts.URL+"/kosync/syncs/progress", map[string]any{
@@ -450,7 +508,7 @@ func TestEndToEndPostgres18(t *testing.T) {
 			t.Fatalf("expected XPointer to remain %q, got %q", targetXPointer, afterProgress.Progress)
 		}
 
-		// Progress events audit log must contain the rejected regression event.
+		// Progress events audit log must contain both the rejected regression and stale-timestamp events.
 		eventsResp := doReq(t, adminClient, http.MethodGet, ts.URL+"/api/v1/books/"+uploadedDetail.Book.ID.String()+"/progress/events", nil, nil)
 		defer eventsResp.Body.Close()
 		assertStatus(t, eventsResp, http.StatusOK)
@@ -460,14 +518,20 @@ func TestEndToEndPostgres18(t *testing.T) {
 		}
 		decodeJSON(t, eventsResp.Body, &eventsPayload)
 		foundRejected := false
+		foundStaleRejected := false
 		for _, ev := range eventsPayload.Events {
 			if !ev.Accepted && ev.Percentage == 0.0 && ev.RejectReason != "" {
 				foundRejected = true
-				break
+			}
+			if !ev.Accepted && ev.RejectReason == kosync.RejectReasonStaleTimestamp {
+				foundStaleRejected = true
 			}
 		}
 		if !foundRejected {
 			t.Fatalf("expected a rejected 0.0 progress event in audit log, got %+v", eventsPayload.Events)
+		}
+		if !foundStaleRejected {
+			t.Fatalf("expected a rejected stale-timestamp progress event (%q) in audit log, got %+v", kosync.RejectReasonStaleTimestamp, eventsPayload.Events)
 		}
 
 		// User 2 (spouse) pulling the same book must get {} (independent per-user progress).

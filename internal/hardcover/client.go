@@ -435,6 +435,12 @@ mutation UpsertUserBook($object: UserBookCreateInput!) {
 		return fmt.Errorf("hardcover insert_user_book error: %s", upsertResp.InsertUserBook.Error)
 	}
 
+	// Never create or update a user_book_read row for Want-to-Read (<= 2%):
+	// briefly opening a book should not leave a ghost 0-page read on Hardcover.
+	if statusID == StatusWantToRead {
+		return nil
+	}
+
 	if pageCount == nil || *pageCount <= 0 {
 		return nil
 	}
@@ -457,7 +463,7 @@ mutation UpsertUserBook($object: UserBookCreateInput!) {
 	}
 
 	progressPages := computeProgressPages(percentage, *pageCount)
-	today := time.Now().UTC().Format("2006-01-02")
+	today := time.Now().Format("2006-01-02")
 
 	readObj := map[string]any{
 		"progress_pages": progressPages,
@@ -475,15 +481,39 @@ mutation UpdateUserBookRead($id: Int!, $object: DatesReadInput!) {
   update_user_book_read(id: $id, object: $object) {
     id
     error
+    user_book_read {
+      id
+    }
   }
 }`
-		if _, err := c.doGraphQL(ctx, userToken, updateReadMutation, map[string]any{
+		updateData, err := c.doGraphQL(ctx, userToken, updateReadMutation, map[string]any{
 			"id":     existingReadID,
 			"object": readObj,
-		}); err != nil {
+		})
+		if err != nil {
 			return fmt.Errorf("update hardcover user_book_read: %w", err)
 		}
-		return nil
+
+		var updateResp struct {
+			UpdateUserBookRead *struct {
+				ID           flexInt64 `json:"id"`
+				Error        string    `json:"error"`
+				UserBookRead *struct {
+					ID flexInt64 `json:"id"`
+				} `json:"user_book_read"`
+			} `json:"update_user_book_read"`
+		}
+		if err := json.Unmarshal(updateData, &updateResp); err != nil {
+			return fmt.Errorf("decode update_user_book_read response: %w", err)
+		}
+		if updateResp.UpdateUserBookRead != nil && strings.TrimSpace(updateResp.UpdateUserBookRead.Error) != "" {
+			return fmt.Errorf("hardcover update_user_book_read error: %s", updateResp.UpdateUserBookRead.Error)
+		}
+		if updateResp.UpdateUserBookRead != nil && updateResp.UpdateUserBookRead.UserBookRead != nil {
+			return nil
+		}
+		c.log.Warn("hardcover update_user_book_read returned null user_book_read; falling back to insert",
+			"book_id", bookID, "user_book_id", userBookID, "read_id", existingReadID)
 	}
 
 	readObj["started_at"] = today
@@ -494,11 +524,26 @@ mutation InsertUserBookRead($userBookId: Int!, $read: DatesReadInput!) {
     error
   }
 }`
-	if _, err := c.doGraphQL(ctx, userToken, insertReadMutation, map[string]any{
+	insertData, err := c.doGraphQL(ctx, userToken, insertReadMutation, map[string]any{
 		"userBookId": userBookID,
 		"read":       readObj,
-	}); err != nil {
+	})
+	if err != nil {
 		return fmt.Errorf("insert hardcover user_book_read: %w", err)
+	}
+	var insertResp struct {
+		InsertUserBookRead *struct {
+			ID    flexInt64 `json:"id"`
+			Error string    `json:"error"`
+		} `json:"insert_user_book_read"`
+	}
+	if len(insertData) > 0 {
+		if err := json.Unmarshal(insertData, &insertResp); err != nil {
+			return fmt.Errorf("decode insert_user_book_read response: %w", err)
+		}
+		if insertResp.InsertUserBookRead != nil && strings.TrimSpace(insertResp.InsertUserBookRead.Error) != "" {
+			return fmt.Errorf("hardcover insert_user_book_read error: %s", insertResp.InsertUserBookRead.Error)
+		}
 	}
 	return nil
 }

@@ -146,6 +146,7 @@ type putProgressRequest struct {
 	Percentage float64         `json:"percentage"`
 	Device     string          `json:"device"`
 	DeviceID   string          `json:"device_id"`
+	Timestamp  int64           `json:"timestamp,omitempty"`
 	Position   json.RawMessage `json:"position,omitempty"`
 	Metadata   json.RawMessage `json:"metadata,omitempty"`
 }
@@ -430,7 +431,7 @@ func (h *Handler) applyBookProgress(
 	defer tx.Rollback(ctx) //nolint:errcheck
 
 	q, args, err := bqb.New(
-		`SELECT percentage, true_percentage, spine_index, char_offset, status, started_at, finished_at, updated_at
+		`SELECT percentage, progress_locator, true_percentage, spine_index, char_offset, status, started_at, finished_at, updated_at
 		 FROM reading_progress
 		 WHERE user_id = ? AND book_id = ?
 		 FOR UPDATE`,
@@ -443,7 +444,7 @@ func (h *Handler) applyBookProgress(
 	var existing *ExistingProgress
 	var ex ExistingProgress
 	err = tx.QueryRow(ctx, q, args...).Scan(
-		&ex.Percentage, &ex.TruePercentage, &ex.SpineIndex, &ex.CharOffset,
+		&ex.Percentage, &ex.ProgressLocator, &ex.TruePercentage, &ex.SpineIndex, &ex.CharOffset,
 		&ex.Status, &ex.StartedAt, &ex.FinishedAt, &ex.UpdatedAt,
 	)
 	if err == nil {
@@ -452,7 +453,11 @@ func (h *Handler) applyBookProgress(
 		return time.Time{}, false, 0, err
 	}
 
-	decision := EvaluateProgressWithCanonical(existing, req.Percentage, canon, len(posJSON) > 0, now)
+	decision := EvaluateProgressWithTimestamp(existing, req.Percentage, req.Progress, canon, len(posJSON) > 0, req.Timestamp, now)
+
+	if decision.NoOp {
+		return decision.Timestamp, false, 0, nil
+	}
 
 	var nullablePosJSON any
 	if len(posJSON) > 0 {
@@ -553,7 +558,7 @@ func (h *Handler) applyUnlinkedProgress(
 	defer tx.Rollback(ctx) //nolint:errcheck
 
 	q, args, err := bqb.New(
-		`SELECT percentage, updated_at
+		`SELECT percentage, progress_locator, updated_at
 		 FROM unlinked_kosync_progress
 		 WHERE user_id = ? AND document_hash = ?
 		 FOR UPDATE`,
@@ -565,14 +570,18 @@ func (h *Handler) applyUnlinkedProgress(
 
 	var existing *ExistingProgress
 	var ex ExistingProgress
-	err = tx.QueryRow(ctx, q, args...).Scan(&ex.Percentage, &ex.UpdatedAt)
+	err = tx.QueryRow(ctx, q, args...).Scan(&ex.Percentage, &ex.ProgressLocator, &ex.UpdatedAt)
 	if err == nil {
 		existing = &ex
 	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return time.Time{}, err
 	}
 
-	decision := EvaluateProgressUpdate(existing, req.Percentage, now)
+	decision := EvaluateProgressWithTimestamp(existing, req.Percentage, req.Progress, nil, len(posJSON) > 0, req.Timestamp, now)
+
+	if decision.NoOp {
+		return decision.Timestamp, nil
+	}
 
 	var nullablePosJSON any
 	if len(posJSON) > 0 {

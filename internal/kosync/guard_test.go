@@ -222,3 +222,172 @@ func TestEvaluateProgressWithCanonical(t *testing.T) {
 		require.True(t, decKO.TriggerHardcover)
 	})
 }
+
+func TestEvaluateProgressWithTimestamp(t *testing.T) {
+	t0 := time.Date(2026, 8, 1, 10, 0, 0, 0, time.UTC)
+	t1 := time.Date(2026, 8, 1, 11, 0, 0, 0, time.UTC)
+	locA := "/body/DocFragment[2]/body/p[1]/text().12"
+	locB := "/body/DocFragment[3]/body/p[4]/text().8"
+
+	t.Run("identical locator and percentage short-circuits as no-op", func(t *testing.T) {
+		existing := &ExistingProgress{
+			Percentage:      0.42,
+			ProgressLocator: locA,
+			Status:          model.ProgressStatusReading,
+			StartedAt:       &t0,
+			UpdatedAt:       t0,
+		}
+		dec := EvaluateProgressWithTimestamp(existing, 0.42, locA, nil, false, t1.Unix(), t1)
+		require.True(t, dec.Accepted)
+		require.True(t, dec.NoOp)
+		require.False(t, dec.TriggerHardcover)
+		require.Empty(t, dec.RejectReason)
+		require.InDelta(t, 0.42, dec.Percentage, 1e-9)
+		require.Equal(t, model.ProgressStatusReading, dec.Status)
+		require.Equal(t, t0, dec.Timestamp)
+	})
+
+	t.Run("identical locator within NoOpPercentageEpsilon short-circuits as no-op", func(t *testing.T) {
+		existing := &ExistingProgress{
+			Percentage:      0.42,
+			ProgressLocator: locA,
+			Status:          model.ProgressStatusReading,
+			StartedAt:       &t0,
+			UpdatedAt:       t0,
+		}
+		dec := EvaluateProgressWithTimestamp(existing, 0.42+NoOpPercentageEpsilon/2, locA, nil, false, 0, t1)
+		require.True(t, dec.Accepted)
+		require.True(t, dec.NoOp)
+		require.False(t, dec.TriggerHardcover)
+		require.Equal(t, t0, dec.Timestamp)
+	})
+
+	t.Run("both empty locators with identical percentage short-circuits as no-op", func(t *testing.T) {
+		existing := &ExistingProgress{
+			Percentage: 0.42,
+			Status:     model.ProgressStatusReading,
+			StartedAt:  &t0,
+			UpdatedAt:  t0,
+		}
+		dec := EvaluateProgressWithTimestamp(existing, 0.42, "", nil, false, 0, t1)
+		require.True(t, dec.Accepted)
+		require.True(t, dec.NoOp)
+		require.False(t, dec.TriggerHardcover)
+		require.Equal(t, t0, dec.Timestamp)
+	})
+
+	t.Run("different locator with same percentage does not no-op", func(t *testing.T) {
+		existing := &ExistingProgress{
+			Percentage:      0.42,
+			ProgressLocator: locA,
+			Status:          model.ProgressStatusReading,
+			StartedAt:       &t0,
+			UpdatedAt:       t0,
+		}
+		dec := EvaluateProgressWithTimestamp(existing, 0.42, locB, nil, false, t1.Unix(), t1)
+		require.True(t, dec.Accepted)
+		require.False(t, dec.NoOp)
+		require.True(t, dec.TriggerHardcover)
+		require.Equal(t, t1, dec.Timestamp)
+	})
+
+	t.Run("CrossPoint position bypasses no-op check", func(t *testing.T) {
+		existing := &ExistingProgress{
+			Percentage:      0.42,
+			ProgressLocator: locA,
+			Status:          model.ProgressStatusReading,
+			StartedAt:       &t0,
+			UpdatedAt:       t0,
+		}
+		dec := EvaluateProgressWithTimestamp(existing, 0.42, locA, nil, true, t1.Unix(), t1)
+		require.True(t, dec.Accepted)
+		require.False(t, dec.NoOp)
+		require.Equal(t, t1, dec.Timestamp)
+	})
+
+	t.Run("stale client timestamp beyond grace window is rejected", func(t *testing.T) {
+		existing := &ExistingProgress{
+			Percentage:      0.42,
+			ProgressLocator: locA,
+			Status:          model.ProgressStatusReading,
+			StartedAt:       &t0,
+			UpdatedAt:       t0,
+		}
+		staleTS := t0.Add(-120 * time.Second).Unix()
+		dec := EvaluateProgressWithTimestamp(existing, 0.25, locB, nil, false, staleTS, t1)
+		require.False(t, dec.Accepted)
+		require.False(t, dec.NoOp)
+		require.False(t, dec.TriggerHardcover)
+		require.Equal(t, RejectReasonStaleTimestamp, dec.RejectReason)
+		require.InDelta(t, 0.42, dec.Percentage, 1e-9)
+		require.Equal(t, model.ProgressStatusReading, dec.Status)
+		require.Equal(t, t0, dec.Timestamp)
+	})
+
+	t.Run("stale client timestamp 1 second past grace window is rejected", func(t *testing.T) {
+		existing := &ExistingProgress{
+			Percentage:      0.42,
+			ProgressLocator: locA,
+			Status:          model.ProgressStatusReading,
+			StartedAt:       &t0,
+			UpdatedAt:       t0,
+		}
+		justPastGrace := t0.Add(-StaleTimestampGrace - time.Second).Unix()
+		dec := EvaluateProgressWithTimestamp(existing, 0.25, locB, nil, false, justPastGrace, t1)
+		require.False(t, dec.Accepted)
+		require.Equal(t, RejectReasonStaleTimestamp, dec.RejectReason)
+		require.Equal(t, t0, dec.Timestamp)
+	})
+
+	t.Run("client timestamp within 5s grace window is accepted", func(t *testing.T) {
+		existing := &ExistingProgress{
+			Percentage:      0.42,
+			ProgressLocator: locA,
+			Status:          model.ProgressStatusReading,
+			StartedAt:       &t0,
+			UpdatedAt:       t0,
+		}
+		withinGrace := t0.Add(-StaleTimestampGrace).Unix()
+		dec := EvaluateProgressWithTimestamp(existing, 0.50, locB, nil, false, withinGrace, t1)
+		require.True(t, dec.Accepted)
+		require.False(t, dec.NoOp)
+		require.Empty(t, dec.RejectReason)
+		require.True(t, dec.TriggerHardcover)
+		require.InDelta(t, 0.50, dec.Percentage, 1e-9)
+		require.Equal(t, t1, dec.Timestamp)
+	})
+
+	t.Run("omitted client timestamp (0) is accepted", func(t *testing.T) {
+		existing := &ExistingProgress{
+			Percentage:      0.42,
+			ProgressLocator: locA,
+			Status:          model.ProgressStatusReading,
+			StartedAt:       &t0,
+			UpdatedAt:       t0,
+		}
+		dec := EvaluateProgressWithTimestamp(existing, 0.30, locB, nil, false, 0, t1)
+		require.True(t, dec.Accepted)
+		require.False(t, dec.NoOp)
+		require.Empty(t, dec.RejectReason)
+		require.InDelta(t, 0.30, dec.Percentage, 1e-9)
+		require.Equal(t, t1, dec.Timestamp)
+	})
+
+	t.Run("newer client timestamp is accepted", func(t *testing.T) {
+		existing := &ExistingProgress{
+			Percentage:      0.42,
+			ProgressLocator: locA,
+			Status:          model.ProgressStatusReading,
+			StartedAt:       &t0,
+			UpdatedAt:       t0,
+		}
+		newerTS := t0.Add(60 * time.Second).Unix()
+		dec := EvaluateProgressWithTimestamp(existing, 0.60, locB, nil, false, newerTS, t1)
+		require.True(t, dec.Accepted)
+		require.False(t, dec.NoOp)
+		require.Empty(t, dec.RejectReason)
+		require.True(t, dec.TriggerHardcover)
+		require.InDelta(t, 0.60, dec.Percentage, 1e-9)
+		require.Equal(t, t1, dec.Timestamp)
+	})
+}
