@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -34,6 +35,8 @@ const (
 	relImage         = "http://opds-spec.org/image"
 	relImageThumb    = "http://opds-spec.org/image/thumbnail"
 	defaultPageLimit = 50
+	piccoPageLimit   = 10
+	maxPageLimit     = 200
 )
 
 type feedMetaKey struct{}
@@ -330,7 +333,7 @@ func (h *Handler) handleRoot(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleRecent(w http.ResponseWriter, r *http.Request) {
 	user := auth.UserFromContext(r.Context())
-	page, limit, offset := parsePagination(r)
+	page, limit, offset := acquisitionPagination(r)
 	res, err := h.library.ListBooks(r.Context(), library.ListBooksFilter{
 		UserID: user.ID,
 		Sort:   "recent",
@@ -347,7 +350,7 @@ func (h *Handler) handleRecent(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleAll(w http.ResponseWriter, r *http.Request) {
 	user := auth.UserFromContext(r.Context())
-	page, limit, offset := parsePagination(r)
+	page, limit, offset := acquisitionPagination(r)
 	res, err := h.library.ListBooks(r.Context(), library.ListBooksFilter{
 		UserID: user.ID,
 		Sort:   "title",
@@ -363,8 +366,8 @@ func (h *Handler) handleAll(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleSeriesList(w http.ResponseWriter, r *http.Request) {
-	user := auth.UserFromContext(r.Context())
-	seriesList, err := h.library.ListSeries(r.Context(), user.ID)
+	page, limit, offset := parsePagination(r, maxPageLimit)
+	seriesList, err := h.library.ListOPDSSeries(r.Context(), limit+1, offset)
 	if err != nil {
 		h.log.Error("opds list series", "error", err)
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
@@ -373,18 +376,11 @@ func (h *Handler) handleSeriesList(w http.ResponseWriter, r *http.Request) {
 
 	prefixURL, _ := h.feedPrefixURL(r)
 	now := time.Now().UTC()
-	feed := newFeed(
-		"urn:spine:series",
-		"Series",
-		prefixURL+"/series",
-		prefixURL+"/",
-		prefixURL+"/opensearch.xml",
-		mimeNavFeed,
-		now,
-	)
+	p := feedPage{path: "/series", number: page, limit: limit, hasNext: len(seriesList) > limit}
+	feed := p.newFeed(prefixURL, "urn:spine:series", "Series", mimeNavFeed, now)
 
 	nowStr := now.Format(time.RFC3339)
-	for _, s := range seriesList {
+	for _, s := range seriesList[:min(limit, len(seriesList))] {
 		href := prefixURL + "/series/" + url.PathEscape(s.Name)
 		summary := fmt.Sprintf("%d books", s.BookCount)
 		if s.BookCount == 1 {
@@ -412,7 +408,7 @@ func (h *Handler) handleSeriesBooks(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		name = rawName
 	}
-	page, limit, offset := parsePagination(r)
+	page, limit, offset := acquisitionPagination(r)
 	res, err := h.library.ListBooks(r.Context(), library.ListBooksFilter{
 		UserID: user.ID,
 		Series: name,
@@ -431,7 +427,8 @@ func (h *Handler) handleSeriesBooks(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleShelvesList(w http.ResponseWriter, r *http.Request) {
 	user := auth.UserFromContext(r.Context())
-	shelves, err := h.library.ListShelves(r.Context(), user.ID)
+	page, limit, offset := parsePagination(r, maxPageLimit)
+	shelves, err := h.library.ListOPDSShelves(r.Context(), user.ID, limit+1, offset)
 	if err != nil {
 		h.log.Error("opds list shelves", "error", err)
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
@@ -440,17 +437,10 @@ func (h *Handler) handleShelvesList(w http.ResponseWriter, r *http.Request) {
 
 	prefixURL, _ := h.feedPrefixURL(r)
 	now := time.Now().UTC()
-	feed := newFeed(
-		"urn:spine:shelves",
-		"Shelves",
-		prefixURL+"/shelves",
-		prefixURL+"/",
-		prefixURL+"/opensearch.xml",
-		mimeNavFeed,
-		now,
-	)
+	p := feedPage{path: "/shelves", number: page, limit: limit, hasNext: len(shelves) > limit}
+	feed := p.newFeed(prefixURL, "urn:spine:shelves", "Shelves", mimeNavFeed, now)
 
-	for _, sh := range shelves {
+	for _, sh := range shelves[:min(limit, len(shelves))] {
 		href := prefixURL + "/shelves/" + sh.ID.String()
 		summary := fmt.Sprintf("%d books", sh.BookCount)
 		if sh.BookCount == 1 {
@@ -488,7 +478,7 @@ func (h *Handler) handleShelfBooks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	page, limit, offset := parsePagination(r)
+	page, limit, offset := acquisitionPagination(r)
 	res, err := h.library.ListBooks(r.Context(), library.ListBooksFilter{
 		UserID:  user.ID,
 		ShelfID: &shelfID,
@@ -511,7 +501,7 @@ func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request) {
 	if q == "" {
 		q = strings.TrimSpace(r.URL.Query().Get("query"))
 	}
-	page, limit, offset := parsePagination(r)
+	page, limit, offset := acquisitionPagination(r)
 	res, err := h.library.ListBooks(r.Context(), library.ListBooksFilter{
 		UserID: user.ID,
 		Query:  q,
@@ -528,11 +518,7 @@ func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request) {
 	if q != "" {
 		title = fmt.Sprintf("Search: %s", q)
 	}
-	extraQuery := ""
-	if q != "" {
-		extraQuery = "q=" + url.QueryEscape(q)
-	}
-	h.writeAcquisitionFeed(w, r, "urn:spine:search:"+url.QueryEscape(q), title, "/search", extraQuery, res, page, limit)
+	h.writeAcquisitionFeed(w, r, "urn:spine:search:"+url.QueryEscape(q), title, "/search", q, res, page, limit)
 }
 
 func (h *Handler) handleOpenSearch(w http.ResponseWriter, r *http.Request) {
@@ -595,6 +581,14 @@ func (h *Handler) handleDownload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	safeName := sanitizeContentDispositionFilename(bf.FileName)
+	if bf.Variant == model.VariantPicco {
+		safeName, err = h.library.ReservePiccoFilename(r.Context(), bf, safeName)
+		if err != nil {
+			h.log.Error("opds reserve Picco filename", "book_id", bookID, "error", err)
+			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+			return
+		}
+	}
 	w.Header().Set("Content-Type", mimeEPUB)
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, safeName))
 	http.ServeContent(w, r, safeName, fi.ModTime(), f)
@@ -624,38 +618,61 @@ func (h *Handler) handleCover(w http.ResponseWriter, r *http.Request) {
 	http.ServeFile(w, r, coverPath)
 }
 
-func (h *Handler) writeAcquisitionFeed(
-	w http.ResponseWriter,
-	r *http.Request,
-	feedID, title, pathSuffix, extraQuery string,
-	res *library.ListBooksResult,
-	page, limit int,
-) {
-	prefixURL, fc := h.feedPrefixURL(r)
+type feedPage struct {
+	path, query   string
+	number, limit int
+	hasNext       bool
+}
 
-	buildPageHref := func(p int) string {
+func (p feedPage) newFeed(prefixURL, id, title, feedType string, updated time.Time) atomFeed {
+	href := func(number int) string {
 		params := url.Values{}
-		if extraQuery != "" {
-			if parsed, err := url.ParseQuery(extraQuery); err == nil {
-				for k, vals := range parsed {
-					for _, v := range vals {
-						params.Add(k, v)
-					}
-				}
-			}
+		if p.query != "" {
+			params.Set("q", p.query)
 		}
-		if p > 1 {
-			params.Set("page", strconv.Itoa(p))
+		if number > 1 {
+			params.Set("page", strconv.Itoa(number))
 		}
-		if limit != defaultPageLimit {
-			params.Set("limit", strconv.Itoa(limit))
+		if p.limit != defaultPageLimit {
+			params.Set("limit", strconv.Itoa(p.limit))
 		}
-		u := prefixURL + pathSuffix
+		u := prefixURL + p.path
 		if enc := params.Encode(); enc != "" {
 			u += "?" + enc
 		}
 		return u
 	}
+	feed := newFeed(
+		id,
+		title,
+		href(p.number),
+		prefixURL+"/",
+		prefixURL+"/opensearch.xml",
+		feedType,
+		updated,
+	)
+	if p.number > 1 {
+		// Keep the existing Atom relation alongside the shorter IANA spelling.
+		previous := href(p.number - 1)
+		feed.Links = append(feed.Links,
+			atomLink{Rel: "previous", Href: previous, Type: feedType},
+			atomLink{Rel: "prev", Href: previous, Type: feedType},
+		)
+	}
+	if p.hasNext {
+		feed.Links = append(feed.Links, atomLink{Rel: "next", Href: href(p.number + 1), Type: feedType})
+	}
+	return feed
+}
+
+func (h *Handler) writeAcquisitionFeed(
+	w http.ResponseWriter,
+	r *http.Request,
+	feedID, title, pathSuffix, query string,
+	res *library.ListBooksResult,
+	page, limit int,
+) {
+	prefixURL, fc := h.feedPrefixURL(r)
 
 	var latestUpdated time.Time
 	for _, item := range res.Items {
@@ -664,29 +681,11 @@ func (h *Handler) writeAcquisitionFeed(
 		}
 	}
 
-	feed := newFeed(
-		feedID,
-		title,
-		buildPageHref(page),
-		prefixURL+"/",
-		prefixURL+"/opensearch.xml",
-		mimeAcqFeed,
-		latestUpdated,
-	)
-
-	if page > 1 {
-		feed.Links = append(feed.Links, atomLink{
-			Rel:  "previous",
-			Href: buildPageHref(page - 1),
-			Type: mimeAcqFeed,
-		})
-	}
-	if page*limit < res.Total {
-		feed.Links = append(feed.Links, atomLink{
-			Rel:  "next",
-			Href: buildPageHref(page + 1),
-			Type: mimeAcqFeed,
-		})
+	p := feedPage{path: pathSuffix, query: query, number: page, limit: limit, hasNext: page*limit < res.Total}
+	feed := p.newFeed(prefixURL, feedID, title, mimeAcqFeed, latestUpdated)
+	summaryBytes := 2048
+	if fc.variant == model.VariantPicco {
+		summaryBytes = 512
 	}
 
 	for _, item := range res.Items {
@@ -749,7 +748,11 @@ func (h *Handler) writeAcquisitionFeed(
 			Links:      links,
 		}
 		if b.Description != "" {
-			entry.Summary = &atomText{Type: "text", Body: b.Description}
+			description := b.Description
+			if len(description) > summaryBytes {
+				description = strings.ToValidUTF8(description[:summaryBytes], "")
+			}
+			entry.Summary = &atomText{Type: "text", Body: description}
 		}
 		if b.PublishedYear != nil && *b.PublishedYear > 0 {
 			entry.Issued = strconv.Itoa(*b.PublishedYear)
@@ -761,17 +764,22 @@ func (h *Handler) writeAcquisitionFeed(
 	writeXML(w, http.StatusOK, mimeAcqFeedUTF8, feed)
 }
 
-func parsePagination(r *http.Request) (page, limit, offset int) {
-	page = 1
-	limit = defaultPageLimit
-	if v, err := strconv.Atoi(r.URL.Query().Get("page")); err == nil && v > 0 {
-		page = v
+func acquisitionPagination(r *http.Request) (page, limit, offset int) {
+	fc, _ := r.Context().Value(feedMetaKey{}).(feedContext)
+	if fc.variant == model.VariantPicco {
+		return parsePagination(r, piccoPageLimit)
 	}
+	return parsePagination(r, maxPageLimit)
+}
+
+func parsePagination(r *http.Request, maxLimit int) (page, limit, offset int) {
+	page = 1
+	limit = min(defaultPageLimit, maxLimit)
 	if v, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && v > 0 {
-		limit = v
-		if limit > 200 {
-			limit = 200
-		}
+		limit = min(v, maxLimit)
+	}
+	if v, err := strconv.Atoi(r.URL.Query().Get("page")); err == nil && v > 0 {
+		page = min(v, math.MaxInt/limit)
 	}
 	offset = (page - 1) * limit
 	return page, limit, offset

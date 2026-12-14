@@ -87,11 +87,7 @@ func FileSHA256(path string) (string, error) {
 // "<Authors> - <Title>.epub" (or "<Title>.epub" when authorsText is empty).
 func SanitizeFilename(authorsText, title string) string {
 	authors := cleanFilenamePart(authorsText)
-	cleanTitle := strings.TrimSpace(title)
-	if len(cleanTitle) >= 5 && strings.EqualFold(cleanTitle[len(cleanTitle)-5:], ".epub") {
-		cleanTitle = cleanTitle[:len(cleanTitle)-5]
-	}
-	cleanTitle = cleanFilenamePart(cleanTitle)
+	cleanTitle := cleanFilenamePart(trimEPUBSuffix(strings.TrimSpace(title)))
 
 	var base string
 	switch {
@@ -110,7 +106,7 @@ func SanitizeFilename(authorsText, title string) string {
 		base = "book"
 	}
 
-	base = truncateStem(base, 0)
+	base = truncateStem(base, maxBaseRunes, maxBaseBytes)
 	if isFAT32ReservedName(base) {
 		base += "_"
 	}
@@ -118,17 +114,45 @@ func SanitizeFilename(authorsText, title string) string {
 	return base + ".epub"
 }
 
-// NumberedFilename adds a collision suffix to a sanitized EPUB name.
-func NumberedFilename(name string, n int) string {
-	suffix := " (" + strconv.Itoa(n) + ")"
-	base := truncateStem(strings.TrimSuffix(name, ".epub"), len(suffix))
+func trimEPUBSuffix(name string) string {
+	if i := len(name) - len(".epub"); i >= 0 && strings.EqualFold(name[i:], ".epub") {
+		return name[:i]
+	}
+	return name
+}
+
+// PiccoFilename returns the nth download candidate for a sanitized EPUB name.
+// CrossPoint strips .epub, sanitizes at most 100 bytes, then restores .epub.
+func PiccoFilename(name string, n int) string {
+	const maxStem = 100
+	base := trimEPUBSuffix(name)
+	if trimDotsAndSpaces(base) == "" {
+		base = "book"
+	}
+	var suffix string
+	if len(base) > maxStem {
+		// Include the entire managed name, even a collision number past byte 100.
+		digest := sha256.Sum256([]byte(name))
+		suffix = " - " + hex.EncodeToString(digest[:6])
+	}
+	if n > 1 {
+		suffix += " (" + strconv.Itoa(n) + ")"
+	}
+	base = truncateStem(base, maxBaseRunes, maxStem-len(suffix))
 	return base + suffix + ".epub"
 }
 
-func truncateStem(base string, suffixBytes int) string {
+// NumberedFilename adds a collision suffix to a sanitized EPUB name.
+func NumberedFilename(name string, n int) string {
+	suffix := " (" + strconv.Itoa(n) + ")"
+	base := truncateStem(strings.TrimSuffix(name, ".epub"), maxBaseRunes-len(suffix), maxBaseBytes-len(suffix))
+	return base + suffix + ".epub"
+}
+
+func truncateStem(base string, runeLimit, byteLimit int) string {
 	var runes int
 	for i, r := range base {
-		if runes == maxBaseRunes-suffixBytes || i+utf8.RuneLen(r) > maxBaseBytes-suffixBytes {
+		if runes == runeLimit || i+utf8.RuneLen(r) > byteLimit {
 			return trimDotsAndSpaces(base[:i])
 		}
 		runes++

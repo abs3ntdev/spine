@@ -1,41 +1,39 @@
 package kosync
 
 import (
+	"context"
 	"io"
+	"maps"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/nullism/bqb"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/abs3ntdev/spine/internal/auth"
-	"github.com/abs3ntdev/spine/internal/db"
+	"github.com/abs3ntdev/spine/internal/library"
 )
 
-// SessionClockDriftGraceSeconds is the maximum positive device clock skew
-// tolerated before shifting incoming session timestamps back by the measured drift.
-const SessionClockDriftGraceSeconds int64 = 60
+const (
+	maxSessionLead    = 86400
+	seedOffsetMinutes = 1 // CrossPoint marks estimated history from a stats export.
+)
 
-// AdjustSessionClockDrift corrects session timestamps recorded while a reader's
-// clock was running fast, using the device_time read from the same clock at upload.
-func AdjustSessionClockDrift(startedAt, endedAt int64, deviceTime *int64, serverNow time.Time) (int64, int64) {
-	if deviceTime == nil || *deviceTime <= 0 {
-		return startedAt, endedAt
-	}
-	drift := *deviceTime - serverNow.UTC().Unix()
-	if drift <= SessionClockDriftGraceSeconds {
-		return startedAt, endedAt
-	}
-	adjStart := startedAt - drift
-	adjEnd := endedAt - drift
-	if adjStart <= 0 || adjEnd < adjStart {
-		return startedAt, endedAt
-	}
-	return adjStart, adjEnd
+type sessionRefusal struct {
+	SessionID string `json:"session_id"`
+	Reason    string `json:"reason"`
+}
+
+type sessionResult struct {
+	Until    int64            `json:"until"`
+	Accepted []string         `json:"accepted_session_ids"`
+	Refused  []sessionRefusal `json:"refused"`
 }
 
 func (h *Handler) handlePutSessions(w http.ResponseWriter, r *http.Request) {
-	user := auth.UserFromContext(r.Context())
+	ctx := r.Context()
+	user := auth.UserFromContext(ctx)
 	if user == nil {
 		writeErrorEnvelope(w, http.StatusUnauthorized, CodeUnauthorized, "Unauthorized")
 		return
@@ -46,87 +44,245 @@ func (h *Handler) handlePutSessions(w http.ResponseWriter, r *http.Request) {
 		writeErrorEnvelope(w, http.StatusForbidden, CodeProtocolError, "Invalid sessions")
 		return
 	}
-
 	batch, err := DecodeSessionBatch(body)
 	if err != nil {
 		writeErrorEnvelope(w, http.StatusForbidden, CodeProtocolError, err.Error())
 		return
 	}
 
-	ctx := r.Context()
-	resolved := make(map[string]*uuid.UUID, len(batch.Items))
-	for _, item := range batch.Items {
-		if _, seen := resolved[item.Document]; seen {
+	var result sessionResult
+	err = pgx.BeginFunc(ctx, h.pool, func(tx pgx.Tx) error {
+		// Serialize even first inserts and cross-device restores. A row lock on
+		// reading_sessions alone cannot protect an ID that doesn't exist yet.
+		if _, err := tx.Exec(ctx, `SELECT id FROM users WHERE id=$1 FOR NO KEY UPDATE`, user.ID); err != nil {
+			return err
+		}
+		result = sessionResult{Until: time.Now().Unix(), Accepted: []string{}, Refused: []sessionRefusal{}}
+		return batch.store(
+			ctx,
+			tx,
+			user.ID,
+			&result,
+		)
+	})
+	if err != nil {
+		h.log.Error("store reading sessions", "error", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+// A reader rebuilding its log can assign new IDs and omit gaps between active
+// intervals. Match the exported fields on the original clock, before correction.
+type sessionMeasurement struct {
+	document string
+	start    int64
+	seconds  int
+}
+
+func (s IncomingSession) measurement() sessionMeasurement {
+	return sessionMeasurement{document: s.Document, start: s.StartedAt, seconds: s.Seconds}
+}
+
+type sessionHistory struct {
+	books    map[string]*uuid.UUID
+	held     map[string]IncomingSession
+	restored map[sessionMeasurement]bool
+}
+
+func (b *IncomingSessionBatch) loadHistory(
+	ctx context.Context,
+	tx pgx.Tx,
+	userID uuid.UUID,
+	now int64,
+) (*sessionHistory, error) {
+	ids := make([]string, 0, len(b.Items))
+	starts := make([]time.Time, 0, len(b.Items))
+	books := make(map[string]*uuid.UUID)
+	for _, s := range b.Items {
+		if s.invalid || s.EndedAt > now+maxSessionLead {
 			continue
 		}
-		bookID, found, err := h.resolveBookID(ctx, item.Document)
+		ids = append(ids, s.SessionID)
+		starts = append(starts, time.Unix(s.StartedAt, 0))
+		books[s.Document] = nil
+	}
+	// Match the hash-linking lock order; different batches may list the same
+	// documents in opposite orders.
+	docs := slices.Sorted(maps.Keys(books))
+	for _, doc := range docs {
+		if err := library.LockSyncHash(ctx, tx, doc); err != nil {
+			return nil, err
+		}
+		id, found, err := resolveBookID(ctx, tx, doc)
 		if err != nil {
-			h.log.Error("resolve book for reading session", "document", item.Document, "error", err)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
-			return
+			return nil, err
 		}
 		if found {
-			idCopy := bookID
-			resolved[item.Document] = &idCopy
-		} else {
-			resolved[item.Document] = nil
+			books[doc] = &id
 		}
 	}
 
-	tx, err := h.pool.Begin(ctx)
+	rows, err := tx.Query(
+		ctx,
+		`SELECT device_id, session_id, document_hash, started_at, ended_at, seconds
+		FROM reading_sessions WHERE user_id=$1 AND (
+		    (device_id=$2 AND session_id=ANY($3)) OR
+		    (device_id<>$2 AND document_hash=ANY($4) AND started_at=ANY($5))
+		) FOR UPDATE`,
+		userID,
+		b.DeviceID,
+		ids,
+		docs,
+		starts,
+	)
 	if err != nil {
-		h.log.Error("begin put sessions tx", "error", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
-		return
+		return nil, err
 	}
-	defer tx.Rollback(ctx) //nolint:errcheck
+	defer rows.Close()
+	held := make(map[string]IncomingSession)
+	restored := make(map[sessionMeasurement]bool)
+	for rows.Next() {
+		var s IncomingSession
+		var device string
+		var start, end time.Time
+		if err := rows.Scan(
+			&device,
+			&s.SessionID,
+			&s.Document,
+			&start,
+			&end,
+			&s.Seconds,
+		); err != nil {
+			return nil, err
+		}
+		s.StartedAt, s.EndedAt = start.Unix(), end.Unix()
+		if device == b.DeviceID {
+			held[s.SessionID] = s
+		} else {
+			restored[s.measurement()] = true
+		}
+	}
+	return &sessionHistory{books: books, held: held, restored: restored}, rows.Err()
+}
 
-	now := time.Now().UTC()
-	accepted := make([]string, 0, len(batch.Items))
-	for _, item := range batch.Items {
-		bookIDPtr := resolved[item.Document]
-		adjStart, adjEnd := AdjustSessionClockDrift(item.StartedAt, item.EndedAt, batch.DeviceTime, now)
-		insQ, insArgs, err := bqb.New(
-			`INSERT INTO reading_sessions (
-				user_id, book_id, document_hash, session_id, device_id,
-				started_at, ended_at, seconds, utc_offset_minutes
-			 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-			 ON CONFLICT (user_id, session_id) DO UPDATE
-			 SET ended_at = GREATEST(reading_sessions.ended_at, EXCLUDED.ended_at),
-			     seconds  = GREATEST(reading_sessions.seconds, EXCLUDED.seconds),
-			     book_id  = COALESCE(reading_sessions.book_id, EXCLUDED.book_id)
-			 WHERE EXCLUDED.seconds > reading_sessions.seconds
-			    OR EXCLUDED.ended_at > reading_sessions.ended_at
-			    OR (reading_sessions.book_id IS NULL AND EXCLUDED.book_id IS NOT NULL)`,
-			user.ID,
-			db.NullUUID(bookIDPtr),
-			item.Document,
-			item.SessionID,
-			batch.DeviceID,
-			time.Unix(adjStart, 0).UTC(),
-			time.Unix(adjEnd, 0).UTC(),
-			item.Seconds,
-			item.UTCOffsetMinutes,
-		).ToPgsql()
+func (b *IncomingSessionBatch) store(
+	ctx context.Context,
+	tx pgx.Tx,
+	userID uuid.UUID,
+	result *sessionResult,
+) error {
+	history, err := b.loadHistory(
+		ctx,
+		tx,
+		userID,
+		result.Until,
+	)
+	if err != nil {
+		return err
+	}
+
+	eligible := b.classify(history, result)
+	var latest int64
+	for _, s := range eligible {
+		latest = max(latest, s.EndedAt)
+	}
+	lead := sessionClockLead(latest, b.DeviceTime, result.Until)
+	for _, s := range eligible {
+		s.StartedAt -= lead
+		s.EndedAt -= lead
+		if old, exists := history.held[s.SessionID]; exists {
+			s = old.grow(s, result.Until)
+		}
+		history.held[s.SessionID] = s
+		_, err := tx.Exec(
+			ctx,
+			`INSERT INTO reading_sessions AS r (
+			user_id, device_id, session_id, document_hash, book_id, started_at, ended_at, seconds, utc_offset_minutes
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+		ON CONFLICT (user_id, device_id, session_id) DO UPDATE
+		SET started_at=EXCLUDED.started_at, ended_at=EXCLUDED.ended_at, seconds=EXCLUDED.seconds,
+		    book_id=COALESCE(r.book_id, EXCLUDED.book_id)
+		WHERE r.seconds < EXCLUDED.seconds OR r.ended_at <> EXCLUDED.ended_at
+		   OR (r.book_id IS NULL AND EXCLUDED.book_id IS NOT NULL)`,
+			userID,
+			b.DeviceID,
+			s.SessionID,
+			s.Document,
+			history.books[s.Document],
+			time.Unix(s.StartedAt, 0),
+			time.Unix(s.EndedAt, 0),
+			s.Seconds,
+			s.UTCOffsetMinutes,
+		)
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
-			return
+			return err
 		}
-		if _, err := tx.Exec(ctx, insQ, insArgs...); err != nil {
-			h.log.Error("insert reading session", "session_id", item.SessionID, "error", err)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
-			return
+	}
+	return nil
+}
+
+func (b *IncomingSessionBatch) classify(history *sessionHistory, result *sessionResult) []IncomingSession {
+	// The first eligible occurrence also owns the ID within this batch.
+	owners := maps.Clone(history.held)
+	eligible := make([]IncomingSession, 0, len(b.Items))
+	for _, s := range b.Items {
+		if s.SessionID != "" && !slices.Contains(result.Accepted, s.SessionID) {
+			result.Accepted = append(result.Accepted, s.SessionID)
 		}
-		accepted = append(accepted, item.SessionID)
+		old, exists := owners[s.SessionID]
+		var reason string
+		switch {
+		case s.invalid:
+			reason = "invalid"
+		case s.EndedAt > result.Until+maxSessionLead:
+			reason = "future"
+		case s.UTCOffsetMinutes == seedOffsetMinutes:
+			continue
+		case exists && old.conflicts(s):
+			reason = "conflict"
+		case !exists && history.restored[s.measurement()]:
+			continue
+		default:
+			if !exists {
+				owners[s.SessionID] = s
+			}
+			eligible = append(eligible, s)
+			continue
+		}
+		result.Refused = append(result.Refused, sessionRefusal{SessionID: s.SessionID, Reason: reason})
 	}
+	return eligible
+}
 
-	if err := tx.Commit(ctx); err != nil {
-		h.log.Error("commit put sessions tx", "error", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
-		return
+func (old IncomingSession) conflicts(s IncomingSession) bool {
+	delta := s.StartedAt - old.StartedAt
+	outsideWindow := delta < -maxSessionLead || delta > maxSessionLead
+	return old.Document != s.Document || outsideWindow
+}
+
+func sessionClockLead(latest int64, deviceTime *int64, now int64) int64 {
+	lead := max(0, latest-now)
+	if deviceTime != nil {
+		if reported := *deviceTime - now; reported >= 60 && reported <= maxSessionLead {
+			lead = max(lead, reported)
+		}
 	}
+	return lead
+}
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"accepted_session_ids": accepted,
-	})
+// Anchor elapsed time to the first checkpoint, not the latest clock correction.
+// If active reading won't fit before now, move the start back just enough.
+func (old IncomingSession) grow(s IncomingSession, now int64) IncomingSession {
+	// With different clock corrections only additional active time proves
+	// growth. Replaying a capped checkpoint must not extend its idle gaps.
+	if s.StartedAt == old.StartedAt || s.Seconds > old.Seconds {
+		span := s.EndedAt - s.StartedAt
+		old.EndedAt = max(old.EndedAt, old.StartedAt+span)
+	}
+	old.Seconds = max(old.Seconds, s.Seconds)
+	old.EndedAt = min(now, old.EndedAt)
+	old.StartedAt = min(old.StartedAt, old.EndedAt-int64(old.Seconds))
+	return old
 }

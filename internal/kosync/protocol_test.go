@@ -176,6 +176,9 @@ func TestDecodeClippingItemAndBatch(t *testing.T) {
 		{name: "text over 4096 ASCII bytes", raw: `{"id":"a1","spine":0,"text":"` + strings.Repeat("x", 4097) + `"}`, want: "Invalid text"},
 		{name: "text over 4096 UTF-8 bytes", raw: `{"id":"a1","spine":0,"text":"` + strings.Repeat("é", 2049) + `"}`, want: "Invalid text"},
 		{name: "non-string chapter", raw: `{"id":"a1","spine":0,"text":"t","chapter":3}`, want: "Invalid chapter"},
+		{name: "non-string note", raw: `{"id":"a1","spine":0,"text":"t","note":false}`, want: "Invalid note"},
+		{name: "oversized note", raw: `{"id":"a1","spine":0,"text":"t","note":"` + strings.Repeat("é", 2049) + `"}`, want: "Invalid note"},
+		{name: "non-string color", raw: `{"id":"a1","spine":0,"text":"t","color":[]}`, want: "Invalid color"},
 		{name: "float spine", raw: `{"id":"a1","spine":1.5,"text":"t"}`, want: "Invalid spine"},
 		{name: "missing spine", raw: `{"id":"a1","text":"t"}`, want: "Invalid spine"},
 		{name: "spine overflow", raw: `{"id":"a1","spine":70000,"text":"t"}`, want: "Invalid spine"},
@@ -348,9 +351,10 @@ func TestBookmarksAndSessionsAndHelpers(t *testing.T) {
 		require.Equal(t, "My Note", BookmarkTitleFor(items[0].Name, items[0].Summary))
 		require.True(t, items[1].Deleted)
 
-		// Invalid bookmark ID
-		_, err = DecodeBookmarkBatch([]byte(`{"items":[{"id":"not-hex","deleted":1}]}`))
-		require.Error(t, err)
+		for _, badID := range []string{"not-hex", "ko-0123456789abcdef", "ko-" + strings.Repeat("g", 32), strings.Repeat("a", 32)} {
+			_, err = DecodeBookmarkBatch([]byte(`{"items":[{"id":"` + badID + `","deleted":1}]}`))
+			require.Error(t, err, badID)
+		}
 	})
 
 	t.Run("session batch decoding", func(t *testing.T) {

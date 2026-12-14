@@ -21,6 +21,7 @@ import (
 const (
 	SyncVersion        = 2
 	TextMaxBytes       = 4096
+	ColorMaxBytes      = 64
 	BatchMax           = 50
 	PageMax            = 100
 	DefaultPage        = 50
@@ -50,7 +51,7 @@ const (
 var (
 	DocumentRe     = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 	ClippingIDRe   = regexp.MustCompile(`^[\x21-\x7e]{1,64}$`)
-	BookmarkIDRe   = regexp.MustCompile(`^[0-9a-f]{16}$`)
+	BookmarkIDRe   = regexp.MustCompile(`^([0-9a-f]{16}|ko-[0-9a-f]{32})$`)
 	SessionDocRe   = regexp.MustCompile(`^[0-9a-fA-F]{32}$`)
 	koDatetimeRe   = regexp.MustCompile(`^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$`)
 	strictDigitsRe = regexp.MustCompile(`^\d+$`)
@@ -342,6 +343,8 @@ type IncomingClipping struct {
 	Para            *int
 	Chapter         string
 	Text            string
+	Note            *string
+	Color           *string
 	CreatedAt       int64
 	LayoutSignature int64
 	StartOffset     *int64
@@ -371,6 +374,15 @@ func DecodeClippingItem(raw any) (IncomingClipping, error) {
 	textVal, ok := m["text"].(string)
 	if !ok || len(textVal) == 0 || len(textVal) > TextMaxBytes {
 		return IncomingClipping{}, &ProtocolError{Message: "Invalid text"}
+	}
+
+	note, err := parseOptionalString(m, "note", TextMaxBytes)
+	if err != nil {
+		return IncomingClipping{}, err
+	}
+	color, err := parseOptionalString(m, "color", ColorMaxBytes)
+	if err != nil {
+		return IncomingClipping{}, err
 	}
 
 	chapterVal := ""
@@ -456,6 +468,8 @@ func DecodeClippingItem(raw any) (IncomingClipping, error) {
 		Para:            para,
 		Chapter:         chapterVal,
 		Text:            textVal,
+		Note:            note,
+		Color:           color,
 		CreatedAt:       createdAt,
 		LayoutSignature: layoutSig,
 		StartOffset:     startOffset,
@@ -535,6 +549,8 @@ type IncomingBookmark struct {
 	PP         int
 	Name       string
 	VO         *int64
+	nameSet    bool
+	voSet      bool
 }
 
 // BookmarkTitleFor derives the canonical bookmark title from name and summary.
@@ -601,13 +617,9 @@ func DecodeBookmarkItem(raw any) (IncomingBookmark, error) {
 		return IncomingBookmark{}, err
 	}
 
-	nameVal := ""
-	if rawName, exists := m["name"]; exists && rawName != nil {
-		s, ok := rawName.(string)
-		if !ok || len(s) > BookmarkNameMax {
-			return IncomingBookmark{}, &ProtocolError{Message: "Invalid name"}
-		}
-		nameVal = s
+	name, err := parseOptionalString(m, "name", BookmarkNameMax)
+	if err != nil {
+		return IncomingBookmark{}, err
 	}
 
 	vo, err := parseOptionalUintPtr(m, "vo", U32Max)
@@ -615,7 +627,8 @@ func DecodeBookmarkItem(raw any) (IncomingBookmark, error) {
 		return IncomingBookmark{}, err
 	}
 
-	return IncomingBookmark{
+	_, voSet := m["vo"]
+	item := IncomingBookmark{
 		ID:         idVal,
 		Deleted:    false,
 		XPath:      xpathVal,
@@ -624,9 +637,31 @@ func DecodeBookmarkItem(raw any) (IncomingBookmark, error) {
 		SI:         int(si),
 		PC:         int(pc),
 		PP:         int(pp),
-		Name:       nameVal,
 		VO:         vo,
-	}, nil
+		voSet:      voSet,
+		nameSet:    name != nil,
+	}
+	if name != nil {
+		item.Name = *name
+	}
+	return item, nil
+}
+
+// Only omission preserves the stored value. The companion sends "" to clear;
+// the API also accepts null for unset metadata.
+func parseOptionalString(m map[string]any, key string, maxBytes int) (*string, error) {
+	raw, exists := m[key]
+	if !exists {
+		return nil, nil
+	}
+	if raw == nil {
+		return new(string), nil
+	}
+	s, ok := raw.(string)
+	if !ok || len(s) > maxBytes || strings.ContainsRune(s, 0) {
+		return nil, &ProtocolError{Message: "Invalid " + key}
+	}
+	return &s, nil
 }
 
 // DecodeBookmarkBatch validates a JSON batch body `{ "items": [...] }` for CrossPoint bookmarks.
@@ -658,20 +693,22 @@ func DecodeBookmarkBatch(raw []byte) ([]IncomingBookmark, error) {
 func EncodeBookmark(b model.Bookmark) map[string]any {
 	if b.Deleted {
 		return map[string]any{
-			"id":      b.BookmarkID,
-			"deleted": 1,
+			"id":       b.BookmarkID,
+			"revision": b.Revision,
+			"deleted":  1,
 		}
 	}
 	out := map[string]any{
 		"id":         b.BookmarkID,
+		"revision":   b.Revision,
 		"deleted":    0,
 		"xpath":      b.XPath,
 		"percentage": b.Percentage,
 		"summary":    b.Summary,
-		"si":         b.SI,
-		"pc":         b.PC,
-		"pp":         b.PP,
 		"name":       b.Name,
+	}
+	if !strings.HasPrefix(b.BookmarkID, "ko-") {
+		out["si"], out["pc"], out["pp"] = b.SI, b.PC, b.PP
 	}
 	if b.VO != nil {
 		out["vo"] = *b.VO
@@ -679,7 +716,7 @@ func EncodeBookmark(b model.Bookmark) map[string]any {
 	return out
 }
 
-// IncomingSession is a single validated reading session from PUT /api/v1/stats/sessions.
+// IncomingSession retains even an invalid record's ID for outbox acknowledgement.
 type IncomingSession struct {
 	SessionID        string
 	Document         string
@@ -687,7 +724,10 @@ type IncomingSession struct {
 	EndedAt          int64
 	Seconds          int
 	UTCOffsetMinutes int
+	invalid          bool
 }
+
+var sessionIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 // IncomingSessionBatch is a validated batch payload for PUT /api/v1/stats/sessions.
 type IncomingSessionBatch struct {
@@ -696,78 +736,33 @@ type IncomingSessionBatch struct {
 	Items      []IncomingSession
 }
 
-// DecodeSessionBatch validates a CrossPoint reading session batch.
+// DecodeSessionBatch rejects only malformed envelopes, not individual records.
 func DecodeSessionBatch(raw []byte) (*IncomingSessionBatch, error) {
+	if !json.Valid(raw) {
+		return nil, &ProtocolError{Message: "Invalid sessions"}
+	}
 	val, err := decodeUseNumber(raw)
-	if err != nil {
-		return nil, &ProtocolError{Message: "Invalid sessions"}
-	}
 	m, ok := val.(map[string]any)
-	if !ok || m == nil {
+	if err != nil || !ok {
+		return nil, &ProtocolError{Message: "Invalid sessions"}
+	}
+	deviceID, _ := m["device_id"].(string)
+	invalidDevice := strings.TrimSpace(deviceID) == "" || strings.ContainsRune(deviceID, 0)
+	if invalidDevice || len(deviceID) > 128 {
+		return nil, &ProtocolError{Message: "Invalid device_id"}
+	}
+
+	arr, _ := m["items"].([]any)
+	if len(arr) == 0 || len(arr) > SessionBatchMax {
 		return nil, &ProtocolError{Message: "Invalid sessions"}
 	}
 
-	deviceID := ""
-	if rawDev, exists := m["device_id"]; exists && rawDev != nil {
-		s, ok := rawDev.(string)
-		if !ok || len(s) > 128 {
-			return nil, &ProtocolError{Message: "Invalid sessions"}
-		}
-		deviceID = s
-	}
-
-	deviceTime, err := parseOptionalUintPtr(m, "device_time", math.MaxInt64)
-	if err != nil {
-		return nil, err
-	}
-
-	arr, ok := m["items"].([]any)
-	if !ok || len(arr) > SessionBatchMax {
-		return nil, &ProtocolError{Message: "Invalid sessions"}
-	}
-
+	// An unusable clock reading is no evidence of drift, not a batch error.
+	deviceTime, _ := parseOptionalUintPtr(m, "device_time", MaxSafeInt)
 	items := make([]IncomingSession, 0, len(arr))
 	for _, elem := range arr {
-		im, ok := elem.(map[string]any)
-		if !ok || im == nil {
-			return nil, &ProtocolError{Message: "Invalid sessions"}
-		}
-		sid, ok := im["session_id"].(string)
-		if !ok || len(sid) == 0 || len(sid) > 40 {
-			return nil, &ProtocolError{Message: "Invalid sessions"}
-		}
-		doc, ok := im["document"].(string)
-		if !ok || !SessionDocRe.MatchString(doc) {
-			return nil, &ProtocolError{Message: "Invalid sessions"}
-		}
-		startedAt, ok := asStrictInt(im["started_at"], 0, math.MaxInt64)
-		if !ok {
-			return nil, &ProtocolError{Message: "Invalid sessions"}
-		}
-		endedAt, ok := asStrictInt(im["ended_at"], 0, math.MaxInt64)
-		if !ok || endedAt < startedAt {
-			return nil, &ProtocolError{Message: "Invalid sessions"}
-		}
-		seconds, ok := asStrictInt(im["seconds"], 0, math.MaxInt32)
-		if !ok {
-			return nil, &ProtocolError{Message: "Invalid sessions"}
-		}
-		utcOffset := int64(0)
-		if rawOff, exists := im["utc_offset_minutes"]; exists && rawOff != nil {
-			off, ok := asStrictInt(rawOff, -720, 840)
-			if !ok {
-				return nil, &ProtocolError{Message: "Invalid sessions"}
-			}
-			utcOffset = off
-		}
-		items = append(items, IncomingSession{
-			SessionID:        sid,
-			Document:         strings.ToLower(doc),
-			StartedAt:        startedAt,
-			EndedAt:          endedAt,
-			Seconds:          int(seconds),
-			UTCOffsetMinutes: int(utcOffset),
-		})
+		im, _ := elem.(map[string]any)
+		items = append(items, decodeSession(im))
 	}
 
 	return &IncomingSessionBatch{
@@ -775,6 +770,38 @@ func DecodeSessionBatch(raw []byte) (*IncomingSessionBatch, error) {
 		DeviceTime: deviceTime,
 		Items:      items,
 	}, nil
+}
+
+func decodeSession(m map[string]any) IncomingSession {
+	id, _ := m["session_id"].(string)
+	doc, _ := m["document"].(string)
+	invalid := IncomingSession{SessionID: id, invalid: true}
+	if !sessionIDRe.MatchString(id) || !SessionDocRe.MatchString(doc) {
+		return invalid
+	}
+	start, ok := asStrictInt(m["started_at"], 1, MaxSafeInt)
+	if !ok {
+		return invalid
+	}
+	end, ok := asStrictInt(m["ended_at"], start, start+7*86400)
+	if !ok {
+		return invalid
+	}
+	seconds, ok := asStrictInt(m["seconds"], 10, end-start)
+	if !ok {
+		return invalid
+	}
+	var offset int64
+	if raw := m["utc_offset_minutes"]; raw != nil {
+		offset, ok = asStrictInt(raw, -720, 840)
+		if !ok {
+			return invalid
+		}
+	}
+	return IncomingSession{
+		SessionID: id, Document: strings.ToLower(doc), StartedAt: start, EndedAt: end,
+		Seconds: int(seconds), UTCOffsetMinutes: int(offset),
+	}
 }
 
 // --- JSON number helpers ---

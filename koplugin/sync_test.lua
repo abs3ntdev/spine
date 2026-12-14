@@ -1,5 +1,6 @@
 -- From koplugin/: luajit sync_test.lua. No device, network or Lua rocks needed.
 local path, hash, other = '/books/Test.epub', ('a'):rep(32), ('b'):rep(32)
+local opds_path, config_path = '/settings/opds.lua', '/settings/spine_sync.lua'
 local disk, files, history, now, rows, fail_sidecar
 local function copy(t)
     if type(t) ~= 'table' then return t end
@@ -13,7 +14,10 @@ local function open(_, name)
     local data = copy(disk[name] or {})
     return {
         fail = name == path and fail_sidecar,
-        readSetting = function(_, k) return data[k] end,
+        readSetting = function(_, k, default)
+            if data[k] == nil then data[k] = default end
+            return data[k]
+        end,
         saveSetting = function(_, k, v) data[k] = v end,
         delSetting = function(_, k) data[k] = nil end,
         flush = function(self)
@@ -21,6 +25,7 @@ local function open(_, name)
             if self.fail == 'false' then return false end
             if self.fail == 'nil' then return nil end
             disk[name] = copy(data)
+            if self.fail == 'void_success' then return end
             return name
         end,
     }
@@ -83,14 +88,66 @@ local function test(name, fn)
     mods.readhistory = { hist = history }
     files = { [path] = { digest = hash, size = 100 } }
     disk = {
-        ['/settings/spine_sync.lua'] = { server_url = 'https://one', username = 'alice', auth_key = 'key',
+        [config_path] = { server_url = 'https://one', username = 'alice', auth_key = 'key',
             device_id = 'reader', download_dir = '/books' },
         [path] = { last_xpointer = '/body/1', percent_finished = 0.1 },
     }
+    G_reader_settings = open(nil, '/settings/reader.lua')
     n = n + 1
     local ok, err = xpcall(fn, debug.traceback)
     if not ok then failures = failures + 1; print(name, err) end
 end
+
+local catalog = 'https://one/opds'
+test('automatic registration repairs an obsolete marker without resetting other OPDS state', function()
+    disk[config_path].opds_url, disk[config_path].opds_registered_url = catalog, catalog
+    disk[opds_path] = { servers = { { title = 'Other', url = 'https://other', sync = true } },
+        pending_syncs = { { file = 'pending.epub' } } }
+    reader(true)
+    local saved = disk[opds_path]
+    assert(#saved.servers == 2 and saved.servers[2].title == 'Spine' and saved.servers[2].url == catalog,
+        'marker hid the missing catalog')
+    assert(saved.servers[1].sync and saved.pending_syncs[1].file == 'pending.epub')
+    reader(true)
+    assert(#disk[opds_path].servers == 2)
+end)
+
+test('first registration keeps KOReader defaults without modifying the template', function()
+    local s = reader()
+    local defaults = { { title = 'Default', url = 'https://default' } }
+    s.ui.opds = { default_servers = defaults, loadSettings = function(self)
+        self.settings = open(nil, opds_path)
+        self.servers = self.settings:readSetting('servers', self.default_servers)
+    end }
+    assert(s:registerOpdsCatalog(true))
+    local saved = disk[opds_path].servers
+    assert(#defaults == 1 and #saved == 2 and saved[1].title == 'Default' and saved[2].url == catalog)
+    assert(disk[config_path].opds_registered_url == catalog)
+    assert(not G_reader_settings:readSetting('opds_servers'), 'wrote obsolete global catalog')
+end)
+
+test('failed OPDS writes leave live catalog and marker retryable; retry refreshes root', function()
+    local s = reader()
+    local settings = open(nil, opds_path)
+    local servers = { { title = 'Spine', url = 'https://old', sync = true, sync_dir = '/sync', username = 'joe' } }
+    settings:saveSetting('servers', servers)
+    local browser = { servers = servers, paths = {}, genItemTableFromRoot = function(self)
+        return { { url = self.servers[1].url } }
+    end, switchItemTable = function(self, _, items) self.item_table = items end }
+    s.ui.opds = { settings = settings, servers = servers, opds_browser = browser }
+    for _, mode in ipairs({'throw', 'false', 'nil'}) do
+        settings.fail = mode
+        assert(not s:registerOpdsCatalog(true))
+        assert(not s.settings:readSetting('opds_registered_url') and not disk[opds_path])
+        assert(settings:readSetting('servers')[1].url == 'https://old' and browser.servers[1].url == 'https://old')
+    end
+    settings.fail = 'void_success'
+    assert(s:registerOpdsCatalog(true))
+    local saved = disk[opds_path].servers
+    assert(#saved == 1 and saved[1].url == catalog and saved[1].sync and saved[1].sync_dir == '/sync')
+    assert(saved[1].username == 'joe' and browser.item_table[1].url == catalog)
+    assert(browser.servers == s.ui.opds.servers and browser.servers == settings:readSetting('servers'))
+end)
 
 local ann = { key = 'ann', datetime = '2026-01-01 00:00:00', pos0 = '/body/a', pos1 = '/body/b', text = 'quote' }
 local bm = { key = 'bm', pos = '/body/c', note = 'bookmark' }
@@ -100,6 +157,27 @@ end
 local function noDeletes(p)
     assert(#(p.known_annotation_keys or {}) == 0 and #(p.known_bookmark_keys or {}) == 0, 'unsafe deletion baseline')
 end
+
+test('moved highlight and bookmark get local pages and order before dogear refresh', function()
+    disk[path].annotations = { { _spine_key = 'ann', page = '/old', pos0 = '/old', pos1 = '/end', drawer = 'lighten' } }
+    local s, ds = reader()
+    local pages, dogear = { [ann.pos0] = 9, [bm.pos] = 3, ['/old'] = 1 }
+    s.ui.annotation.updateAnnotations = function(self, update, sort)
+        if update then
+            for _, item in ipairs(self.annotations) do item.pageno = pages[item.page] end
+        end
+        if sort then table.sort(self.annotations, function(a, b) return a.pageno < b.pageno end) end
+    end
+    s.ui.bookmark = { setDogearVisibility = function() dogear = copy(s.ui.annotation.annotations) end }
+    s.httpRequest = snapshot
+    ds.fail = 'false'
+    assert(not s:syncCurrentDocument())
+    assert(not dogear and s.ui.annotation.annotations[1].page == '/old')
+    ds.fail = nil
+    assert(s:syncCurrentDocument())
+    assert(dogear and dogear[1].pageno == 3 and dogear[2].pageno == 9, 'dogear saw stale pages or order')
+    assert(disk[path].annotations[2].page == ann.pos0 and not disk[path].annotations_externally_modified)
+end)
 
 test('redownload restores instead of deleting; subsequent intentional removals sync', function()
     local s = reader()
@@ -112,6 +190,11 @@ test('redownload restores instead of deleting; subsequent intentional removals s
     s:seedDownloadedBookState(path, { partial_md5 = hash, latest_revision = 7 })
     noDeletes(posted)
     assert(#disk[path].annotations == 2)
+    assert(disk[path].annotations_externally_modified == true, 'KOReader will skip reindex on open')
+    disk[path].annotations_externally_modified = nil
+    s.httpRequest = function() return 200, { matched = true } end
+    assert(s:syncClosedBookAnnotations(path, hash))
+    assert(not disk[path].annotations_externally_modified, 'unchanged sidecar flagged')
     disk[path].annotations = {}
     s = reader()
     s.httpRequest = function(_, _, _, p)
@@ -130,6 +213,7 @@ for _, mode in ipairs({'false', 'throw', 'nil'}) do
         assert(not s:syncCurrentDocument(), 'open reported success')
         assert(#s.ui.annotation.annotations == 0, 'mutated live UI')
         assert(not s:syncClosedBookAnnotations(path, hash, ds), 'closed reported success')
+        assert(not ds:readSetting('annotations_externally_modified'))
         ds.fail = nil
         s.httpRequest = function(_, _, _, p) noDeletes(p); return snapshot() end
         assert(s:syncCurrentDocument())
@@ -293,6 +377,72 @@ for k, value in pairs({ username = 'bob', server_url = 'https://two' }) do
         assert(#s:readUnsentSessions() == 0, 'foreign sessions replayed')
     end)
 end
+
+test('short sessions wait for more reading; growth reuses the acknowledged ID', function()
+    local start, uploads = now-100, {}
+    local function upload()
+        local s = reader(true)
+        s.httpRequest = function(_, method, url, p)
+            assert(method == 'PUT' and url:match('/stats/sessions$') and #p.items == 1)
+            local item = p.items[1]
+            uploads[#uploads+1] = item
+            return 200, { accepted_session_ids = { item.session_id } }
+        end
+        assert(s:pushReadingSessions())
+    end
+    rows = { { hash, start, 6 } }
+    upload()
+    assert(#uploads == 0, 'premature upload of a short session')
+    rows[2] = { hash, start+10, 4 }
+    upload()
+    assert(#uploads == 1 and uploads[1].started_at == start and uploads[1].seconds == 10)
+    upload()
+    assert(#uploads == 1, 'unchanged checkpoint replayed')
+    rows[2][3] = 12
+    upload()
+    assert(#uploads == 2 and uploads[2].seconds == 18 and uploads[1].session_id == uploads[2].session_id)
+end)
+
+test('overlapping page timers count only active time and never exceed elapsed time', function()
+    rows = { { hash, now-100, 18 }, { hash, now-95, 15 }, { hash, now-75, 10 } }
+    local s = reader(true)
+    local item = s:readUnsentSessions()[1]
+    assert(item.seconds == 30 and item.ended_at - item.started_at == 35, 'overlapping timers counted twice')
+end)
+
+test('session payload has a stable device, safe distinct IDs and only specific acknowledgements stick', function()
+    disk[config_path].device_id = '  '
+    rows = { { hash, now-30, 10 }, { other, now-30, 20 } }
+    local s, id, device = reader(true)
+    s.httpRequest = function(_, _, _, p)
+        device = p.device_id
+        assert(device:match('%S'), 'empty device')
+        local first = p.items[1].session_id
+        id = p.items[2].session_id
+        assert(first ~= id and #id <= 64 and id:match('^[A-Za-z0-9_-]+$'), 'invalid or colliding IDs')
+        return 200, { accepted_session_ids = { first, first, 'unrelated' } }
+    end
+    local ok, count = s:pushReadingSessions()
+    assert(ok and count == 1)
+    s = reader(true)
+    local unsent = s:readUnsentSessions()
+    assert(s:getDeviceID() == device and #unsent == 1 and unsent[1].session_id == id)
+end)
+
+test('missing device identity prevents upload without acknowledging reading', function()
+    rows = { { hash, now-30, 15 } }
+    local s = reader(true)
+    s.getDeviceID = function() return '' end
+    assert(not s:pushReadingSessions()) -- unexpected HTTP fails the test
+    assert(#reader(true):readUnsentSessions() == 1)
+end)
+
+test('sessions split at the seven-day protocol limit without discarding the tail', function()
+    local week = 7*86400
+    rows = { { hash, now-week-20, week }, { hash, now-20, 20 } }
+    local items = reader(true):readUnsentSessions()
+    assert(#items == 2 and items[1].seconds == week and items[2].seconds == 20)
+end)
 
 local book = { id = 'test', partial_md5 = other, file_name = 'Test.epub', size_bytes = 100 }
 test('same filename, different edition; subsequent lookup by verified digest', function()

@@ -67,16 +67,7 @@ func NewHandler(
 func (h *Handler) Routes() chi.Router {
 	r := chi.NewRouter()
 	h.MountRoot(r)
-	r.Group(func(r chi.Router) {
-		r.Use(h.requireKOSyncAuth)
-		r.Get("/api/v1/clippings/{document}", h.handleGetClippings)
-		r.Put("/api/v1/clippings/{document}", h.handlePutClippings)
-		r.Get("/api/v1/bookmarks/{document}", h.handleGetBookmarks)
-		r.Put("/api/v1/bookmarks/{document}", h.handlePutBookmarks)
-		r.Put("/api/v1/stats/sessions", h.handlePutSessions)
-		r.Post("/api/v1/koreader/sync/batch", h.handleKOReaderSyncBatch)
-		r.Post("/api/v1/koreader/sync/{document}", h.handleKOReaderSync)
-	})
+	r.Route("/api/v1", h.MountAPIV1)
 	return r
 }
 
@@ -96,11 +87,15 @@ func (h *Handler) MountRoot(r chi.Router) {
 func (h *Handler) MountAPIV1(r chi.Router) {
 	r.Group(func(r chi.Router) {
 		r.Use(h.requireKOSyncAuth)
+		r.Put("/progress/batch", h.handlePutProgressBatch)
+		r.Get("/progress/changes", h.handleGetProgressChanges)
 		r.Get("/clippings/{document}", h.handleGetClippings)
 		r.Put("/clippings/{document}", h.handlePutClippings)
 		r.Get("/bookmarks/{document}", h.handleGetBookmarks)
 		r.Put("/bookmarks/{document}", h.handlePutBookmarks)
 		r.Put("/stats/sessions", h.handlePutSessions)
+		r.Post("/stats/koreader", h.handleKOReaderStats)
+		h.mountCounters(r)
 
 		r.Post("/koreader/sync/batch", h.handleKOReaderSyncBatch)
 		r.Post("/koreader/sync/{document}", h.handleKOReaderSync)
@@ -144,18 +139,38 @@ func (h *Handler) handleAuth(w http.ResponseWriter, _ *http.Request) {
 type putProgressRequest struct {
 	Document   string          `json:"document"`
 	Progress   string          `json:"progress"`
-	Percentage float64         `json:"percentage"`
+	Percentage *float64        `json:"percentage"`
 	Device     string          `json:"device"`
 	DeviceID   string          `json:"device_id"`
 	Timestamp  int64           `json:"timestamp,omitempty"`
 	Position   json.RawMessage `json:"position,omitempty"`
 	Metadata   json.RawMessage `json:"metadata,omitempty"`
+
+	position *RichPosition
+	hint     *DocumentHint
+}
+
+func (req *putProgressRequest) prepare() {
+	req.position = ParsePositionBytes(req.Position)
+	req.hint = HintFromMetadataBytes(req.Metadata)
+	if strings.TrimSpace(req.Progress) == "" {
+		// A usable XPath may also accompany an incomplete rich position.
+		if req.position != nil && req.position.XPath != "" {
+			req.Progress = req.position.XPath
+		} else if xp := ExtractPositionXPath(req.Position); xp != "" {
+			req.Progress = xp
+		}
+	}
+}
+
+type progressReceipt struct {
+	Document  string `json:"document"`
+	Timestamp int64  `json:"timestamp"`
 }
 
 type putProgressResponse struct {
-	Document  string `json:"document"`
-	Timestamp int64  `json:"timestamp"`
-	Accepted  bool   `json:"accepted"`
+	progressReceipt
+	Accepted bool `json:"accepted"`
 }
 
 type getProgressResponse struct {
@@ -186,18 +201,28 @@ func (h *Handler) handlePutProgress(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	position := ParsePositionBytes(req.Position)
-	hint := HintFromMetadataBytes(req.Metadata)
-
-	// Use position.xpath when progress is empty.
-	if strings.TrimSpace(req.Progress) == "" {
-		if position != nil && position.XPath != "" {
-			req.Progress = position.XPath
-		} else if xp := ExtractPositionXPath(req.Position); xp != "" {
-			req.Progress = xp
-		}
+	// Legacy single PUTs treat an omitted percentage as zero.
+	if req.Percentage == nil {
+		req.Percentage = new(float64)
 	}
+	req.prepare()
+	results, err := h.writeProgress(r.Context(), user, []putProgressRequest{req})
+	if err != nil {
+		h.log.Error("apply kosync progress", "error", err, "document", req.Document, "user_id", user.ID)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+		return
+	}
+	writeJSON(w, http.StatusOK, results[0])
+}
 
+func (h *Handler) applyProgress(
+	ctx context.Context,
+	tx pgx.Tx,
+	userID uuid.UUID,
+	bookID *uuid.UUID,
+	req putProgressRequest,
+) (ProgressDecision, error) {
+	position := req.position
 	var posJSON []byte
 	if position != nil {
 		if b, err := json.Marshal(position); err == nil {
@@ -205,22 +230,11 @@ func (h *Handler) handlePutProgress(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	ctx := r.Context()
-	tx, bookID, found, err := h.beginDocumentWrite(ctx, req.Document)
-	if err != nil {
-		h.log.Error("resolve kosync document hash", "error", err, "document", req.Document)
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
-		return
-	}
-
-	defer tx.Rollback(ctx) //nolint:errcheck
-
+	var err error
 	var decision ProgressDecision
 	var canon *epub.CanonicalPosition
-	var eventBookID *uuid.UUID
-	if found {
-		eventBookID = &bookID
-		if dom := h.loadBookDOM(ctx, tx, bookID); dom != nil {
+	if bookID != nil {
+		if dom := h.loadBookDOM(ctx, tx, *bookID); dom != nil {
 			if strings.TrimSpace(req.Progress) != "" {
 				canon = epub.ResolveXPointerPosition(dom, req.Progress)
 			}
@@ -239,34 +253,18 @@ func (h *Handler) handlePutProgress(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		decision, err = applyBookProgress(ctx, tx, user.ID, bookID, req, canon, posJSON)
+		decision, err = applyBookProgress(ctx, tx, userID, *bookID, req, canon, posJSON)
 	} else {
-		decision, err = applyUnlinkedProgress(ctx, tx, user.ID, req, posJSON, hint)
+		decision, err = applyUnlinkedProgress(ctx, tx, userID, req, posJSON, req.hint)
 	}
 
 	if err == nil && !decision.NoOp {
-		err = insertProgressEvent(ctx, tx, user.ID, eventBookID, req, decision)
+		err = insertProgressEvent(ctx, tx, userID, bookID, req, decision)
 	}
-	if err == nil {
-		err = tx.Commit(ctx)
+	if decision.TriggerHardcover && canon != nil && canon.TruePercentage > 0 {
+		decision.Percentage = ClampPercentage(canon.TruePercentage)
 	}
-	if err != nil {
-		h.log.Error("apply kosync progress", "error", err, "document", req.Document, "user_id", user.ID)
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
-		return
-	}
-	if found && decision.TriggerHardcover && h.onProgressUpdated != nil {
-		hookPct := decision.Percentage
-		if canon != nil && canon.TruePercentage > 0 {
-			hookPct = ClampPercentage(canon.TruePercentage)
-		}
-		h.onProgressUpdated(ctx, user, bookID, hookPct)
-	}
-	writeJSON(w, http.StatusOK, putProgressResponse{
-		Document:  req.Document,
-		Timestamp: decision.Timestamp.Unix(),
-		Accepted:  decision.Accepted,
-	})
+	return decision, err
 }
 
 func (h *Handler) handleGetProgress(w http.ResponseWriter, r *http.Request) {
@@ -338,7 +336,7 @@ func (h *Handler) handleGetProgress(w http.ResponseWriter, r *http.Request) {
 		`SELECT percentage, progress_locator, device, device_id, updated_at, position_json
 		 FROM unlinked_kosync_progress
 		 WHERE user_id = ? AND LOWER(document_hash) = LOWER(?)
-		 ORDER BY updated_at DESC
+		 ORDER BY updated_at DESC, document_hash
 		 LIMIT 1`,
 		user.ID, doc,
 	).ToPgsql()
@@ -482,7 +480,7 @@ func applyBookProgress(
 		return ProgressDecision{}, err
 	}
 
-	decision := EvaluateProgressWithTimestamp(existing, req.Percentage, req.Progress, canon, len(posJSON) > 0, req.Timestamp, time.Now())
+	decision := EvaluateProgressWithTimestamp(existing, *req.Percentage, req.Progress, canon, len(posJSON) > 0, req.Timestamp, time.Now())
 
 	if decision.NoOp {
 		return decision, nil
@@ -572,7 +570,7 @@ func applyUnlinkedProgress(
 		`SELECT percentage, progress_locator, updated_at, document_hash
 		 FROM unlinked_kosync_progress
 		 WHERE user_id = ? AND LOWER(document_hash) = LOWER(?)
-		 ORDER BY updated_at DESC LIMIT 1
+		 ORDER BY updated_at DESC, document_hash LIMIT 1
 		 FOR UPDATE`,
 		userID, req.Document,
 	).ToPgsql()
@@ -589,7 +587,7 @@ func applyUnlinkedProgress(
 		return ProgressDecision{}, err
 	}
 
-	decision := EvaluateProgressWithTimestamp(existing, req.Percentage, req.Progress, nil, len(posJSON) > 0, req.Timestamp, time.Now())
+	decision := EvaluateProgressWithTimestamp(existing, *req.Percentage, req.Progress, nil, len(posJSON) > 0, req.Timestamp, time.Now())
 
 	if decision.NoOp {
 		return decision, nil
@@ -645,7 +643,7 @@ func insertProgressEvent(
 	evQ, evArgs, err := bqb.New(
 		`INSERT INTO progress_events (user_id, book_id, document_hash, device, device_id, percentage, progress_locator, accepted, reject_reason)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		userID, db.NullUUID(bookID), req.Document, req.Device, req.DeviceID, ClampPercentage(req.Percentage), req.Progress, decision.Accepted, decision.RejectReason,
+		userID, db.NullUUID(bookID), req.Document, req.Device, req.DeviceID, ClampPercentage(*req.Percentage), req.Progress, decision.Accepted, decision.RejectReason,
 	).ToPgsql()
 	if err != nil {
 		return err

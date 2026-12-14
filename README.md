@@ -65,6 +65,8 @@ CREATE DATABASE spine OWNER spine;
 | `SPINE_COVERS_DIR` | `/data/covers` | No | Extracted/downloaded cover storage directory. |
 | `SPINE_CACHE_DIR` | `/data/cache` | No | Picco variant cache and upload/archive staging directory. |
 
+**Upgrading Spine:** Stop all old instances and back up PostgreSQL and your library before starting the new version. Spine runs migrations at startup. Reading sessions now use `(user_id, device_id, session_id)` as their unique key. Do not run older versions against the migrated database.
+
 **Upgrading from a URL `search_path`:** If you used `search_path` in `SPINE_DATABASE_URL` to select your library, set `SPINE_DATABASE_SCHEMA` to the existing schema name (exact case, e.g. `SpineBooks`) and remove `search_path` from the URL before restarting. With the default `public`, Spine stops before migrations if the URL would select Spine tables in another schema. Empty or unrelated paths still use `public`. To switch to `public` intentionally, remove `search_path` and leave the schema set to `public`. This does not move your data.
 
 **First admin:** Leave `SPINE_AUTH_BOOTSTRAP_USERNAME` and `SPINE_AUTH_BOOTSTRAP_PASSWORD` unset or empty for first-run setup in the web UI. Complete setup before exposing Spine to other users. Both example files contain placeholder bootstrap credentials; remove them before starting. To opt in to automatic setup, set both values with a unique, strong password. Spine uses them for the initial admin and KOSync login only when no users exist. Remove the variables afterward; changing them does not reset an existing password.
@@ -102,18 +104,23 @@ If Spine and qBittorrent mount the exact same path (e.g., `/mnt/user/downloads:/
 
 ### 5. Connecting KOReader & CrossPoint (Kobo / BOOX Picco)
 
-After completing first-run setup in the Spine web UI, open **Settings** to copy your personal device URLs and set your KOSync credentials:
+In Spine, open **Settings → Devices & sync**. Copy your personal catalog URLs and **Sync Username**, and set a **Device sync password (KOSync)**. Use these credentials on each reader. Keep the tokenized catalog URLs private.
 
-- **KOReader (Kobo / standard e-readers):**
-  - **OPDS Catalog**: Add your **Standard OPDS URL** (`https://books.example.com/opds/t/<your-token>`). No password prompt is needed because the token is embedded in the URL.
-  - **Progress Sync (KOSync)**: Under *Tools → Progress sync → Custom sync server*, set:
-    - **Server URL**: `https://books.example.com/kosync`
-    - **Username / Password**: Your KOSync username & password from Spine **Settings** (KOReader hashes the password with MD5 automatically).
-    - **Document matching method**: `Binary` (partial MD5) — recommended so Spine matches both standard and Picco variants seamlessly.
-- **CrossPoint / BOOX Picco (low-RAM / grayscale e-ink devices):**
-  - **OPDS Catalog**: Add your **Picco OPDS URL** (`https://books.example.com/opds/t/<your-token>/picco`). Downloads automatically serve the Picco-optimized EPUB (downscaled grayscale/JPEG images with **byte-identical XHTML chapters**, so KOReader/CrossPoint XPointers remain 100% compatible with the standard EPUB!).
-  - **Progress Sync (KOSync)**: Point CrossPoint to the exact same `https://books.example.com/kosync` URL and credentials. Spine records both the standard and Picco partial MD5 hashes under the same book, so reading progress syncs seamlessly between your Kobo and BOOX Picco.
-- **Sideloaded books**: If you open a sideloaded EPUB whose hash Spine hasn't seen yet, Spine captures its KOSync progress under **Settings → Unlinked KOSync** so you can link it to a catalog book with one click.
+#### CrossPoint / BOOX Picco
+
+1. Open **Settings → Connectivity → CrossPoint Sync**. Paste the **CrossPoint Sync Server URL** (`https://books.example.com`) into **Sync Server URL**. Existing `https://books.example.com/kosync` setups also work. Set **Server Type** to **CrossPoint** or **Other**. Plain **KOSync** omits CrossPoint extensions. Set **Document Matching** to **Binary** (partial MD5), enter your credentials and select **Authenticate**, not **Sign Up**.
+2. Enable **Sync Clippings**. Open a book and select **Sync Progress** in the reader menu. On supported firmware this also syncs bookmarks and uploads reading sessions. Rich positions are sent when available.
+3. Under **Settings → Connectivity → OPDS**, add `https://books.example.com/opds/t/<your-token>/picco`. Where available, choose **Filename format → Server Filename** to keep Spine’s Picco aliases (up to 100 bytes before `.epub`). Picco book lists show up to 10 books per page. Use the next/previous arrows to browse.
+
+#### KOReader
+
+- **Bundled [Spine Sync 0.4.6](koplugin/spine.koplugin/README.md)** syncs progress, highlights, bookmarks and reading sessions. Download `spine.koplugin.zip` from **Devices & sync**, unzip it into `koreader/plugins/` and restart KOReader. In **Tools → Spine Sync**, use **Configure Spine account** if needed (server `https://books.example.com`, without `/kosync`), then **Test connection**. The plugin registers the bundled OPDS URL as **Spine**. Use **Add/update Spine OPDS catalog** to refresh it and **Check for plugin update** for over-the-air (OTA) updates from your Spine server.
+- **Native progress sync** needs no extra plugin. Set **Tools → Progress sync → Custom sync server** to `https://books.example.com/kosync`, log in and choose **Binary** matching. Add `https://books.example.com/opds/t/<your-token>` manually in OPDS.
+- **Optional CrossPoint companion for KOReader** is separate from Spine Sync. It can upload clippings, bookmarks, page history and explicit Finished marks to Spine. Highlights without location data are stored as text only.
+
+To avoid double reporting, turn off native progress sync when using Spine Sync and don’t upload the same reading sessions through both plugins.
+
+Spine links standard and Picco hashes to the same book and keeps old file and filename hashes for existing downloads. Reading positions can vary by edition and layout. For unmatched books, link the synced progress under **Settings → Unlinked sideload progress**.
 
 ## Configuration
 

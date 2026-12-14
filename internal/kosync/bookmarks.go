@@ -61,26 +61,17 @@ func (h *Handler) handleGetBookmarks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var q *bqb.Query
+	q := bqb.New(`SELECT `+bookmarkSelectCols+` FROM bookmarks WHERE user_id = ? AND revision > ?`, user.ID, pq.Cursor)
 	if found {
-		q = bqb.New(
-			`SELECT `+bookmarkSelectCols+`
-			 FROM bookmarks
-			 WHERE user_id = ? AND book_id = ? AND revision > ?
-			 ORDER BY revision ASC
-			 LIMIT ?`,
-			user.ID, bookID, pq.Cursor, pq.Limit+1,
-		)
+		q.Space(`AND book_id = ?`, bookID)
 	} else {
-		q = bqb.New(
-			`SELECT `+bookmarkSelectCols+`
-			 FROM bookmarks
-			 WHERE user_id = ? AND LOWER(document_hash) = LOWER(?) AND revision > ?
-			 ORDER BY revision ASC
-			 LIMIT ?`,
-			user.ID, doc, pq.Cursor, pq.Limit+1,
-		)
+		q.Space(`AND LOWER(document_hash) = LOWER(?)`, doc)
 	}
+	if r.URL.Query().Get("format") == "reader" {
+		// Firmware stores bookmark IDs as uint64, unlike the companion.
+		q.Space(`AND bookmark_id NOT LIKE 'ko-%'`)
+	}
+	q.Space(`ORDER BY revision ASC LIMIT ?`, pq.Limit+1)
 
 	sqlStr, args, err := q.ToPgsql()
 	if err != nil {
@@ -245,7 +236,20 @@ func (h *Handler) handlePutBookmarks(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
+		if existing != nil {
+			if !item.voSet {
+				item.VO = existing.VO
+			}
+			if !item.nameSet {
+				item.Name = existing.Name
+			}
+		}
 		title := BookmarkTitleFor(item.Name, item.Summary)
+		// A native KOReader title can be longer than its firmware label.
+		// Only replace it on a label edit, not a layout update or echo.
+		if existing != nil && item.Name != "" && item.Name == existing.Name {
+			title = existing.Title
+		}
 		if existing != nil &&
 			existing.Title == title &&
 			existing.XPath == item.XPath &&

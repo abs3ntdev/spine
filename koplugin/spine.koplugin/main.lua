@@ -105,9 +105,11 @@ if not ok_md5 then
     md5_mod = nil
 end
 
-local PLUGIN_VERSION = "0.4.5"
+local PLUGIN_VERSION = "0.4.6"
 local PLUGIN_SOURCE_PATH = debug and debug.getinfo and debug.getinfo(1, "S") and debug.getinfo(1, "S").source or ""
 local SESSION_GAP_SECONDS = 300 -- 5 minutes between consecutive page turns
+local MIN_SESSION_SECONDS = 10
+local MAX_SESSION_SPAN = 7 * 86400
 local MAX_SESSIONS_PER_BATCH = 20
 local MAX_SENT_SESSION_ENTRIES = 5000
 local SESSION_LOOKBACK_DAYS = 90
@@ -1046,14 +1048,18 @@ function SpineSync:getDeviceModel()
     return "KOReader"
 end
 
+local function validDeviceID(id)
+    return trim(id) ~= "" and #id <= 128
+end
+
 function SpineSync:getDeviceID()
     local local_id = self.settings and self.settings:readSetting("device_id")
-    if type(local_id) == "string" and local_id ~= "" then
+    if validDeviceID(local_id) then
         return local_id
     end
     if G_reader_settings and type(G_reader_settings.readSetting) == "function" then
         local global_id = G_reader_settings:readSetting("device_id")
-        if type(global_id) == "string" and global_id ~= "" then
+        if validDeviceID(global_id) then
             if self.settings then
                 self.settings:saveSetting("device_id", global_id)
                 self.settings:flush()
@@ -1071,9 +1077,45 @@ function SpineSync:getDeviceID()
     return device_id
 end
 
--- Auto-registers or updates the "Spine" OPDS catalog in KOReader's settings.
--- Never touches KOReader's built-in kosync settings.
-function SpineSync:registerOpdsCatalog(force)
+-- Restore live settings on failure so an unrelated flush can't commit a retry.
+-- DocSettings returns a directory; for a void LuaSettings flush check the file.
+local function persistSettings(ds, changes, verify)
+    local previous = {}
+    for k in pairs(changes) do previous[k] = ds:readSetting(k) end
+    local ok, saved = pcall(function()
+        for k, v in pairs(changes) do
+            if ds:saveSetting(k, v) == false then return false end
+        end
+        local result = ds:flush()
+        if result == nil and verify then return verify() end
+        return result
+    end)
+    if ok and saved then return true end
+    for k in pairs(changes) do
+        if previous[k] == nil and ds.delSetting then
+            ds:delSetting(k)
+        else
+            ds:saveSetting(k, previous[k])
+        end
+    end
+    return false
+end
+
+-- Mirror plugins/opds.koplugin/main.lua only for first run before the OPDS
+-- module is available. An explicit empty list means the user removed them.
+local function defaultOpdsServers()
+    return {
+        { title = "Project Gutenberg", url = "https://m.gutenberg.org/ebooks.opds/?format=opds" },
+        { title = "Standard Ebooks", url = "https://standardebooks.org/feeds/opds" },
+        { title = "ManyBooks", url = "http://manybooks.net/opds/index.php" },
+        { title = "Internet Archive", url = "https://bookserver.archive.org/" },
+        { title = "Fireside Folio", url = "https://firesidefolio.com/opds/catalog/v2" },
+        { title = "textos.info (Spanish)", url = "https://www.textos.info/catalogo.atom" },
+        { title = "Gallica (French)", url = "https://gallica.bnf.fr/opds" },
+    }
+end
+
+local function registerCatalog(self, force)
     local opds_url = self:getOpdsURL()
     if opds_url == "" and force then
         local srv = self:getServerURL()
@@ -1085,52 +1127,66 @@ function SpineSync:registerOpdsCatalog(force)
         return false, "no_opds_url"
     end
 
-    if not force and self.settings then
-        local last_registered = trim(self.settings:readSetting("opds_registered_url") or "")
-        if last_registered == opds_url then
-            return false, "already_registered"
-        end
-    end
+    local dir = DataStorage:getSettingsDir()
+    local path = dir .. "/opds.lua"
+    local opds = self.ui and self.ui.opds
+    if opds and opds.loadSettings then opds:loadSettings() end
+    local settings = opds and opds.settings or LuaSettings:open(path)
+    local servers = opds and opds.servers or settings:readSetting("servers")
+    if servers == nil then servers = opds and opds.default_servers or defaultOpdsServers() end
+    if type(servers) ~= "table" then return false, "invalid_servers" end
 
-    if not G_reader_settings
-        or type(G_reader_settings.readSetting) ~= "function"
-        or type(G_reader_settings.saveSetting) ~= "function"
-    then
-        return false, "no_reader_settings"
-    end
-
-    local servers = G_reader_settings:readSetting("opds_servers")
-    if type(servers) ~= "table" then
-        servers = {}
-    end
-
-    local updated = false
-    for _, entry in ipairs(servers) do
-        if type(entry) == "table" and entry.title == "Spine" then
-            entry.url = opds_url
-            updated = true
+    local index
+    for i, entry in ipairs(servers) do
+        if entry.title == "Spine" then
+            index = i
             break
         end
     end
-    if not updated then
-        table.insert(servers, {
-            title = "Spine",
-            url = opds_url,
-        })
+    if not force and index and servers[index].url == opds_url
+        and self.settings:readSetting("opds_registered_url") == opds_url then
+        return false, "already_registered"
     end
 
-    G_reader_settings:saveSetting("opds_servers", servers)
-    if type(G_reader_settings.flush) == "function" then
-        pcall(G_reader_settings.flush, G_reader_settings)
+    -- Don't mutate the shared default list or publish a failed write to the browser.
+    local staged = {}
+    for i, entry in ipairs(servers) do
+        staged[i] = {}
+        for k, v in pairs(entry) do staged[i][k] = v end
     end
+    local slot = index or #staged + 1
+    staged[slot] = staged[slot] or { title = "Spine" }
+    staged[slot].url = opds_url
+    if not persistSettings(settings, { servers = staged }, function()
+        local saved = LuaSettings:open(path):readSetting("servers")
+        return saved and saved[slot] and saved[slot].title == "Spine" and saved[slot].url == opds_url
+    end) then return false, "opds_save_failed" end
 
-    if self.settings then
-        self.settings:saveSetting("opds_url", opds_url)
-        self.settings:saveSetting("opds_registered_url", opds_url)
-        self.settings:flush()
+    if opds then
+        opds.servers = staged
+        local browser = opds.opds_browser
+        if browser then
+            browser.servers = staged
+            if browser.paths and #browser.paths == 0 and browser.genItemTableFromRoot and browser.switchItemTable then
+                browser:switchItemTable(nil, browser:genItemTableFromRoot(), -1)
+            end
+        end
     end
+    local changes = { opds_url = opds_url, opds_registered_url = opds_url }
+    if not persistSettings(self.settings, changes, function()
+        local saved = LuaSettings:open(dir .. "/spine_sync.lua")
+        return saved:readSetting("opds_registered_url") == opds_url and saved:readSetting("opds_url") == opds_url
+    end) then return false, "marker_save_failed" end
+    return true, index and "updated" or "added"
+end
 
-    return true, updated and "updated" or "added"
+function SpineSync:registerOpdsCatalog(force)
+    local ok, registered, status = pcall(registerCatalog, self, force)
+    if not ok then
+        logger.warn("SpineSync: could not access OPDS settings:", registered)
+        return false, "opds_settings_error"
+    end
+    return registered, status
 end
 
 function SpineSync:manualRegisterOpdsCatalog()
@@ -1943,26 +1999,6 @@ function SpineSync:ownsSidecar(ds, hash)
     return true
 end
 
--- DocSettings:flush returns the sidecar directory on success. Restore the
--- live settings on failure so a later unrelated flush can't commit a retry.
-local function persistSidecar(ds, changes)
-    local previous = {}
-    for k in pairs(changes) do previous[k] = ds:readSetting(k) end
-    local ok, saved = pcall(function()
-        for k, v in pairs(changes) do ds:saveSetting(k, v) end
-        return ds:flush()
-    end)
-    if ok and saved then return true end
-    for k in pairs(changes) do
-        if previous[k] == nil and ds.delSetting then
-            ds:delSetting(k)
-        else
-            ds:saveSetting(k, previous[k])
-        end
-    end
-    return false
-end
-
 function SpineSync:getProgressTimestamp(doc_hash)
     local saved = self:getProgressState(doc_hash)
     return math.max(saved.timestamp, saved.dirty and saved.last_page_turn_ts or 0,
@@ -2325,7 +2361,7 @@ function SpineSync:pullCurrentProgress(opts)
         elseif synced_prog:match("^[/#]") then
             changes.last_xpointer = synced_prog
         end
-        if not persistSidecar(ds, changes) then return false end
+        if not persistSettings(ds, changes) then return false end
         self:saveProgressState(doc_hash, remote_ts, synced_prog, synced_pct)
         self._last_observed_by_doc[doc_hash] = {
             progress = synced_prog,
@@ -2605,7 +2641,7 @@ function SpineSync:applyRemoteChanges(annotations, resp)
                 end
                 entry.pos0 = remote.pos0
                 entry.pos1 = remote.pos1
-                entry.page = entry.page or remote.pos0
+                entry.page = remote.pos0
                 entry.text = mergeText(entry.text, remote.text, 4096) or ""
                 entry.note = mergeText(entry.note, remote.note, 5000)
                 entry.color = (type(remote.color) == "string" and remote.color ~= "")
@@ -2751,7 +2787,23 @@ function SpineSync:syncAnnotations(doc_hash, ds, annotations, opts, active)
         annotation_keys = ann_keys, bookmark_keys = bm_keys,
         revision = tonumber(resp.latest_revision) or opts.revision or doc_state.revision,
     }
-    if not persistSidecar(ds, { annotations = changed and staged or annotations, spine_sync = marker }) then
+    local changes = { annotations = changed and staged or annotations, spine_sync = marker }
+    if changed then
+        local reader = active and self.ui.annotation
+        if reader and type(reader.updateAnnotations) == "function" then
+            -- ReaderAnnotation updates self.annotations in place. Compute local
+            -- pages and order on the staged copy before publishing either one.
+            local pending = setmetatable({ annotations = staged }, { __index = reader })
+            local ok, update_err = pcall(reader.updateAnnotations, pending, true, true)
+            if not ok then
+                logger.warn("SpineSync: could not update annotations:", update_err)
+                return false, "Could not update annotations"
+            end
+        else
+            changes.annotations_externally_modified = true
+        end
+    end
+    if not persistSettings(ds, changes) then
         return false, "Could not save annotations"
     end
     if active and changed then self:refreshLocalAnnotations(staged, not opts.closing) end
@@ -2845,7 +2897,7 @@ function SpineSync:applyClosedProgress(ds, hash, remote, seeding)
     if not xp and not (seeding and pct and pct > 0) then return false end
     if pct and isRegressionGuardTriggered(local_pct, pct) then return false end
     local marker = ds:readSetting("spine_sync") or { scope = self.scope, document = hash }
-    if not persistSidecar(ds, { spine_sync = marker, last_xpointer = xp, percent_finished = pct }) then
+    if not persistSettings(ds, { spine_sync = marker, last_xpointer = xp, percent_finished = pct }) then
         logger.warn("SpineSync: could not save closed book progress:", hash)
         return false
     end
@@ -4826,7 +4878,7 @@ function SpineSync:saveSentSessionsMap(sent)
     self.state:flush()
 end
 
-function SpineSync:readUnsentSessions()
+function SpineSync:readUnsentSessions(device_id)
     local db_path = DataStorage:getSettingsDir() .. "/statistics.sqlite3"
     local f = io.open(db_path, "r")
     if not f then
@@ -4852,6 +4904,7 @@ function SpineSync:readUnsentSessions()
     local cutoff_ts = math.floor(os.time() - SESSION_LOOKBACK_DAYS * 86400)
     cutoff_ts = math.max(cutoff_ts, tonumber(self.state:readSetting("session_start")) or 0)
 
+    local latest_end = os.time() + 86400 -- reject corrupt timers beyond CrossPoint's clock tolerance
     local sessions = {}
     local ok_query, query_err = pcall(function()
         local sql = string.format([[
@@ -4872,7 +4925,9 @@ function SpineSync:readUnsentSessions()
 
         local cur = nil
         local function flushCurrent()
-            if cur and cur.seconds > 0 then
+            -- Re-read short sessions from statistics on the next sync. Never
+            -- acknowledge them before subsequent page turns can bring them to 10s.
+            if cur and cur.seconds >= MIN_SESSION_SECONDS then
                 table.insert(sessions, cur)
             end
             cur = nil
@@ -4888,22 +4943,22 @@ function SpineSync:readUnsentSessions()
                 local start_ts = math.floor(tonumber(row[2]) or 0)
                 local dur = math.floor(tonumber(row[3]) or 0)
 
-                if #raw_md5 == 32 and raw_md5:match("^[0-9a-fA-F]+$") and start_ts >= cutoff_ts and dur > 0 then
+                local row_end = start_ts + dur
+                if #raw_md5 == 32 and raw_md5:match("^[0-9a-fA-F]+$") and start_ts >= cutoff_ts
+                    and dur > 0 and row_end <= latest_end then
                     local doc_md5 = raw_md5:lower()
-                    local row_end = start_ts + dur
-                    if cur and cur.document == doc_md5 and (start_ts - cur.ended_at) <= SESSION_GAP_SECONDS then
-                        cur.seconds = cur.seconds + dur
-                        if row_end > cur.ended_at then
-                            cur.ended_at = row_end
+                    while start_ts < row_end do
+                        if cur and (cur.document ~= doc_md5 or start_ts - cur.ended_at > SESSION_GAP_SECONDS
+                            or start_ts >= cur.started_at + MAX_SESSION_SPAN) then
+                            flushCurrent()
                         end
-                    else
-                        flushCurrent()
-                        cur = {
-                            document = doc_md5,
-                            started_at = start_ts,
-                            ended_at = row_end,
-                            seconds = dur,
-                        }
+                        cur = cur or { document = doc_md5, started_at = start_ts, ended_at = start_ts, seconds = 0 }
+                        -- Rows are ordered by start. Count only the uncovered part
+                        -- of each interval, excluding gaps and overlapping timers.
+                        local stop = math.min(row_end, cur.started_at + MAX_SESSION_SPAN)
+                        cur.seconds = cur.seconds + math.max(0, stop - math.max(start_ts, cur.ended_at))
+                        cur.ended_at = math.max(cur.ended_at, stop)
+                        start_ts = stop
                     end
                 end
             end
@@ -4923,14 +4978,17 @@ function SpineSync:readUnsentSessions()
         return {}
     end
 
-    local device_id = self:getDeviceID()
+    device_id = device_id or self:getDeviceID()
     local sent = self:getSentSessionsMap()
     local recheck_cutoff = math.floor(os.time() - LEGACY_SENT_SESSION_RECHECK_SECONDS)
     local unsent = {}
 
     for unused, s in ipairs(sessions) do
-        local prefix = md5Hex(device_id .. "|" .. s.document):sub(1, 12)
-        local sid = string.format("ko-%s-%d", prefix, s.started_at)
+        -- Keep existing checkpoint IDs. If the digest provider is unavailable
+        -- or malformed, the validated book hash is also safe within a device.
+        local ok, digest = pcall(md5Hex, device_id .. "|" .. s.document)
+        if not ok or #digest ~= 32 or not digest:match("^%x+$") then digest = s.document end
+        local sid = string.format("ko-%s-%d", digest:sub(1, 12), s.started_at)
         if shouldUploadSession(sent[sid], s, recheck_cutoff) then
             table.insert(unsent, {
                 session_id = sid,
@@ -4952,13 +5010,14 @@ end
 
 function SpineSync:pushReadingSessions(opts)
     opts = opts or {}
-    local unsent = self:readUnsentSessions()
+    local device_id = self:getDeviceID()
+    if not validDeviceID(device_id) then return false, "Missing or invalid device ID" end
+    local unsent = self:readUnsentSessions(device_id)
     if #unsent == 0 then
         return true, 0
     end
 
     local sent = self:getSentSessionsMap()
-    local device_id = self:getDeviceID()
     local url = self:getServerURL() .. "/api/v1/stats/sessions"
     local max_batches = opts.max_batches or 5
     local total_accepted = 0
@@ -4996,8 +5055,9 @@ function SpineSync:pushReadingSessions(opts)
         if type(accepted) == "table" then
             local any_saved = false
             for unused, sid in ipairs(accepted) do
-                if type(sid) == "string" and sid ~= "" then
-                    sent[sid] = seconds_by_sid[sid] or true
+                if seconds_by_sid[sid] then
+                    sent[sid] = seconds_by_sid[sid]
+                    seconds_by_sid[sid] = nil
                     total_accepted = total_accepted + 1
                     any_saved = true
                 end

@@ -1102,6 +1102,10 @@ func (s *Server) handleLinkUnlinkedKOSync(w http.ResponseWriter, r *http.Request
 		`UPDATE bookmarks SET book_id = ?, revision = nextval('sync_revision_seq'), updated_at = NOW()
 		 WHERE user_id = ? AND LOWER(document_hash) = LOWER(?) AND book_id IS NULL`,
 		`UPDATE reading_sessions SET book_id = ? WHERE user_id = ? AND LOWER(document_hash) = LOWER(?) AND book_id IS NULL`,
+		`UPDATE stats_counter_snapshots SET book_id = ?
+		 WHERE user_id = ? AND LOWER(document_hash) = LOWER(?) AND book_id IS NULL`,
+		`UPDATE stats_counter_days SET book_id = ?
+		 WHERE user_id = ? AND LOWER(document_hash) = LOWER(?) AND book_id IS NULL`,
 	}
 	for _, stmt := range backfillQueries {
 		bfQ, bfArgs, qErr := bqb.New(stmt, book.ID, user.ID, hash).ToPgsql()
