@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"mime/multipart"
 	"net/http"
 	"net/http/cookiejar"
+	"net/textproto"
 	"strings"
 	"sync"
 	"time"
@@ -135,29 +137,13 @@ func (q *QBitClient) AddTorrentFile(ctx context.Context, filename string, data [
 	if fname == "" {
 		fname = "release.torrent"
 	}
-	cat := strings.TrimSpace(category)
-	if cat == "" {
-		cat = strings.TrimSpace(q.cfg.Category)
-	}
-	t := strings.TrimSpace(tag)
 
-	form := map[string]string{}
-	if cat != "" {
-		form["category"] = cat
-	}
-	if t != "" {
-		form["tags"] = t
-	}
-
-	resp, err := q.doAuth(ctx, func() (*resty.Response, error) {
-		req := q.http.R().
-			SetContext(ctx).
-			SetMultipartField("torrents", fname, "application/x-bittorrent", bytes.NewReader(data))
-		if len(form) > 0 {
-			req.SetMultipartFormData(form)
-		}
-		return q.submit(req)
-	})
+	resp, err := q.addMultipart(
+		ctx,
+		q.addFields(category, tag),
+		fname,
+		data,
+	)
 	if err != nil {
 		return fmt.Errorf("qbittorrent add torrent file: %w", err)
 	}
@@ -180,28 +166,14 @@ func (q *QBitClient) AddURL(ctx context.Context, downloadURL, category, tag stri
 		return errors.New("download URL is empty")
 	}
 
-	cat := strings.TrimSpace(category)
-	if cat == "" {
-		cat = strings.TrimSpace(q.cfg.Category)
-	}
-	t := strings.TrimSpace(tag)
-
-	form := map[string]string{
-		"urls": dlURL,
-	}
-	if cat != "" {
-		form["category"] = cat
-	}
-	if t != "" {
-		form["tags"] = t
-	}
-
-	resp, err := q.doAuth(ctx, func() (*resty.Response, error) {
-		req := q.http.R().
-			SetContext(ctx).
-			SetMultipartFormData(form)
-		return q.submit(req)
-	})
+	fields := q.addFields(category, tag)
+	fields["urls"] = dlURL
+	resp, err := q.addMultipart(
+		ctx,
+		fields,
+		"",
+		nil,
+	)
 	if err != nil {
 		return fmt.Errorf("qbittorrent add torrent: %w", err)
 	}
@@ -212,6 +184,61 @@ func (q *QBitClient) AddURL(ctx context.Context, downloadURL, category, tag stri
 		return errors.New("qbittorrent rejected torrent URL")
 	}
 	return nil
+}
+
+func (q *QBitClient) addFields(category, tag string) map[string]string {
+	fields := map[string]string{}
+	category = strings.TrimSpace(category)
+	if category == "" {
+		category = strings.TrimSpace(q.cfg.Category)
+	}
+	if category != "" {
+		fields["category"] = category
+	}
+	if tag = strings.TrimSpace(tag); tag != "" {
+		fields["tags"] = tag
+	}
+	return fields
+}
+
+// qBittorrent 5.2.3 treats a missing Content-Length as an empty upload.
+// Buffer the complete form once so an auth retry sends the same bytes.
+func (q *QBitClient) addMultipart(
+	ctx context.Context,
+	fields map[string]string,
+	filename string,
+	data []byte,
+) (*resty.Response, error) {
+	var body bytes.Buffer
+	form := multipart.NewWriter(&body)
+	for name, value := range fields {
+		if err := form.WriteField(name, value); err != nil {
+			return nil, err
+		}
+	}
+	if data != nil {
+		header := make(textproto.MIMEHeader)
+		header.Set("Content-Disposition", multipart.FileContentDisposition("torrents", filename))
+		header.Set("Content-Type", "application/x-bittorrent")
+		part, err := form.CreatePart(header)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := part.Write(data); err != nil {
+			return nil, err
+		}
+	}
+	if err := form.Close(); err != nil {
+		return nil, err
+	}
+
+	return q.doAuth(ctx, func() (*resty.Response, error) {
+		req := q.http.R().
+			SetContext(ctx).
+			SetHeader("Content-Type", form.FormDataContentType()).
+			SetBody(body.Bytes())
+		return q.submit(req)
+	})
 }
 
 // A lost response does not mean the torrent was rejected. Keep transport
