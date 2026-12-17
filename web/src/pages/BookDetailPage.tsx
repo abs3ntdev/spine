@@ -30,6 +30,7 @@ import {
   X,
 } from 'lucide-react'
 import { BookCover } from '../components/BookCover'
+import { BookPageStats } from '../components/BookPageStats'
 import { CoverPickerModal } from '../components/CoverPickerModal'
 import { EditBookModal } from '../components/EditBookModal'
 import { api } from '../lib/api'
@@ -50,6 +51,7 @@ import {
 import type { Annotation, Bookmark, ProgressStatus, ReplaceEPUBResponse } from '../lib/types'
 
 type SyncTab = 'highlights' | 'bookmarks' | 'sessions' | 'history'
+const SESSION_BATCH_SIZE = 25
 
 const HIGHLIGHT_COLORS = [
   { key: 'yellow', label: 'Yellow', dot: 'bg-amber-400', border: 'border-amber-400/70' },
@@ -159,6 +161,7 @@ function BookDetailView({ id }: { id: string }) {
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [customPct, setCustomPct] = useState<string>('')
   const [activeTab, setActiveTab] = useState<SyncTab>('highlights')
+  const [sessionLimit, setSessionLimit] = useState(SESSION_BATCH_SIZE)
   const [syncHistoryOpen, setSyncHistoryOpen] = useState(false)
   const [statusBanner, setStatusBanner] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
@@ -1327,20 +1330,20 @@ function BookDetailView({ id }: { id: string }) {
         {/* SESSIONS TAB */}
         {activeTab === 'sessions' && (
           <div className="space-y-4">
-            <div className="grid grid-cols-3 divide-x divide-border rounded-xl border border-border bg-surface-raised overflow-hidden">
+            <div className="grid grid-cols-2 sm:grid-cols-3 rounded-xl border border-border bg-surface-raised overflow-hidden">
               <div className="px-4 py-3 space-y-0.5">
-                <p className="text-[11px] font-medium text-fg-muted">Total time</p>
+                <p className="text-[11px] font-medium text-fg-muted">Total session time</p>
                 <p className="font-display text-xl text-fg tabular-nums">
                   {formatDuration(sessionsSummary.total_seconds)}
                 </p>
               </div>
-              <div className="px-4 py-3 space-y-0.5">
+              <div className="border-l border-border px-4 py-3 space-y-0.5">
                 <p className="text-[11px] font-medium text-fg-muted">Sessions</p>
                 <p className="font-display text-xl text-fg tabular-nums">
                   {sessionsSummary.session_count}
                 </p>
               </div>
-              <div className="px-4 py-3 space-y-0.5">
+              <div className="col-span-2 border-t border-border px-4 py-3 space-y-0.5 sm:col-span-1 sm:border-t-0 sm:border-l">
                 <p className="text-[11px] font-medium text-fg-muted">Last read</p>
                 <p className="font-mono text-xs sm:text-sm font-medium text-fg tabular-nums pt-1">
                   {sessionsSummary.last_session_at
@@ -1349,6 +1352,8 @@ function BookDetailView({ id }: { id: string }) {
                 </p>
               </div>
             </div>
+
+            {sessionsQuery.isSuccess && <BookPageStats summary={sessionsSummary} />}
 
             {sessionsQuery.isLoading ? (
               <div className="py-8 text-sm text-fg-muted flex items-center gap-2">
@@ -1375,7 +1380,7 @@ function BookDetailView({ id }: { id: string }) {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-border">
-                    {sessions.map((s) => (
+                    {sessions.slice(0, sessionLimit).map((s) => (
                       <tr key={s.id} className="hover:bg-fill-row-hover">
                         <td className="px-4 py-2.5 font-mono text-xs text-fg whitespace-nowrap tabular-nums">
                           {formatDateTime(s.started_at)}
@@ -1394,6 +1399,15 @@ function BookDetailView({ id }: { id: string }) {
                   </tbody>
                 </table>
               </div>
+            )}
+            {sessionsQuery.isSuccess && sessions.length > sessionLimit && (
+              <button
+                type="button"
+                onClick={() => setSessionLimit(limit => limit + SESSION_BATCH_SIZE)}
+                className="cursor-pointer rounded-lg border border-border bg-surface-raised px-3 py-2 text-xs font-medium text-fg hover:bg-fill-hover"
+              >
+                Show more sessions ({sessionLimit} of {sessions.length} shown)
+              </button>
             )}
           </div>
         )}

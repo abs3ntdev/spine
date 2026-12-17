@@ -22,6 +22,9 @@ const (
 
 	// StatusFinishedThreshold marks a book as finished at or above 95% progress.
 	StatusFinishedThreshold = 0.95
+	// A near-end position can be the last page of the story before back matter.
+	// It can preserve a finish, never establish one.
+	nearEndThreshold = 0.90
 	// StatusReadingThreshold marks a book as reading strictly above 1% progress.
 	StatusReadingThreshold = 0.01
 
@@ -211,6 +214,13 @@ func EvaluateProgressWithTimestamp(
 	}
 
 	status := ComputeStatus(effectiveIncoming)
+	// Keep an explicit finish through layout changes and near-end position
+	// syncs. A move back into the book still starts a reread. Do not send
+	// another Read mutation: Hardcover would stamp a new finish date.
+	wasFinished := existing != nil && existing.Status == model.ProgressStatusFinished
+	if wasFinished && (pct >= nearEndThreshold || effectiveIncoming >= nearEndThreshold) {
+		status = model.ProgressStatusFinished
+	}
 
 	var startedAt *time.Time
 	if existing != nil && existing.StartedAt != nil {
@@ -234,7 +244,7 @@ func EvaluateProgressWithTimestamp(
 
 	return ProgressDecision{
 		Accepted:         true,
-		TriggerHardcover: true,
+		TriggerHardcover: !wasFinished || status != model.ProgressStatusFinished,
 		Percentage:       pct,
 		Status:           status,
 		StartedAt:        startedAt,

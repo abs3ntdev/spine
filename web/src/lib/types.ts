@@ -173,10 +173,19 @@ export interface ReadingSession {
   created_at: string
 }
 
+export interface DailyPages {
+  date: string
+  pages: number
+  seconds: number
+}
+
 export interface ReadingStatsSummary {
   total_seconds: number
   session_count: number
   last_session_at?: string | null
+  pages_read?: number | null
+  page_seconds?: number | null
+  daily_pages?: DailyPages[] | null
 }
 
 export interface ReplaceEPUBResponse {

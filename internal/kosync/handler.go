@@ -95,6 +95,7 @@ func (h *Handler) MountAPIV1(r chi.Router) {
 		r.Put("/bookmarks/{document}", h.handlePutBookmarks)
 		r.Put("/stats/sessions", h.handlePutSessions)
 		r.Post("/stats/koreader", h.handleKOReaderStats)
+		r.Post("/stats/koreader/pages", h.handlePageStats)
 		h.mountCounters(r)
 
 		r.Post("/koreader/sync/batch", h.handleKOReaderSyncBatch)

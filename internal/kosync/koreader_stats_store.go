@@ -14,27 +14,27 @@ import (
 // session IDs also keep them outside the firmware's writable ID grammar.
 const koReaderHistoryDevice = "koreader-history"
 
-func (h *koReaderHistory) store(ctx context.Context, tx pgx.Tx, userID uuid.UUID) (int, error) {
+func (h *koReaderHistory) store(ctx context.Context, tx pgx.Tx, userID uuid.UUID) (int, *uuid.UUID, error) {
 	// Same order as /stats/sessions, then serialize with links and web edits.
 	if _, err := tx.Exec(ctx, `SELECT id FROM users WHERE id=$1 FOR NO KEY UPDATE`, userID); err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	if err := library.LockSyncHash(ctx, tx, h.document); err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	id, found, err := resolveBookID(ctx, tx, h.document)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	var bookID *uuid.UUID
 	if found {
 		if err := library.LockSyncBook(ctx, tx, id); err != nil {
-			return 0, err
+			return 0, nil, err
 		}
 		bookID = &id
 	}
 	if err := h.storePages(ctx, tx, userID, bookID); err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	var records int
 	var first time.Time
@@ -46,18 +46,22 @@ func (h *koReaderHistory) store(ctx context.Context, tx pgx.Tx, userID uuid.UUID
 		userID, koReaderHistoryDevice, bookID, h.document,
 	).Scan(&records, &first)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	if records > maxKOReaderPages {
-		return 0, errKOReaderLimit
+		return 0, nil, errKOReaderLimit
 	}
 	if !found {
-		return records, h.storeSideload(ctx, tx, userID, first)
+		return records, nil, h.storeSideload(ctx, tx, userID, first)
 	}
-	if !h.marked.IsZero() {
-		err = h.finish(ctx, tx, userID, id, first)
+	if h.marked.IsZero() {
+		return records, nil, nil
 	}
-	return records, err
+	changed, err := applyPageCompletion(ctx, tx, userID, id, h.marked)
+	if !changed || err != nil {
+		return records, nil, err
+	}
+	return records, bookID, nil
 }
 
 func (h *koReaderHistory) storePages(ctx context.Context, tx pgx.Tx, userID uuid.UUID, bookID *uuid.UUID) error {
@@ -91,36 +95,6 @@ func (h *koReaderHistory) storePages(ctx context.Context, tx pgx.Tx, userID uuid
 		    ended_at=GREATEST(r.ended_at, EXCLUDED.ended_at)`,
 		userID, koReaderHistoryDevice, bookID, h.document,
 		keys, starts, seconds, offsets,
-	)
-	return err
-}
-
-func (h *koReaderHistory) finish(ctx context.Context, tx pgx.Tx, userID, bookID uuid.UUID, first time.Time) error {
-	// A sidecar has day precision. Compare against the next local midnight
-	// (not a fixed 24 hours), even if the first known page clamps the date.
-	after := h.marked.AddDate(0, 0, 1)
-	finished := h.marked
-	if finished.Before(first) {
-		finished = first
-	}
-	// Only an explicit complete mark can change status. Never advance the
-	// position clock on an existing book or rewrite its device and locator.
-	_, err := tx.Exec(
-		ctx,
-		`INSERT INTO reading_progress AS rp (user_id, book_id, percentage, device, device_id,
-		    status, started_at, finished_at, updated_at)
-		 SELECT $1, $2, 1, 'KOReader', $3, 'finished', $4, $5, LEAST($5, now())
-		 WHERE NOT EXISTS (
-		    SELECT 1 FROM progress_events WHERE user_id=$1 AND accepted AND created_at >= $6
-		      AND (book_id=$2 OR (book_id IS NULL AND lower(document_hash)=$7))
-		      AND (document_hash='manual' OR percentage < $8)
-		 )
-		 ON CONFLICT (user_id, book_id) DO UPDATE SET
-		    status='finished', started_at=LEAST(rp.started_at, EXCLUDED.started_at),
-		    finished_at=EXCLUDED.finished_at
-		 WHERE rp.status <> 'finished' AND rp.updated_at < $6`,
-		userID, bookID, koReaderHistoryDevice, first, finished,
-		after, h.document, StatusFinishedThreshold,
 	)
 	return err
 }

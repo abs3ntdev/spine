@@ -545,7 +545,8 @@ query GetUserReadingStates {
 }
 
 // PushProgress upserts the user's reading status on Hardcover and updates page progress
-// in user_book_reads when pageCount is positive.
+// in user_book_reads when pageCount is positive. finishedOn is an optional
+// reader-local calendar date for an explicit finish, not an instant.
 func (c *Client) PushProgress(
 	ctx context.Context,
 	userToken string,
@@ -553,6 +554,7 @@ func (c *Client) PushProgress(
 	editionID *int64,
 	percentage float64,
 	pageCount *int,
+	finishedOn *time.Time,
 ) error {
 	if bookID <= 0 {
 		return fmt.Errorf("invalid hardcover book id: %d", bookID)
@@ -615,7 +617,9 @@ mutation UpsertUserBook($object: UserBookCreateInput!) {
 		return nil
 	}
 
-	if pageCount == nil || *pageCount <= 0 {
+	explicitFinish := statusID == StatusRead && finishedOn != nil
+	hasPages := pageCount != nil && *pageCount > 0
+	if !hasPages && !explicitFinish {
 		return nil
 	}
 
@@ -636,16 +640,17 @@ mutation UpsertUserBook($object: UserBookCreateInput!) {
 		return nil
 	}
 
-	progressPages := computeProgressPages(percentage, *pageCount)
-	today := time.Now().Format("2006-01-02")
-
-	readObj := map[string]any{
-		"progress_pages": progressPages,
+	readObj := map[string]any{}
+	if hasPages {
+		readObj["progress_pages"] = computeProgressPages(percentage, *pageCount)
 	}
 	if editionID != nil && *editionID > 0 {
 		readObj["edition_id"] = *editionID
 	}
-	if statusID == StatusRead {
+	today := time.Now().Format(time.DateOnly)
+	if explicitFinish {
+		readObj["finished_at"] = finishedOn.Format(time.DateOnly)
+	} else if statusID == StatusRead {
 		readObj["finished_at"] = today
 	}
 
@@ -690,7 +695,10 @@ mutation UpdateUserBookRead($id: Int!, $object: DatesReadInput!) {
 			"book_id", bookID, "user_book_id", userBookID, "read_id", existingReadID)
 	}
 
-	readObj["started_at"] = today
+	// A backfill gives us no start day, and today can be after the finish.
+	if !explicitFinish {
+		readObj["started_at"] = today
+	}
 	const insertReadMutation = `
 mutation InsertUserBookRead($userBookId: Int!, $read: DatesReadInput!) {
   insert_user_book_read(user_book_id: $userBookId, user_book_read: $read) {

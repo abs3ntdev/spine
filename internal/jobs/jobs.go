@@ -570,7 +570,7 @@ func (w *pushHardcoverProgressWorker) Work(ctx context.Context, job *river.Job[P
 	if err != nil {
 		return fmt.Errorf("decrypt hardcover token for user %s: %w", user.ID, err)
 	}
-	if token == "" {
+	if strings.TrimSpace(token) == "" {
 		return nil
 	}
 
@@ -602,9 +602,19 @@ func (w *pushHardcoverProgressWorker) Work(ctx context.Context, job *river.Job[P
 	if !acquired {
 		return river.JobSnooze(time.Second)
 	}
+	// The client derives both Read and progress_pages from this fraction.
+	// A finished book can still have a real device position short of 100%.
 	var pct float64
-	err = tx.QueryRow(ctx, `SELECT percentage FROM reading_progress WHERE user_id = $1 AND book_id = $2`,
-		user.ID, book.ID).Scan(&pct)
+	// A restart and subsequent finish must not inherit an earlier backfill.
+	var finishedOn *time.Time
+	err = tx.QueryRow(
+		ctx,
+		`SELECT CASE WHEN status='finished' THEN 1 ELSE percentage END,
+		        CASE WHEN status='finished' AND finished_at=koreader_finished_at THEN koreader_finished_on END
+		 FROM reading_progress WHERE user_id=$1 AND book_id=$2`,
+		user.ID,
+		book.ID,
+	).Scan(&pct, &finishedOn)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -612,7 +622,15 @@ func (w *pushHardcoverProgressWorker) Work(ctx context.Context, job *river.Job[P
 		return fmt.Errorf("load hardcover progress: %w", err)
 	}
 
-	if err := w.deps.Hardcover.PushProgress(ctx, token, *book.HardcoverID, book.HardcoverEditionID, pct, book.PageCount); err != nil {
+	if err := w.deps.Hardcover.PushProgress(
+		ctx,
+		token,
+		*book.HardcoverID,
+		book.HardcoverEditionID,
+		pct,
+		book.PageCount,
+		finishedOn,
+	); err != nil {
 		return fmt.Errorf("push hardcover progress: %w", err)
 	}
 	return nil

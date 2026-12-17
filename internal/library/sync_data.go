@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -294,5 +296,78 @@ func (s *Service) ListBookSessions(ctx context.Context, userID, bookID uuid.UUID
 			summary.LastSessionAt = &t
 		}
 	}
-	return sessions, summary, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, model.ReadingStatsSummary{}, err
+	}
+	if err := s.addPageStats(ctx, userID, bookID, &summary); err != nil {
+		return nil, model.ReadingStatsSummary{}, fmt.Errorf("list book page timers: %w", err)
+	}
+	return sessions, summary, nil
+}
+
+func (s *Service) addPageStats(
+	ctx context.Context,
+	userID, bookID uuid.UUID,
+	summary *model.ReadingStatsSummary,
+) error {
+	// KOReader's v1 history encoded hash:page:total:start in session IDs.
+	// Collapse copies across devices, aliases and protocols by the same visit
+	// key, preferring the native timer's offset when durations agree.
+	rows, err := s.pool.Query(
+		ctx,
+		`WITH timers AS (
+		    SELECT started_at, page, total_pages, duration, utc_offset_minutes, true AS native
+		    FROM koreader_page_stats WHERE user_id=$1 AND book_id=$2
+		    UNION ALL
+		    SELECT started_at, split_part(session_id, ':', 2)::int, split_part(session_id, ':', 3)::int,
+		           seconds, utc_offset_minutes, false
+		    FROM reading_sessions WHERE user_id=$1 AND book_id=$2 AND seconds > 0
+		      AND device_id='koreader-history' AND session_id ~ '^[a-f0-9]{32}:[0-9]{1,7}:[0-9]{1,7}:[0-9]+$'
+		 )
+		 SELECT DISTINCT ON (started_at, page, total_pages) started_at, duration, utc_offset_minutes
+		 FROM timers ORDER BY started_at, page, total_pages, duration DESC, native DESC, utc_offset_minutes`,
+		userID, bookID,
+	)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	days := make(map[int64]*model.DailyPageStats)
+	dayAt := func(local int64) *model.DailyPageStats {
+		midnight := local - local%86400
+		if days[midnight] == nil {
+			date := time.Unix(midnight, 0).UTC().Format(time.DateOnly)
+			days[midnight] = &model.DailyPageStats{Date: date}
+		}
+		return days[midnight]
+	}
+	var coveredUntil int64
+	for rows.Next() {
+		var start time.Time
+		var duration, minutes int64
+		if err := rows.Scan(&start, &duration, &minutes); err != nil {
+			return err
+		}
+		offset := minutes * 60
+		dayAt(start.Unix()+offset).Pages++
+		summary.PagesRead++
+
+		// Union the intervals on the absolute clock before splitting the
+		// uncovered time at local midnight. Even nested timers count visits.
+		end := start.Unix() + duration
+		for at := max(start.Unix(), coveredUntil); at < end; {
+			local := at + offset
+			seconds := min(end-at, 86400-local%86400)
+			dayAt(local).Seconds += int(seconds)
+			summary.PageSeconds += int(seconds)
+			at += seconds
+		}
+		coveredUntil = max(coveredUntil, end)
+	}
+	summary.DailyPages = make([]model.DailyPageStats, 0, len(days))
+	for _, date := range slices.Sorted(maps.Keys(days)) {
+		summary.DailyPages = append(summary.DailyPages, *days[date])
+	}
+	return rows.Err()
 }

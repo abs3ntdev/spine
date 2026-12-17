@@ -105,7 +105,7 @@ if not ok_md5 then
     md5_mod = nil
 end
 
-local PLUGIN_VERSION = "0.4.6"
+local PLUGIN_VERSION = "0.5.0"
 local PLUGIN_SOURCE_PATH = debug and debug.getinfo and debug.getinfo(1, "S") and debug.getinfo(1, "S").source or ""
 local SESSION_GAP_SECONDS = 300 -- 5 minutes between consecutive page turns
 local MIN_SESSION_SECONDS = 10
@@ -745,6 +745,8 @@ function SpineSync:activateAccount()
         self:cancelScheduledTasks()
     end
     self.scope = scope
+    self._account_token = {}
+    self._blocked_stats = {}
     -- Only the original account can inherit pre-upgrade progress and sessions.
     -- Never migrate global deletion keys: they don't identify a sidecar.
     local first = self.state:readSetting("first_account")
@@ -752,11 +754,13 @@ function SpineSync:activateAccount()
     if self:isConfigured() and previous ~= scope then
         if previous then
             -- KOReader statistics are device-wide and have no owner column.
-            self.state:saveSetting("session_start", os.time() + 1)
+            self.state:saveSetting("session_start", math.max(os.time() + 1, tonumber(self.state:readSetting("session_start")) or 0))
+            self:markStatisticsBoundary()
         end
         first = first or scope
         self.state:saveSetting("first_account", first)
         self.state:saveSetting("active_account", scope)
+        self.state:saveSetting((first == scope and "" or scope .. ":") .. "session_scan", false)
         self.state:flush()
     end
     self.state_prefix = first == scope and "" or scope .. ":"
@@ -1049,7 +1053,7 @@ function SpineSync:getDeviceModel()
 end
 
 local function validDeviceID(id)
-    return trim(id) ~= "" and #id <= 128
+    return type(id) == "string" and trim(id) ~= "" and #id <= 128 and not id:find("%z")
 end
 
 function SpineSync:getDeviceID()
@@ -1447,6 +1451,10 @@ function SpineSync:httpRequest(method, url, payload, timeout_secs)
         if not ok_enc or type(encoded) ~= "string" then
             return nil, nil, "Failed to encode JSON payload"
         end
+        -- Some KOReader JSON encoders ignore array metatables on empty tables.
+        if payload.summary and payload.pages and #payload.pages == 0 then
+            encoded = encoded:gsub('("pages"%s*:%s*){%s*}', '%1[]', 1)
+        end
         body_str = encoded
     end
 
@@ -1640,6 +1648,18 @@ function SpineSync:buildMenuItems()
             callback = function()
                 self:manualSyncInProgressBooks()
             end,
+        },
+        {
+            text = _("Upload full reading history"),
+            callback = function() self:confirmBackfill("history") end,
+        },
+        {
+            text = _("Upload saved highlights and bookmarks"),
+            callback = function() self:confirmBackfill("annotations") end,
+        },
+        {
+            text = _("Book diagnostics and retry"),
+            callback = function() self:showBookDiagnostics() end,
         },
         {
             text = getChooseShelfText(),
@@ -1982,6 +2002,11 @@ function SpineSync:testConnection()
 end
 
 -- Keep account and document ownership with the data, not the filename.
+local function isFinished(ds)
+    local summary = ds and ds:readSetting("summary")
+    return type(summary) == "table" and summary.status == "complete"
+end
+
 function SpineSync:ownsSidecar(ds, hash)
     if not ds then return false end
     local marker = ds:readSetting("spine_sync")
@@ -1992,7 +2017,7 @@ function SpineSync:ownsSidecar(ds, hash)
         -- After switching accounts do not adopt unmarked reading history.
         local items = ds:readSetting("annotations")
         if self.ui and ds == self.ui.doc_settings and next(self:getLocalAnnotationsList()) then return false end
-        if (type(items) == "table" and next(items)) or ds:readSetting("last_xpointer")
+        if isFinished(ds) or (type(items) == "table" and next(items)) or ds:readSetting("last_xpointer")
             or ds:readSetting("last_page") or (tonumber(ds:readSetting("percent_finished")) or 0) > 0
         then return false end
     end
@@ -2156,6 +2181,7 @@ function SpineSync:pushCurrentProgress(opts)
     end
 
     if not self:ownsSidecar(self.ui.doc_settings, doc_hash) then return false, "foreign_sidecar" end
+    if isFinished(self.ui.doc_settings) then return true, { skipped = true, reason = "finished" } end
     local saved = self:getProgressState(doc_hash)
     local dirty = self._dirty_progress_by_doc[doc_hash] or saved.pending or saved.dirty
     local progress, percentage = self:getCurrentProgress()
@@ -2316,6 +2342,7 @@ function SpineSync:pullCurrentProgress(opts)
 
     local scope = self.scope
     if not self:ownsSidecar(self.ui.doc_settings, doc_hash) then return false, "foreign_sidecar" end
+    if isFinished(self.ui.doc_settings) then return true, { updated = false, reason = "finished" } end
     local url = self:getServerURL() .. "/syncs/progress/" .. doc_hash
     local status, resp, err = self:httpRequest("GET", url, nil, opts.timeout or 15)
     if err then
@@ -2386,6 +2413,7 @@ function SpineSync:pullCurrentProgress(opts)
 
     local function stillCurrent()
         return self.scope == scope and self:getDocumentHash() == doc_hash
+            and not isFinished(self.ui.doc_settings) and self:ownsSidecar(self.ui.doc_settings, doc_hash)
             and self:getProgressTimestamp(doc_hash) < remote_ts
     end
     local function applyJump()
@@ -2739,7 +2767,7 @@ function SpineSync:syncCurrentDocument(opts)
     end
 
     local ok, result = self:syncAnnotations(doc_hash, self.ui.doc_settings, self:getLocalAnnotationsList(), opts, true)
-    if ok and result.matched then self._last_sync_by_doc[doc_hash] = os.time() end
+    if ok and result.matched and not opts.upload_only then self._last_sync_by_doc[doc_hash] = os.time() end
     return ok, result
 end
 
@@ -2747,6 +2775,11 @@ function SpineSync:syncAnnotations(doc_hash, ds, annotations, opts, active)
     if not self:ownsSidecar(ds, doc_hash) then return false, "foreign_sidecar" end
     local doc_state = ds:readSetting("spine_sync") or {}
     local local_ann, local_bm = self:extractLocalPayload(annotations)
+    if opts.upload_only then
+        -- Never infer a deletion from an absent item during a backfill.
+        doc_state = {}
+        if #local_ann + #local_bm == 0 then return true, { skipped = true } end
+    end
 
     local payload = {
         device_id = self:getDeviceID(),
@@ -2768,6 +2801,12 @@ function SpineSync:syncAnnotations(doc_hash, ds, annotations, opts, active)
         return false, "Sync failed (HTTP " .. tostring(status) .. ")"
     end
 
+    if opts.upload_only then
+        if resp.matched ~= true or (resp.document and resp.document:lower() ~= doc_hash) then
+            return false, "Unmatched book or invalid annotation receipt"
+        end
+        return true, { matched = true, uploaded_annotations = #local_ann, uploaded_bookmarks = #local_bm }
+    end
     if resp.matched == false then
         logger.dbg("SpineSync: document not matched in Spine library:", doc_hash)
         return true, { matched = false }
@@ -2879,7 +2918,7 @@ function SpineSync:syncClosedBookAnnotations(filepath, doc_hash, doc_settings, o
 end
 
 function SpineSync:applyClosedProgress(ds, hash, remote, seeding)
-    if not self:ownsSidecar(ds, hash) then return false end
+    if not self:ownsSidecar(ds, hash) or isFinished(ds) then return false end
     local ts = tonumber(remote.timestamp) or 0
     local last_ts = self:getProgressTimestamp(hash)
     local local_xp = ds:readSetting("last_xpointer")
@@ -2924,8 +2963,8 @@ function SpineSync:syncInProgressBooks(opts)
     local doc_hashes = {}
     local seen_hashes = {}
 
-    for _, entry in ipairs(ReadHistory.hist) do
-        if #candidates >= MAX_IN_PROGRESS_BOOKS then
+    for index, entry in ipairs(ReadHistory.hist) do
+        if #candidates >= MAX_IN_PROGRESS_BOOKS or index > MAX_IN_PROGRESS_BOOKS * 3 then
             break
         end
         local filepath = type(entry) == "table" and entry.file or nil
@@ -2940,22 +2979,18 @@ function SpineSync:syncInProgressBooks(opts)
             if size then
                 local ok_ds, ds = pcall(DocSettings.open, DocSettings, filepath)
                 if ok_ds and ds then
-                    local summary = ds:readSetting("summary")
-                    local is_complete = type(summary) == "table" and summary.status == "complete"
-                    if not is_complete then
-                        local hash, cache_updated = self:getFilePartialMD5(filepath, ds, hash_cache)
-                        if cache_updated then
-                            hash_cache_dirty = true
-                        end
-                        if hash and not seen_hashes[hash] and self:ownsSidecar(ds, hash) then
-                            seen_hashes[hash] = true
-                            table.insert(candidates, {
-                                filepath = filepath,
-                                hash = hash,
-                                doc_settings = ds,
-                            })
-                            table.insert(doc_hashes, hash)
-                        end
+                    local hash, cache_updated = self:getFilePartialMD5(filepath, ds, hash_cache)
+                    hash_cache_dirty = hash_cache_dirty or cache_updated
+                    if hash and not self:ownsSidecar(ds, hash) then
+                        self._blocked_stats[hash] = true
+                    elseif hash and not isFinished(ds) and not seen_hashes[hash] then
+                        seen_hashes[hash] = true
+                        table.insert(candidates, {
+                            filepath = filepath,
+                            hash = hash,
+                            doc_settings = ds,
+                        })
+                        table.insert(doc_hashes, hash)
                     end
                 end
             end
@@ -4878,141 +4913,214 @@ function SpineSync:saveSentSessionsMap(sent)
     self.state:flush()
 end
 
-function SpineSync:readUnsentSessions(device_id)
-    local db_path = DataStorage:getSettingsDir() .. "/statistics.sqlite3"
-    local f = io.open(db_path, "r")
+local STAT_ROWS = 500
+local STAT_BOOKS = 8
+local EARLIEST_TIMER = 946684800 -- 2000-01-01 UTC
+
+local function validHash(hash)
+    return type(hash) == "string" and #hash == 32 and hash:match("^%x+$")
+end
+
+local function statsFloor(self, historical)
+    return math.max(EARLIEST_TIMER, tonumber(self.state:readSetting("session_start")) or 0,
+        historical and 0 or os.time() - SESSION_LOOKBACK_DAYS * 86400)
+end
+
+-- Never hold a read transaction over a network request or UI yield.
+local function withStats(self, read)
+    local path = DataStorage:getSettingsDir() .. "/statistics.sqlite3"
+    local f, _, errno = io.open(path, "r")
     if not f then
+        if errno ~= 2 then return {}, nil, "Cannot read statistics database" end
+        -- ENOENT: statistics may never have been enabled.
+        if self.state:readSetting("session_row_floor") == false then
+            self.state:saveSetting("session_row_floor", 0)
+        end
         return {}
     end
     f:close()
-
-    local SQ3 = openSQLite()
-    if not SQ3 then
-        logger.warn("SpineSync: sqlite3 module unavailable; skipping reading sessions")
-        return {}
-    end
-
-    local ok_open, conn = pcall(SQ3.open, db_path, "ro")
-    if not ok_open or not conn then
-        ok_open, conn = pcall(SQ3.open, db_path)
-    end
-    if not ok_open or not conn then
-        logger.warn("SpineSync: could not open statistics.sqlite3:", conn)
-        return {}
-    end
-
-    local cutoff_ts = math.floor(os.time() - SESSION_LOOKBACK_DAYS * 86400)
-    cutoff_ts = math.max(cutoff_ts, tonumber(self.state:readSetting("session_start")) or 0)
-
-    local latest_end = os.time() + 86400 -- reject corrupt timers beyond CrossPoint's clock tolerance
-    local sessions = {}
-    local ok_query, query_err = pcall(function()
-        local sql = string.format([[
-            SELECT b.md5, p.start_time, p.duration
-            FROM page_stat_data p
-            JOIN book b ON b.id = p.id_book
-            WHERE b.md5 IS NOT NULL
-              AND length(b.md5) = 32
-              AND p.start_time >= %d
-              AND p.duration > 0
-            ORDER BY b.md5 ASC, p.start_time ASC
-        ]], cutoff_ts)
-
-        local stmt = conn:prepare(sql)
-        if not stmt then
-            return
+    local sq = openSQLite()
+    if not sq then return {}, nil, "SQLite unavailable" end
+    local ok, db = pcall(sq.open, path, "ro")
+    if not ok or not db then return {}, nil, "Cannot open statistics database" end
+    local stmt
+    local function query(sql)
+        stmt = assert(db:prepare(sql))
+        local rows = {}
+        while true do
+            local row = stmt:step()
+            if not row then break end
+            rows[#rows+1] = row
         end
-
-        local cur = nil
-        local function flushCurrent()
-            -- Re-read short sessions from statistics on the next sync. Never
-            -- acknowledge them before subsequent page turns can bring them to 10s.
-            if cur and cur.seconds >= MIN_SESSION_SECONDS then
-                table.insert(sessions, cur)
-            end
-            cur = nil
+        stmt:close()
+        stmt = nil
+        return rows
+    end
+    local success, result, cursor = pcall(function()
+        -- A failed account-switch snapshot must not open the entire log.
+        -- Retry before the first successful read, including after a restart.
+        if self.state:readSetting("session_row_floor") == false then
+            local rows = query("SELECT coalesce(max(rowid), 0) FROM page_stat_data")
+            self.state:saveSetting("session_row_floor", assert(tonumber(rows[1][1])))
         end
+        return read(query)
+    end)
+    if stmt then pcall(stmt.close, stmt) end
+    pcall(db.close, db)
+    if not success then return {}, nil, "Statistics read failed: " .. tostring(result) end
+    return result, cursor
+end
 
-        local ok_step, step_err = pcall(function()
-            while true do
-                local row = stmt:step()
-                if not row then
-                    break
+-- A device clock can move backwards. Exclude already present rows even if
+-- their timestamps would otherwise put them in the new account's window.
+function SpineSync:markStatisticsBoundary()
+    self.state:saveSetting("session_row_floor", false)
+    local _, _, err = withStats(self, function() end)
+    if err then logger.warn("SpineSync: statistics boundary pending:", err) end
+end
+
+-- Page through the smaller book table first. A LIMIT on an ordered join of
+-- the entire page log would still sort the log on every sync.
+local function statsBooks(query, floor, after)
+    after = validHash(after) and after or ""
+    return query(string.format([[
+        SELECT DISTINCT lower(md5) AS hash FROM book b
+        WHERE length(md5)=32 AND lower(md5) NOT GLOB '*[^0-9a-f]*' AND lower(md5) > '%s'
+          AND EXISTS (SELECT 1 FROM page_stat_data WHERE id_book=b.id AND start_time >= %d)
+        ORDER BY hash LIMIT %d]], after, floor, STAT_BOOKS+1))
+end
+
+local function bookPredicate(self, hash)
+    assert(validHash(hash))
+    return string.format("id_book IN (SELECT id FROM book WHERE lower(md5)='%s') AND rowid > %d",
+        hash, self.state:readSetting("session_row_floor") or 0)
+end
+
+local function statsAllowed(self, hash)
+    if self._blocked_stats[hash] then return false end
+    if self:hasActiveDocument() and self:getDocumentHash() == hash then
+        return self:ownsSidecar(self.ui.doc_settings, hash)
+    end
+    return true
+end
+
+local function checkpoint(device, s)
+    local ok, digest = pcall(md5Hex, device .. "|" .. s.document)
+    if not ok or not validHash(digest) then digest = s.document end
+    s.session_id = string.format("ko-%s-%d", digest:sub(1, 12), s.started_at)
+    s.utc_offset_minutes = getUtcOffsetMinutes(s.started_at)
+    return s
+end
+
+function SpineSync:readUnsentSessions(device_id, opts)
+    opts = opts or {}
+    device_id = device_id or self:getDeviceID()
+    local floor = statsFloor(self, opts.historical)
+    local latest = os.time() + 86400
+    local sent = self:getSentSessionsMap()
+    local recheck = os.time() - LEGACY_SENT_SESSION_RECHECK_SECONDS
+    local cursor = opts.cursor or {}
+    local limit = (opts.max_batches or 5) * MAX_SESSIONS_PER_BATCH
+    return withStats(self, function(query)
+        local books = opts.hash and {{ opts.hash }} or statsBooks(query, floor, cursor.after)
+        local unsent, budget = {}, STAT_ROWS
+        for i, book in ipairs(books) do
+            local hash = book[1]
+            if i > STAT_BOOKS or budget == 0 or #unsent >= limit then return unsent, { after = books[i-1][1] } end
+            if statsAllowed(self, hash) then
+                local resume = cursor.hash == hash and cursor.time >= floor and cursor
+                local cur = resume and resume.current or nil
+                local where = bookPredicate(self, hash) .. string.format([[
+                    AND typeof(start_time)='integer' AND typeof(duration)='integer'
+                    AND duration BETWEEN 1 AND %d AND start_time+duration <= %d]], MAX_SESSION_SPAN, latest)
+                local seek = resume and string.format(" AND (start_time,rowid) > (%d,%d)", cursor.time, cursor.id) or ""
+                local rows = query(string.format([[
+                    SELECT start_time,duration,rowid FROM page_stat_data WHERE %s AND start_time >= %d %s
+                    ORDER BY start_time,rowid LIMIT %d]], where, floor, seek, budget+1))
+                -- A timer just outside the window may be the start of the
+                -- first group. Discard that entire connected tail, not just
+                -- the first row. Do not export any out-of-window timestamps.
+                local skip_until = resume and cursor.skip_until
+                if not resume and rows[1] then
+                    local prior = query(string.format([[
+                        SELECT max(start_time+duration) FROM page_stat_data WHERE %s
+                        AND start_time BETWEEN %d AND %d]], where,
+                        floor-MAX_SESSION_SPAN-SESSION_GAP_SECONDS, floor-1))
+                    skip_until = prior[1] and tonumber(prior[1][1])
                 end
-                local raw_md5 = tostring(row[1] or "")
-                local start_ts = math.floor(tonumber(row[2]) or 0)
-                local dur = math.floor(tonumber(row[3]) or 0)
-
-                local row_end = start_ts + dur
-                if #raw_md5 == 32 and raw_md5:match("^[0-9a-fA-F]+$") and start_ts >= cutoff_ts
-                    and dur > 0 and row_end <= latest_end then
-                    local doc_md5 = raw_md5:lower()
-                    while start_ts < row_end do
-                        if cur and (cur.document ~= doc_md5 or start_ts - cur.ended_at > SESSION_GAP_SECONDS
-                            or start_ts >= cur.started_at + MAX_SESSION_SPAN) then
-                            flushCurrent()
+                local function finish()
+                    if cur and cur.started_at >= floor and cur.seconds >= MIN_SESSION_SECONDS then
+                        local item = checkpoint(device_id, cur)
+                        if opts.historical or shouldUploadSession(sent[item.session_id], item, recheck) then
+                            unsent[#unsent+1] = item
                         end
-                        cur = cur or { document = doc_md5, started_at = start_ts, ended_at = start_ts, seconds = 0 }
-                        -- Rows are ordered by start. Count only the uncovered part
-                        -- of each interval, excluding gaps and overlapping timers.
-                        local stop = math.min(row_end, cur.started_at + MAX_SESSION_SPAN)
-                        cur.seconds = cur.seconds + math.max(0, stop - math.max(start_ts, cur.ended_at))
-                        cur.ended_at = math.max(cur.ended_at, stop)
-                        start_ts = stop
+                    end
+                    cur = nil
+                end
+                local function pause(prev)
+                    return unsent, { after = i > 1 and books[i-1][1] or cursor.after, hash = hash,
+                        time = tonumber(prev[1]), id = tonumber(prev[3]), current = cur, skip_until = skip_until }
+                end
+                for j, row in ipairs(rows) do
+                    if budget == 0 or #unsent >= limit then return pause(rows[j-1]) end
+                    budget = budget-1
+                    local start = tonumber(row[1])
+                    local last = start + tonumber(row[2])
+                    if skip_until and start <= skip_until + SESSION_GAP_SECONDS then
+                        skip_until = math.max(skip_until, last)
+                    else
+                        skip_until = nil
+                        while start < last do
+                            if cur and (start - cur.ended_at > SESSION_GAP_SECONDS or start >= cur.started_at + MAX_SESSION_SPAN) then
+                                finish()
+                            end
+                            cur = cur or { document = hash, started_at = start, ended_at = start, seconds = 0 }
+                            local stop = math.min(last, cur.started_at + MAX_SESSION_SPAN)
+                            cur.seconds = cur.seconds + math.max(0, stop - math.max(start, cur.ended_at))
+                            cur.ended_at = math.max(cur.ended_at, stop)
+                            start = stop
+                        end
                     end
                 end
+                if #unsent >= limit and cur then return pause(rows[#rows]) end
+                finish()
             end
-        end)
-
-        flushCurrent()
-        pcall(stmt.close, stmt)
-        if not ok_step then
-            error(step_err)
         end
+        return unsent
     end)
+end
 
-    pcall(conn.close, conn)
-
-    if not ok_query then
-        logger.warn("SpineSync: error reading statistics.sqlite3:", query_err)
-        return {}
+-- Store short, account-local outcomes, never annotation text or HTTP bodies.
+local function recordResult(self, hash, kind, outcome, failed)
+    local key = self.state_prefix .. "book_results"
+    local list = self.state:readSetting(key) or {}
+    local entry = { hash = hash }
+    for i, v in ipairs(list) do
+        if v.hash == hash then entry = table.remove(list, i); break end
     end
-
-    device_id = device_id or self:getDeviceID()
-    local sent = self:getSentSessionsMap()
-    local recheck_cutoff = math.floor(os.time() - LEGACY_SENT_SESSION_RECHECK_SECONDS)
-    local unsent = {}
-
-    for unused, s in ipairs(sessions) do
-        -- Keep existing checkpoint IDs. If the digest provider is unavailable
-        -- or malformed, the validated book hash is also safe within a device.
-        local ok, digest = pcall(md5Hex, device_id .. "|" .. s.document)
-        if not ok or #digest ~= 32 or not digest:match("^%x+$") then digest = s.document end
-        local sid = string.format("ko-%s-%d", digest:sub(1, 12), s.started_at)
-        if shouldUploadSession(sent[sid], s, recheck_cutoff) then
-            table.insert(unsent, {
-                session_id = sid,
-                document = s.document,
-                started_at = s.started_at,
-                ended_at = s.ended_at,
-                seconds = s.seconds,
-                utc_offset_minutes = getUtcOffsetMinutes(s.started_at),
-            })
-        end
-    end
-
-    table.sort(unsent, function(a, b)
-        return a.started_at < b.started_at
-    end)
-
-    return unsent
+    entry[kind] = (failed and "Error: " or "") .. tostring(outcome):sub(1, 160)
+    entry.time = os.time()
+    table.insert(list, 1, entry)
+    list[101] = nil
+    self.state:saveSetting(key, list)
+    if failed then logger.warn("SpineSync:", kind, hash, outcome) end
 end
 
 function SpineSync:pushReadingSessions(opts)
     opts = opts or {}
     local device_id = self:getDeviceID()
     if not validDeviceID(device_id) then return false, "Missing or invalid device ID" end
-    local unsent = self:readUnsentSessions(device_id)
+    -- Scan position is NOT an acknowledgement. Rotate past rejected batches
+    -- too; on wrap, only specifically accepted checkpoints are suppressed.
+    local key = self.state_prefix .. "session_scan"
+    if not opts.historical then opts.cursor = self.state:readSetting(key) end
+    local unsent, cursor, read_err = self:readUnsentSessions(device_id, opts)
+    if read_err then return false, read_err end
+    if not opts.historical and (cursor or opts.cursor) then
+        self.state:saveSetting(key, cursor or false)
+        self.state:flush()
+    end
+    opts.cursor = cursor
     if #unsent == 0 then
         return true, 0
     end
@@ -5021,7 +5129,8 @@ function SpineSync:pushReadingSessions(opts)
     local url = self:getServerURL() .. "/api/v1/stats/sessions"
     local max_batches = opts.max_batches or 5
     local total_accepted = 0
-    local batch_num = 0
+    local batch_num, failure = 0, nil
+    local rejected = opts.rejected or {}
     local idx = 1
 
     while idx <= #unsent and batch_num < max_batches do
@@ -5041,37 +5150,417 @@ function SpineSync:pushReadingSessions(opts)
         }
 
         local status, resp, err = self:httpRequest("PUT", url, payload, opts.timeout or 15)
-        if err then
-            return false, err, total_accepted
-        end
-        if status == 401 or status == 403 then
-            return false, "Authentication failed (HTTP " .. tostring(status) .. ")", total_accepted
-        end
-        if status ~= 200 or type(resp) ~= "table" then
-            return false, "Session upload failed (HTTP " .. tostring(status) .. ")", total_accepted
-        end
-
-        local accepted = resp.accepted_session_ids
+        local accepted = not err and status == 200 and type(resp) == "table" and resp.accepted_session_ids
         if type(accepted) == "table" then
-            local any_saved = false
             for unused, sid in ipairs(accepted) do
                 if seconds_by_sid[sid] then
                     sent[sid] = seconds_by_sid[sid]
                     seconds_by_sid[sid] = nil
                     total_accepted = total_accepted + 1
-                    any_saved = true
                 end
             end
-            if any_saved then
-                self:saveSentSessionsMap(sent)
+        end
+        local documents = {}
+        local reason = err or (status == 200 and "Missing session acknowledgement" or "HTTP " .. tostring(status))
+        for _, item in ipairs(batch) do
+            documents[item.document] = true
+            if seconds_by_sid[item.session_id] then
+                failure = reason
+                rejected[item.document] = reason
             end
         end
+        for hash in pairs(documents) do
+            recordResult(self, hash, "sessions", rejected[hash] or "Accepted", rejected[hash])
+        end
+        self:saveSentSessionsMap(sent)
+        if status == 401 or status == 403 then break end
+        if opts.historical then coroutine.yield() end
     end
 
-    return true, total_accepted
+    if failure and (opts.historical or total_accepted == 0) then return false, failure, total_accepted end
+    return true, total_accepted, failure
+end
+
+-- Page precision is independent of the grouped session ledger. Use rowid
+-- rather than seconds as a high-water mark: ties and late inserts are common.
+local function readPages(self, hash, cursor, historical)
+    local floor = statsFloor(self, historical)
+    return withStats(self, function(query)
+        local rows = query(string.format([[
+            SELECT rowid,page,total_pages,start_time,duration FROM page_stat_data
+            WHERE %s AND rowid >= %d AND start_time >= %d AND start_time+duration <= %d
+              AND typeof(start_time)='integer' AND typeof(duration)='integer'
+              AND typeof(page)='integer' AND typeof(total_pages)='integer'
+              AND duration BETWEEN 1 AND 86400 AND page BETWEEN 0 AND total_pages
+              AND total_pages <= 1000000
+            ORDER BY rowid LIMIT %d]], bookPredicate(self, hash), cursor.id or 0, floor, os.time()+86400, STAT_ROWS+1))
+        local pages, last = {}, cursor
+        for _, row in ipairs(rows) do
+            local id, start, duration = tonumber(row[1]), tonumber(row[4]), tonumber(row[5])
+            -- Recheck the last timer for in-place growth.
+            if id ~= cursor.id or duration ~= cursor.duration or start ~= cursor.start then
+                pages[#pages+1] = { page = tonumber(row[2]), total_pages = tonumber(row[3]),
+                    start_time = start, duration = duration, utc_offset_minutes = getUtcOffsetMinutes(start) }
+                last = { id = id, start = start, duration = duration }
+                if #pages == STAT_ROWS then break end
+            end
+        end
+        return pages, last
+    end)
+end
+
+local function finishedSummary(self, ds, historical)
+    if not isFinished(ds) then return end
+    local date = ds:readSetting("summary").modified
+    local year, month, day
+    if type(date) == "string" then year, month, day = date:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)$") end
+    if year and tonumber(year) >= 2000 then
+        local ok, ts = pcall(os.time, { year = tonumber(year), month = tonumber(month), day = tonumber(day), hour = 12 })
+        if ok and ts and os.date("%Y-%m-%d", ts) == date and date <= os.date("%Y-%m-%d", os.time()) then
+            -- A date alone cannot prove ownership on the day of a switch.
+            local boundary = tonumber(self.state:readSetting("session_start"))
+            if boundary and date <= os.date("%Y-%m-%d", boundary - 1) then return end
+            if not historical and date < os.date("%Y-%m-%d", statsFloor(self, false)) then return end
+            return { status = "complete", modified = date, utc_offset_minutes = getUtcOffsetMinutes(ts) }
+        end
+    end
+    return nil, "Invalid Finished date"
+end
+
+local function postPages(self, hash, pages, summary, timeout)
+    local device = self:getDeviceID()
+    if not validDeviceID(device) then return false, "Invalid device ID" end
+    local status, resp, err = self:httpRequest("POST", self:getServerURL() .. "/api/v1/stats/koreader/pages", {
+        device_id = device, document = hash, pages = asJSONArray(pages), summary = summary,
+    }, timeout)
+    if err or status ~= 200 then return false, err or "HTTP " .. tostring(status) end
+    if type(resp) ~= "table" or resp.document ~= hash or resp.accepted ~= #pages or type(resp.finished) ~= "boolean" then
+        return false, "Invalid page receipt"
+    end
+    return true, resp.finished
+end
+
+local function pageState(self)
+    local key = self.state_prefix .. "page_sync"
+    local state = self.state:readSetting(key)
+    local device = self:getDeviceID()
+    local floor = self.state:readSetting("session_start")
+    if not state or state.device ~= device or state.floor ~= floor then
+        state = { device = device, floor = floor, books = {} }
+        self.state:saveSetting(key, state)
+    end
+    return state
+end
+
+local function sendPrecision(self, hash, pages, summary, timeout)
+    local ok, result = postPages(self, hash, pages, summary, timeout)
+    if #pages > 0 then
+        recordResult(self, hash, "pages", ok and (#pages .. " accepted") or result, not ok)
+    end
+    if summary then
+        if ok and result then
+            local books = pageState(self).books
+            books[hash] = books[hash] or {}
+            books[hash].finished = summary.modified
+            recordResult(self, hash, "Finished", summary.modified)
+        else
+            recordResult(self, hash, "Finished", ok and "Not applied (stale or unknown book)" or result, true)
+        end
+    end
+    return ok, result
+end
+
+-- At most one extra request. Connect/resume rotate even after a failure;
+-- close and current-book sync spend their budget on the open book.
+function SpineSync:pushRecentPages(active_only, timeout)
+    local state = pageState(self)
+    local active = self:getDocumentHash()
+    local books, _, err
+    if active_only then
+        books = active and {{ active }} or {}
+    else
+        books, _, err = withStats(self, function(query) return statsBooks(query, statsFloor(self), state.after) end)
+        -- A Finished book need not have statistics enabled. Give a pending
+        -- live summary a turn without letting a stale receipt starve the sweep.
+        if active and not state.tried_summary and statsAllowed(self, active) then
+            local summary = finishedSummary(self, self.ui.doc_settings)
+            if summary and summary.modified ~= (state.books[active] or {}).finished then
+                books, active_only, state.tried_summary = {{ active }}, true, true
+            end
+        else
+            state.tried_summary = nil
+        end
+    end
+    for i, book in ipairs(books) do
+        if i > STAT_BOOKS then break end
+        local hash = book[1]
+        if not active_only then state.after = books[i+1] and hash or nil end
+        if statsAllowed(self, hash) then
+            local ack = state.books[hash] or {}
+            local pages, cursor, read_err = readPages(self, hash, ack.cursor or {})
+            local summary, date_err = finishedSummary(self, active == hash and self.ui.doc_settings)
+            -- The server checks for later reading when applying Finished.
+            -- A full chunk may still have a newer timer waiting behind it.
+            if read_err or #pages == STAT_ROWS or (summary and summary.modified == ack.finished) then summary = nil end
+            if date_err then recordResult(self, hash, "Finished", date_err, true) end
+            if read_err then recordResult(self, hash, "pages", read_err, true) end
+            if #pages > 0 or summary then
+                state.books[hash] = ack
+                local ok, result = sendPrecision(self, hash, pages, summary, timeout)
+                if ok and #pages > 0 then ack.cursor = cursor end
+                self.state:flush()
+                if not ok then return false, result end
+                if summary and not result then return false, "Finished not applied (stale or unknown book)" end
+                return not date_err and not read_err, date_err or read_err or #pages
+            end
+            err = err or read_err or date_err
+        end
+    end
+    if not active_only and #books == 0 then state.after = nil end
+    self.state:flush()
+    return not err, err or 0
 end
 
 -- Manual Actions
+
+local function backfillError(job, err)
+    job.errors = job.errors + 1
+    job.last_error = tostring(err)
+end
+
+-- Read one sidecar at a time, including complete books outside the sweep.
+-- Never reopen the live sidecar behind ReaderAnnotation's back.
+local function visitSidecar(self, job, path, active)
+    local ds = active and self.ui.doc_settings or DocSettings:open(path)
+    local hash = active and self:getDocumentHash() or self:getFilePartialMD5(path, ds, {})
+    if not hash or not ds then
+        job.skipped = job.skipped + 1
+        return
+    end
+    if job.hash and hash ~= job.hash then return end
+    if not self:ownsSidecar(ds, hash) then
+        self._blocked_stats[hash] = true
+        job.skipped = job.skipped + 1
+        return
+    end
+    if job.kind == "annotations" then
+        local opts = { upload_only = true, timeout = 10 }
+        local ok, result
+        if active then
+            ok, result = self:syncCurrentDocument(opts)
+        else
+            ok, result = self:syncClosedBookAnnotations(path, hash, ds, opts)
+        end
+        if not ok then
+            recordResult(self, hash, "annotations", result, true)
+            backfillError(job, result)
+        elseif not result.skipped then
+            job.highlights = job.highlights + result.uploaded_annotations
+            job.bookmarks = job.bookmarks + result.uploaded_bookmarks
+            recordResult(self, hash, "annotations", string.format("%d highlights, %d bookmarks",
+                result.uploaded_annotations, result.uploaded_bookmarks))
+        end
+    elseif isFinished(ds) then
+        local summary, err = finishedSummary(self, ds, true)
+        if summary then
+            -- Check ownership before scanning timers, but do not apply a
+            -- completion until the server has seen subsequent reading.
+            job.summaries[#job.summaries+1] = { hash = hash, summary = summary }
+        elseif err then
+            recordResult(self, hash, "Finished", err, true)
+            backfillError(job, err)
+        else
+            job.skipped = job.skipped + 1
+        end
+    end
+end
+
+local function backfillSidecars(self, job)
+    local seen = {}
+    local function visit(path, active)
+        if type(path) ~= "string" or seen[path] then return end
+        seen[path] = true
+        if not active and not getFileStat(path) then return end
+        local ok, err = pcall(visitSidecar, self, job, path, active)
+        if not ok then backfillError(job, err) end
+        coroutine.yield()
+    end
+    if self:hasActiveDocument() then visit(self.ui.document.file, true) end
+    local history = loadOptionalModule("readhistory")
+    for _, entry in ipairs(history and history.hist or {}) do
+        if type(entry) == "table" then visit(entry.file) end
+    end
+    local dir = self:getDownloadDir()
+    if lfs and lfs.dir and lfs.attributes(dir, "mode") == "directory" then
+        for entry in lfs.dir(dir) do
+            if entry:lower():match("%.epub$") then visit(dir .. "/" .. entry) end
+        end
+    end
+end
+
+local function backfillStats(self, job)
+    local opts = { historical = true, hash = job.hash, timeout = 10, rejected = {} }
+    repeat
+        local ok, count, partial = self:pushReadingSessions(opts)
+        if not ok then
+            backfillError(job, count)
+            if not partial then return end -- unknown history; do not send Finished
+        end
+        job.sessions = job.sessions + (ok and count or partial)
+        coroutine.yield()
+    until not opts.cursor
+
+    local after
+    repeat
+        local books, _, err = withStats(self, function(query) return statsBooks(query, statsFloor(self, true), after) end)
+        if err then backfillError(job, err); return end
+        if job.hash then books = {{ job.hash }} end
+        for i, book in ipairs(books) do
+            if i > STAT_BOOKS then break end
+            local hash = book[1]
+            after = hash
+            if statsAllowed(self, hash) then
+                -- This scan position is local to the confirmed run. A failed
+                -- chunk must not prevent later chunks or books being sent.
+                local cursor, failed = {}, nil
+                repeat
+                    local pages, last, read_err = readPages(self, hash, cursor, true)
+                    if read_err then
+                        failed = read_err
+                        backfillError(job, read_err)
+                    elseif #pages > 0 then
+                        local ok, result = sendPrecision(self, hash, pages, nil, 10)
+                        if ok then
+                            job.pages = job.pages + #pages
+                            if not failed then
+                                local ack = pageState(self).books
+                                ack[hash] = ack[hash] or {}
+                                if last.id > (ack[hash].cursor or { id = 0 }).id then ack[hash].cursor = last end
+                            end
+                        else
+                            failed = result
+                            backfillError(job, result)
+                        end
+                        cursor = last
+                    end
+                    coroutine.yield()
+                until #pages < STAT_ROWS
+                if failed then
+                    opts.rejected[hash] = failed
+                    recordResult(self, hash, "pages", failed, true)
+                end
+            end
+        end
+    until #books <= STAT_BOOKS
+
+    for _, entry in ipairs(job.summaries) do
+        local hash = entry.hash
+        if opts.rejected[hash] or not statsAllowed(self, hash) then
+            job.skipped = job.skipped + 1
+        else
+            local ok, applied = sendPrecision(self, hash, {}, entry.summary, 10)
+            if ok and applied then job.finished = job.finished + 1
+            else backfillError(job, ok and "Finished not applied" or applied) end
+            coroutine.yield()
+        end
+    end
+end
+
+function SpineSync:confirmBackfill(kind, hash)
+    if not ConfirmBox or not self:isConfigured() or self._sync_in_progress then
+        UIManager:show(InfoMessage:new{ text = _("Cannot start upload. Check configuration and wait for sync to finish.") })
+        return
+    end
+    local token = self._account_token
+    local function start()
+        if self._account_token ~= token or self._sync_in_progress or not self:isConfigured() then return end
+        local job = { hash = hash, kind = kind, summaries = {}, sessions = 0, pages = 0, finished = 0,
+            highlights = 0, bookmarks = 0, skipped = 0, errors = 0 }
+        local worker = coroutine.create(function()
+            backfillSidecars(self, job)
+            if kind == "history" then backfillStats(self, job) end
+        end)
+        -- Yield between network calls and SQLite slices. Nothing schedules a
+        -- historical upload again after cancellation, restart or account change.
+        local function step()
+            if self._backfill_step ~= step or self._account_token ~= token then return end
+            local ok, err
+            if self:isOnline() then ok, err = coroutine.resume(worker) else err = "Offline" end
+            if ok and coroutine.status(worker) ~= "dead" then
+                UIManager:scheduleIn(0.05, step)
+                return
+            end
+            self._backfill_step, self._sync_in_progress = nil, false
+            if not ok then backfillError(job, err) end
+            self.state:flush()
+            local text = kind == "history" and string.format(_("Accepted: %d sessions, %d pages, %d Finished."),
+                job.sessions, job.pages, job.finished) or string.format(_("Uploaded: %d highlights, %d bookmarks."),
+                job.highlights, job.bookmarks)
+            text = text .. string.format(_("\nSkipped books: %d. Errors: %d."), job.skipped, job.errors)
+            if job.last_error then text = text .. "\n" .. job.last_error .. _("\nSee Book diagnostics and retry.") end
+            UIManager:show(InfoMessage:new{ text = text })
+        end
+        self._sync_in_progress, self._backfill_step = true, step
+        UIManager:scheduleIn(0.05, step)
+    end
+    local what = kind == "history" and _("all eligible reading sessions, page times and Finished dates, including old books")
+        or _("saved highlights, notes and bookmarks, including completed books (upload only, no deletions)")
+    UIManager:show(ConfirmBox:new{
+        text = string.format(_("Upload %s to %s at %s?\n%s\nKeep KOReader awake until the report appears."),
+            what, self:getUsername(), self:getServerURL(), hash or _("All eligible books on this device")),
+        ok_text = _("Upload"),
+        ok_callback = function() if token == self._account_token then self:runWithNetwork(start) end end,
+    })
+end
+
+function SpineSync:showBookDiagnostics()
+    local items, active = {}, self:getDocumentHash()
+    local token = self._account_token
+    local function add(entry)
+        local hash = entry.hash
+        local lines = { hash }
+        if hash == active then
+            lines[#lines+1] = getBasename(self.ui.document.file)
+            if not self:ownsSidecar(self.ui.doc_settings, hash) then
+                lines[#lines+1] = _("Skipped: different or unknown owner")
+            elseif isFinished(self.ui.doc_settings) then
+                lines[#lines+1] = _("Finished locally; position sync blocked")
+            elseif self._dirty_progress_by_doc[hash] or self:getProgressState(hash).dirty then
+                lines[#lines+1] = _("Position pending")
+            end
+        end
+        if entry.time then lines[#lines+1] = os.date("%Y-%m-%d %H:%M", entry.time) end
+        local failed = false
+        for _, k in ipairs({ "sessions", "pages", "Finished", "annotations" }) do
+            if entry[k] then
+                lines[#lines+1] = k .. ": " .. entry[k]
+                if entry[k]:match("^Error:") then failed = true end
+            end
+        end
+        local label = (active == hash and _("Current: ") or "") .. hash:sub(1, 12)
+        if failed then label = label .. _(" — error") end
+        local function retry(kind)
+            if token == self._account_token then self:confirmBackfill(kind, hash) end
+        end
+        items[#items+1] = { text = label, callback = function()
+            if token ~= self._account_token then return end
+            self:showBrowserMenu(label, {
+                { text = _("View details"), callback = function()
+                    UIManager:show(InfoMessage:new{ text = table.concat(lines, "\n") })
+                end },
+                { text = _("Retry reading history"), callback = function() retry("history") end },
+                { text = _("Retry saved annotations"), callback = function() retry("annotations") end },
+            })
+        end }
+    end
+    local results = self.state:readSetting(self.state_prefix .. "book_results") or {}
+    local current
+    for _, entry in ipairs(results) do if entry.hash == active then current = entry end end
+    if active then add(current or { hash = active }) end
+    for _, entry in ipairs(results) do if entry.hash ~= active then add(entry) end end
+    if #items == 0 then UIManager:show(InfoMessage:new{ text = _("No book sync results yet.") }); return end
+    self:showBrowserMenu(_("Book diagnostics and retry"), items)
+end
 
 function SpineSync:manualSync()
     if not self:isConfigured() then
@@ -5106,6 +5595,8 @@ function SpineSync:manualSync()
                         math.floor((pull_res.percentage or 0) * 100 + 0.5),
                         tostring(pull_res.device or _("another device"))
                     ))
+                elseif type(pull_res) == "table" and pull_res.reason == "finished" then
+                    table.insert(lines, _("Marked Finished; position left unchanged."))
                 elseif type(pull_res) == "table" and pull_res.prompted then
                     table.insert(lines, _("Remote progress available (confirm to jump)."))
                 else
@@ -5149,8 +5640,18 @@ function SpineSync:manualSync()
                 table.insert(lines, _("No active book open."))
             end
 
-            local ok_sess, sess_res = self:pushReadingSessions({ timeout = 15, max_batches = 10 })
-            if not ok_sess then
+            local ok_pages, pages = self:pushRecentPages(true, 10)
+            if not ok_pages then
+                had_error = true
+                table.insert(lines, _("Page / Finished sync failed: ") .. tostring(pages))
+            elseif pages > 0 then
+                table.insert(lines, string.format(_("Uploaded %d page timer(s)."), pages))
+            end
+            local ok_sess, sess_res, partial = self:pushReadingSessions({ timeout = 15, max_batches = 10 })
+            if ok_sess and partial then
+                had_error = true
+                table.insert(lines, _("Some sessions were not accepted: ") .. tostring(partial))
+            elseif not ok_sess then
                 had_error = true
                 table.insert(lines, _("Reading sessions sync failed: ") .. tostring(sess_res))
             elseif (tonumber(sess_res) or 0) > 0 then
@@ -5234,6 +5735,12 @@ function SpineSync:cancelPeriodicTask()
 end
 
 function SpineSync:cancelScheduledTasks()
+    self._account_token = {} -- invalidate deferred confirmations and runWhenOnline callbacks
+    if self._backfill_step then
+        pcall(UIManager.unschedule, UIManager, self._backfill_step)
+        self._backfill_step, self._sync_in_progress = nil, false
+        self.state:flush()
+    end
     if self._pending_net_task then
         pcall(UIManager.unschedule, UIManager, self._pending_net_task)
         self._pending_net_task = nil
@@ -5335,6 +5842,10 @@ function SpineSync:pushActiveAndSessions(reason, opts)
     if not ok_sess then
         logger.warn("SpineSync: session upload failed (" .. tostring(reason) .. "):", sess_err)
     end
+    if reason == "close_document" then
+        local ok, err = self:pushRecentPages(true, 3)
+        if not ok then logger.warn("SpineSync: page upload failed:", err) end
+    end
 end
 
 function SpineSync:pullActiveAndSweep(reason, opts)
@@ -5400,6 +5911,10 @@ function SpineSync:pullActiveAndSweep(reason, opts)
             end
         end
 
+        if opts.sweep then
+            local uploaded, page_err = self:pushRecentPages(false, 3)
+            if not uploaded then logger.warn("SpineSync: page upload failed:", page_err) end
+        end
         if opts.push_sessions then
             local ok_sess, sess_err = self:pushReadingSessions({
                 timeout = opts.timeout or 8,
@@ -5634,7 +6149,7 @@ function SpineSync:onCloseDocument()
     end
 
     local now = os.time()
-    if doc_hash and not self._dirty_progress_by_doc[doc_hash]
+    if doc_hash and not isFinished(self.ui.doc_settings) and not self._dirty_progress_by_doc[doc_hash]
         and (now - (self._last_sync_by_doc[doc_hash] or 0)) < CLOSE_SYNC_DEBOUNCE_SECONDS then
         self:persistPendingPageTurn(doc_hash)
         return

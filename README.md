@@ -114,11 +114,15 @@ In Spine, open **Settings → Devices & sync**. Copy your personal catalog URLs 
 
 #### KOReader
 
-- **Bundled [Spine Sync 0.4.6](koplugin/spine.koplugin/README.md)** syncs progress, highlights, bookmarks and reading sessions. Download `spine.koplugin.zip` from **Devices & sync**, unzip it into `koreader/plugins/` and restart KOReader. In **Tools → Spine Sync**, use **Configure Spine account** if needed (server `https://books.example.com`, without `/kosync`), then **Test connection**. The plugin registers the bundled OPDS URL as **Spine**. Use **Add/update Spine OPDS catalog** to refresh it and **Check for plugin update** for over-the-air (OTA) updates from your Spine server.
+- **Bundled [Spine Sync 0.5.0](koplugin/spine.koplugin/README.md)** syncs progress, highlights, bookmarks and reading sessions. Download `spine.koplugin.zip` from **Devices & sync**, unzip it into `koreader/plugins/` and restart KOReader. In **Tools → Spine Sync**, use **Configure Spine account** if needed (server `https://books.example.com`, without `/kosync`), then **Test connection**. The plugin registers the bundled OPDS URL as **Spine**. Use **Add/update Spine OPDS catalog** to refresh it and **Check for plugin update** for over-the-air (OTA) updates from your Spine server.
 - **Native progress sync** needs no extra plugin. Set **Tools → Progress sync → Custom sync server** to `https://books.example.com/kosync`, log in and choose **Binary** matching. Add `https://books.example.com/opds/t/<your-token>` manually in OPDS.
 - **Optional CrossPoint companion for KOReader** is separate from Spine Sync. It can upload clippings, bookmarks, page history and explicit Finished marks to Spine. Highlights without location data are stored as text only.
 
 To avoid double reporting, turn off native progress sync when using Spine Sync and don’t upload the same reading sessions through both plugins.
+
+**Upgrading to Spine Sync 0.5.0:** Update the server first (migration 8), then update the plugin. Enable KOReader’s reading statistics to collect page times. In **Tools → Spine Sync**, choose **Upload full reading history** for older sessions, page times and Finished marks, or **Upload saved highlights and bookmarks** for existing annotations. Review the destination account before confirming. Use **Book diagnostics and retry** to check individual books. A confirmed history upload can also mark linked books as Read on Hardcover when your account is connected. KOReader supplies the last summary edit date, which can change when you rate or review a book.
+
+Open a book’s **Sessions** tab in Spine to see timed page visits by day, pages per hour and seconds per page. Visits include rereads. Page timers are not added to the session total.
 
 Spine links standard and Picco hashes to the same book and keeps old file and filename hashes for existing downloads. Reading positions can vary by edition and layout. For unmatched books, link the synced progress under **Settings → Unlinked sideload progress**.
 

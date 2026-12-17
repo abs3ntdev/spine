@@ -3,6 +3,6 @@ local _ = require("gettext")
 return {
     name = "spine",
     fullname = _("Spine Sync"),
-    description = _([[All-in-one Spine sync for reading progress, highlights, bookmarks, reading sessions, automatic shelf downloads, direct library browsing, OPDS catalog registration, and over-the-air plugin updates.]]),
-    version = "0.4.6",
+    description = _([[Sync reading progress, Finished dates, sessions, page history, highlights and bookmarks with Spine. Includes shelf downloads, library browsing, OPDS registration and plugin updates.]]),
+    version = "0.5.0",
 }

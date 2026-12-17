@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf16"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
 	"github.com/abs3ntdev/spine/internal/auth"
@@ -70,9 +71,10 @@ func (h *Handler) handleKOReaderStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var records int
+	var completed *uuid.UUID
 	err = pgx.BeginFunc(ctx, h.pool, func(tx pgx.Tx) error {
 		var storeErr error
-		records, storeErr = history.store(ctx, tx, user.ID)
+		records, completed, storeErr = history.store(ctx, tx, user.ID)
 		return storeErr
 	})
 	if errors.Is(err, errKOReaderLimit) {
@@ -83,6 +85,9 @@ func (h *Handler) handleKOReaderStats(w http.ResponseWriter, r *http.Request) {
 		h.log.Error("store KOReader history", "error", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
 		return
+	}
+	if completed != nil && h.onProgressUpdated != nil {
+		h.onProgressUpdated(ctx, user, *completed, 1)
 	}
 	// The plugin checks accepted against the submitted array, not new or unique records.
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -134,7 +139,7 @@ func (req *koReaderStatsRequest) history() (*koReaderHistory, error) {
 			return nil, errors.New("Invalid book status.")
 		}
 		day, err := time.ParseInLocation(time.DateOnly, summary.Modified, zone)
-		if err != nil || !strings.HasPrefix(summary.Modified, "20") {
+		if err != nil || !strings.HasPrefix(summary.Modified, "20") || day.After(time.Now()) {
 			return nil, errors.New("Invalid status date.")
 		}
 		if status == "complete" {

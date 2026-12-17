@@ -4,6 +4,7 @@ package integration_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 	"github.com/abs3ntdev/spine/internal/config"
 	"github.com/abs3ntdev/spine/internal/kosync"
 	"github.com/abs3ntdev/spine/internal/library"
+	"github.com/abs3ntdev/spine/internal/model"
 )
 
 func TestKOReaderStats(t *testing.T) {
@@ -27,14 +29,27 @@ func TestKOReaderStats(t *testing.T) {
 	svc := auth.NewService(pool, nil, config.AuthConfig{}, nil)
 	user, err := svc.CreateInitialAdmin(ctx, auth.CreateUserParams{Username: "reader", Password: "reader-pass"})
 	require.NoError(t, err)
-	router := kosync.NewHandler(pool, svc, nil, nil).Routes()
+	lib := library.NewService(pool, &config.Config{}, nil, nil)
+	notifications := map[uuid.UUID][]float64{}
+	hook := func(ctx context.Context, reader *model.User, id uuid.UUID, pct float64) {
+		require.Equal(t, user.ID, reader.ID)
+		if pct == 1 {
+			// A different connection must already see the new status.
+			progress, err := lib.GetReadingProgress(ctx, reader.ID, id)
+			require.NoError(t, err)
+			require.NotNil(t, progress)
+			require.Equal(t, "finished", progress.Status)
+		}
+		notifications[id] = append(notifications[id], pct)
+	}
+	router := kosync.NewHandler(pool, svc, nil, hook).Routes()
 	const endpoint = "/api/v1/stats/koreader"
 	type object = map[string]any
-	post := func(t *testing.T, payload object, want int) string {
+	request := func(t *testing.T, method, path string, payload object, want int) string {
 		t.Helper()
 		body, err := json.Marshal(payload)
 		require.NoError(t, err)
-		req := httptest.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
+		req := httptest.NewRequest(method, path, bytes.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("x-auth-user", "reader")
 		req.Header.Set("x-auth-key", auth.MD5Hex("reader-pass"))
@@ -42,6 +57,10 @@ func TestKOReaderStats(t *testing.T) {
 		router.ServeHTTP(w, req)
 		require.Equal(t, want, w.Code, w.Body.String())
 		return w.Body.String()
+	}
+	post := func(t *testing.T, payload object, want int) string {
+		t.Helper()
+		return request(t, http.MethodPost, endpoint, payload, want)
 	}
 	book := func(t *testing.T, hashes ...string) uuid.UUID {
 		t.Helper()
@@ -77,6 +96,7 @@ func TestKOReaderStats(t *testing.T) {
 		for _, bad := range []object{
 			{"version": 2}, {"timezone": "Not/AZone"}, {"timezone": "Local"}, {"timezone": ""},
 			{"summary": nil}, {"summary": object{"status": "complete", "modified": "2025-02-29"}},
+			{"summary": object{"status": "complete", "modified": "2099-12-31"}},
 			{"book": object{"md5": "../bad", "title": "title", "authors": nil}},
 			{"book": object{"md5": doc, "title": strings.Repeat("x", 4097), "authors": nil}},
 			{"pages": []object{}}, {"pages": []object{page(start, 1), page(start+60, 86401)}},
@@ -118,6 +138,7 @@ func TestKOReaderStats(t *testing.T) {
 		p["summary"] = object{"status": "complete", "modified": "2025-12-01"}
 		post(t, p, 200)
 		post(t, payload(doc), 200)
+		require.Equal(t, []float64{1}, notifications[id])
 		var valid bool
 		err = pool.QueryRow(ctx, `SELECT count(*)=2 AND sum(seconds)=100
 			AND array_agg(utc_offset_minutes ORDER BY started_at)=ARRAY[-240,-300]
@@ -134,7 +155,6 @@ func TestKOReaderStats(t *testing.T) {
 	})
 
 	t.Run("manual changes and accepted rereads after local midnight win", func(t *testing.T) {
-		lib := library.NewService(pool, &config.Config{}, nil, nil)
 		doc := strings.Repeat("d", 32)
 		id := book(t, doc)
 		_, err := lib.SetManualProgress(ctx, user.ID, id, 0, "unread")
@@ -152,17 +172,103 @@ func TestKOReaderStats(t *testing.T) {
 				VALUES ($1,$2,$3,0.1,$4,'2025-11-03 05:00Z')`, user.ID, id, doc, accepted)
 			require.NoError(t, err)
 			p := payload(doc)
+			// 23:30 in New York is already the next day in UTC. The first
+			// session advances finished_at, but not the reader's completion day.
+			p["pages"] = []object{page(start+23*3600, 30)}
 			p["summary"] = complete
 			post(t, p, 200)
 			progress, err := lib.GetReadingProgress(ctx, user.ID, id)
 			require.NoError(t, err)
 			if accepted {
 				require.Nil(t, progress)
+				require.Empty(t, notifications[id])
 			} else {
 				require.NotNil(t, progress)
 				require.Equal(t, "finished", progress.Status)
+				var day time.Time
+				err := pool.QueryRow(ctx, `SELECT koreader_finished_on FROM reading_progress
+					WHERE book_id=$1 AND koreader_finished_at=finished_at`, id).Scan(&day)
+				require.NoError(t, err)
+				require.Equal(t, "2025-11-02", day.Format(time.DateOnly))
+				require.Equal(t, []float64{1}, notifications[id])
 			}
 		}
+	})
+
+	t.Run("newer page activity survives stale companion history", func(t *testing.T) {
+		doc := strings.Repeat("5", 32)
+		id := book(t, doc)
+		request(t, http.MethodPost, endpoint+"/pages", object{
+			"document": doc, "device_id": "reader", "pages": []object{{
+				"start_time": start + 86400, "page": 2, "total_pages": 90, "duration": 3, "utc_offset_minutes": -300,
+			}},
+		}, 200)
+		p := payload(doc)
+		p["summary"] = complete
+		post(t, p, 200)
+		progress, err := lib.GetReadingProgress(ctx, user.ID, id)
+		require.NoError(t, err)
+		require.Nil(t, progress)
+		require.Empty(t, notifications[id])
+	})
+
+	t.Run("same-day manual choice wins even late on a 25-hour day", func(t *testing.T) {
+		doc := strings.Repeat("3", 32)
+		id := book(t, doc)
+		_, err := lib.SetManualProgress(ctx, user.ID, id, 0, "unread")
+		require.NoError(t, err)
+		for _, q := range []string{
+			`UPDATE reading_progress SET updated_at='2025-11-03 04:30Z' WHERE book_id=$1`,
+			`UPDATE progress_events SET created_at='2025-11-03 04:30Z' WHERE book_id=$1`,
+		} {
+			_, err := pool.Exec(ctx, q, id)
+			require.NoError(t, err)
+		}
+		p := payload(doc)
+		p["summary"] = complete
+		post(t, p, 200)
+		progress, err := lib.GetReadingProgress(ctx, user.ID, id)
+		require.NoError(t, err)
+		require.Equal(t, "unread", progress.Status)
+		require.Empty(t, notifications[id])
+		p["summary"] = object{"status": "complete", "modified": "2025-11-03"}
+		post(t, p, 200)
+		require.Equal(t, []float64{1}, notifications[id])
+	})
+
+	t.Run("near-end position sync keeps completion but restart beats replay", func(t *testing.T) {
+		doc := strings.Repeat("4", 32)
+		id := book(t, doc)
+		put := func(pct float64, locator string) {
+			t.Helper()
+			request(t, http.MethodPut, "/syncs/progress", object{
+				"document": doc, "percentage": pct, "progress": locator, "device_id": "reader",
+			}, 200)
+		}
+		put(0.94, "/body/p[1]")
+		p := payload(doc)
+		p["timezone"] = "UTC"
+		p["summary"] = object{"status": "complete", "modified": time.Now().UTC().Format(time.DateOnly)}
+		post(t, p, 200)
+		before, err := lib.GetReadingProgress(ctx, user.ID, id)
+		require.NoError(t, err)
+		require.Equal(t, "finished", before.Status)
+		require.Equal(t, 0.94, before.Percentage)
+		require.Equal(t, "/body/p[1]", before.ProgressLocator)
+		put(0.94, "/body/p[2]")
+		after, err := lib.GetReadingProgress(ctx, user.ID, id)
+		require.NoError(t, err)
+		require.Equal(t, "finished", after.Status)
+		require.Equal(t, before.FinishedAt, after.FinishedAt)
+		require.Equal(t, "/body/p[2]", after.ProgressLocator)
+		require.Equal(t, []float64{0.94, 1}, notifications[id])
+		put(0.12, "/body/p[3]")
+		post(t, p, 200)
+		restarted, err := lib.GetReadingProgress(ctx, user.ID, id)
+		require.NoError(t, err)
+		require.Equal(t, "reading", restarted.Status)
+		require.Nil(t, restarted.FinishedAt)
+		require.Equal(t, []float64{0.94, 1, 0.12}, notifications[id])
 	})
 
 	t.Run("unknown book remains linkable and its history survives retry", func(t *testing.T) {

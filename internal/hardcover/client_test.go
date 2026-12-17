@@ -426,7 +426,7 @@ func TestPushProgress_WantToReadSkipsUserBookRead(t *testing.T) {
 	client := NewClient(srv.URL, "test-token", log)
 
 	pages := 320
-	if err := client.PushProgress(context.Background(), "user-token", 1234, nil, 0.01, &pages); err != nil {
+	if err := client.PushProgress(context.Background(), "user-token", 1234, nil, 0.01, &pages, nil); err != nil {
 		t.Fatalf("PushProgress(0.01) failed: %v", err)
 	}
 
@@ -449,8 +449,8 @@ func TestPushProgress_UpdateNullUserBookReadFallsBackToInsert(t *testing.T) {
 	}
 
 	var (
-		mu   sync.Mutex
-		reqs []recordedReq
+		mu       sync.Mutex
+		recorded []recordedReq
 	)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -464,7 +464,7 @@ func TestPushProgress_UpdateNullUserBookReadFallsBackToInsert(t *testing.T) {
 			return
 		}
 		mu.Lock()
-		reqs = append(reqs, recordedReq{Query: body.Query, Variables: body.Variables})
+		recorded = append(recorded, recordedReq{Query: body.Query, Variables: body.Variables})
 		mu.Unlock()
 
 		w.Header().Set("Content-Type", "application/json")
@@ -489,17 +489,24 @@ func TestPushProgress_UpdateNullUserBookReadFallsBackToInsert(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	client := NewClient(srv.URL, "test-token", log)
 
-	pages := 300
-	expectedToday := time.Now().Format("2006-01-02")
-	if err := client.PushProgress(context.Background(), "user-token", 1235, nil, 0.50, &pages); err != nil {
-		t.Fatalf("PushProgress(0.50) failed: %v", err)
+	push := func(pct float64, pages *int, finishedOn *time.Time) []recordedReq {
+		t.Helper()
+		if err := client.PushProgress(t.Context(), "user-token", 1235, nil, pct, pages, finishedOn); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		got := recorded
+		recorded = []recordedReq{}
+		if len(got) != 3 {
+			t.Fatalf("expected upsert, update, fallback insert; got %d calls", len(got))
+		}
+		return got
 	}
 
-	mu.Lock()
-	defer mu.Unlock()
-	if len(reqs) != 3 {
-		t.Fatalf("expected 3 GraphQL calls (insert_user_book, update_user_book_read, insert_user_book_read), got %d", len(reqs))
-	}
+	pages := 300
+	expectedToday := time.Now().Format(time.DateOnly)
+	reqs := push(0.50, &pages, nil)
 	if !strings.Contains(reqs[0].Query, "insert_user_book(") {
 		t.Errorf("req[0] expected insert_user_book, got: %s", reqs[0].Query)
 	}
@@ -518,6 +525,16 @@ func TestPushProgress_UpdateNullUserBookReadFallsBackToInsert(t *testing.T) {
 	}
 	if gotStarted, _ := readInput["started_at"].(string); gotStarted != expectedToday {
 		t.Errorf("expected local started_at %q on fallback insert, got %q", expectedToday, gotStarted)
+	}
+
+	// A date is still known even if the edition has no page count.
+	day := time.Date(2025, 1, 2, 0, 0, 0, 0, time.FixedZone("", 14*3600))
+	backfill := push(1, nil, &day)
+	for i, key := range []string{"object", "read"} {
+		input, _ := backfill[i+1].Variables[key].(map[string]any)
+		if len(input) != 1 || input["finished_at"] != "2025-01-02" {
+			t.Errorf("%s: expected only the reader's finish day, got %v", key, input)
+		}
 	}
 }
 
@@ -557,7 +574,7 @@ func TestPushProgress_UpdateExistingReadSucceedsWithoutFallback(t *testing.T) {
 	client := NewClient(srv.URL, "test-token", log)
 
 	pages := 200
-	if err := client.PushProgress(context.Background(), "user-token", 1236, nil, 0.40, &pages); err != nil {
+	if err := client.PushProgress(context.Background(), "user-token", 1236, nil, 0.40, &pages, nil); err != nil {
 		t.Fatalf("PushProgress(0.40) failed: %v", err)
 	}
 

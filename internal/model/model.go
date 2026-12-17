@@ -207,9 +207,19 @@ type ReadingSession struct {
 
 // ReadingStatsSummary aggregates reading session totals for a book.
 type ReadingStatsSummary struct {
-	TotalSeconds  int        `json:"total_seconds"`
-	SessionCount  int        `json:"session_count"`
-	LastSessionAt *time.Time `json:"last_session_at,omitempty"`
+	TotalSeconds  int              `json:"total_seconds"`
+	SessionCount  int              `json:"session_count"`
+	LastSessionAt *time.Time       `json:"last_session_at,omitempty"`
+	PagesRead     int              `json:"pages_read"`
+	PageSeconds   int              `json:"page_seconds"`
+	DailyPages    []DailyPageStats `json:"daily_pages"`
+}
+
+// DailyPageStats counts visits starting on a reader-local day and time spent on that day.
+type DailyPageStats struct {
+	Date    string `json:"date"`
+	Pages   int    `json:"pages"`
+	Seconds int    `json:"seconds"`
 }
 
 // ReadingLogBook pairs a finished book with its progress and reading duration.

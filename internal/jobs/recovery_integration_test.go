@@ -30,6 +30,7 @@ import (
 	"github.com/abs3ntdev/spine/internal/crypto"
 	"github.com/abs3ntdev/spine/internal/db"
 	"github.com/abs3ntdev/spine/internal/hardcover"
+	"github.com/abs3ntdev/spine/internal/kosync"
 	"github.com/abs3ntdev/spine/internal/library"
 )
 
@@ -301,23 +302,46 @@ func TestProgressPushSerializesAndFailsClosed(t *testing.T) {
 	user, err := deps.Auth.CreateUser(ctx, auth.CreateUserParams{Username: "reader", Password: "password"})
 	check(t, err)
 	token := "test-token"
-	_, err = deps.Auth.UpdateProfile(ctx, user.ID, auth.UpdateProfileParams{HardcoverToken: &token})
-	check(t, err)
 	bookID := uuid.New()
 	_, err = deps.Pool.Exec(ctx, `INSERT INTO books(id,title,sort_title,hardcover_id) VALUES ($1,'A','A',123)`, bookID)
 	check(t, err)
-	_, err = deps.Pool.Exec(ctx, `INSERT INTO reading_progress(user_id,book_id,percentage) VALUES ($1,$2,0.5)`, user.ID, bookID)
+	_, err = deps.Pool.Exec(ctx, `INSERT INTO book_hashes(book_id,kosync_hash,kind,variant,metadata_rev)
+		VALUES ($1,repeat('a',32),'partial_md5','standard',1)`, bookID)
+	check(t, err)
+	_, err = deps.Pool.Exec(
+		ctx,
+		`INSERT INTO reading_progress(user_id,book_id,percentage,status,started_at,updated_at)
+		 VALUES ($1,$2,0.94,'reading','2025-01-01 12:00Z','2025-01-01 13:00Z')`,
+		user.ID,
+		bookID,
+	)
 	check(t, err)
 	statuses := make(chan int, 5)
+	type readInput struct {
+		Pages      int    `json:"progress_pages"`
+		StartedAt  string `json:"started_at"`
+		FinishedAt string `json:"finished_at"`
+	}
+	reads := make(chan readInput, 5)
 	release := make(chan struct{})
 	hc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+token {
+			t.Error("push did not use reader's token")
+		}
 		var body struct {
 			Variables struct {
 				Object map[string]int
+				Read   *readInput
 			}
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Error(err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if read := body.Variables.Read; read != nil {
+			reads <- *read
+			fmt.Fprint(w, `{"data":{"insert_user_book_read":{"id":2}}}`)
+			return
 		}
 		status := body.Variables.Object["status_id"]
 		statuses <- status
@@ -328,13 +352,19 @@ func TestProgressPushSerializesAndFailsClosed(t *testing.T) {
 				t.Error("overlapping read timed out")
 			}
 		}
-		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"data":{"insert_user_book":{"id":1}}}`)
 	}))
 	defer hc.Close()
-	deps.Hardcover = hardcover.NewClient(hc.URL, "", nil)
+	deps.Hardcover = hardcover.NewClient(hc.URL, "metadata-token", nil)
 	worker := pushHardcoverProgressWorker{deps: deps}
 	job := &river.Job[PushHardcoverProgressArgs]{Args: PushHardcoverProgressArgs{UserID: user.ID, BookID: bookID}}
+	// Never fall back to the server's metadata token for a personal mutation.
+	check(t, worker.Work(ctx, job))
+	if len(statuses) != 0 {
+		t.Fatal("pushed without a user token")
+	}
+	_, err = deps.Auth.UpdateProfile(ctx, user.ID, auth.UpdateProfileParams{HardcoverToken: &token})
+	check(t, err)
 	done := make(chan error, 1)
 	go func() { done <- worker.Work(ctx, job) }()
 	select {
@@ -347,8 +377,17 @@ func TestProgressPushSerializesAndFailsClosed(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("no push")
 	}
-	_, err = deps.Pool.Exec(ctx, `UPDATE reading_progress SET percentage=1`)
-	check(t, err)
+	// Both local midnight and the later started_at fall on Jan 1 in UTC.
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/stats/koreader/pages", strings.NewReader(`{
+		"device_id":"reader", "document":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "pages":[],
+		"summary":{"status":"complete","modified":"2025-01-02","utc_offset_minutes":840}}`))
+	req.Header.Set("x-auth-user", "reader")
+	req.Header.Set("x-auth-key", auth.MD5Hex("password"))
+	resp := httptest.NewRecorder()
+	kosync.NewHandler(deps.Pool, deps.Auth, nil, nil).Routes().ServeHTTP(resp, req)
+	if resp.Code != http.StatusOK {
+		t.Fatal(resp.Body.String())
+	}
 	var snooze *river.JobSnoozeError
 	err = worker.Work(ctx, job)
 	close(release)
@@ -356,10 +395,32 @@ func TestProgressPushSerializesAndFailsClosed(t *testing.T) {
 		t.Fatalf("overlapping push not deferred: %v", err)
 	}
 	check(t, <-done)
-	check(t, worker.Work(ctx, job))
-	if len(statuses) != 1 || <-statuses != hardcover.StatusRead {
-		t.Fatal("retry failed to push latest status")
+	_, err = deps.Pool.Exec(ctx, `UPDATE books SET page_count=300 WHERE id=$1`, bookID)
+	check(t, err)
+	checkPush := func(status int, want readInput) {
+		t.Helper()
+		check(t, worker.Work(ctx, job))
+		if len(statuses) != 1 || len(reads) != 1 {
+			t.Fatalf("want one status and read, got %d and %d", len(statuses), len(reads))
+		}
+		if got := <-statuses; got != status {
+			t.Errorf("pushed status %d, want %d", got, status)
+		}
+		if got := <-reads; got != want {
+			t.Errorf("pushed read %+v, want %+v", got, want)
+		}
 	}
+	checkPush(hardcover.StatusRead, readInput{Pages: 300, FinishedAt: "2025-01-02"})
+
+	// A stale job must follow the restart and the next, ordinary finish.
+	job.Args.Percentage = 1
+	today := time.Now().Format(time.DateOnly)
+	_, err = deps.Library.SetManualProgress(ctx, user.ID, bookID, 0.12, "reading")
+	check(t, err)
+	checkPush(hardcover.StatusCurrentlyReading, readInput{Pages: 36, StartedAt: today})
+	_, err = deps.Library.SetManualProgress(ctx, user.ID, bookID, 1, "finished")
+	check(t, err)
+	checkPush(hardcover.StatusRead, readInput{Pages: 300, StartedAt: today, FinishedAt: today})
 	_, err = deps.Pool.Exec(ctx, `DELETE FROM reading_progress`)
 	check(t, err)
 	check(t, worker.Work(ctx, job))

@@ -1,6 +1,22 @@
-# Spine Sync for KOReader (`spine.koplugin`)
+# Spine Sync 0.5.0 for KOReader (`spine.koplugin`)
 
-All-in-one, zero-config KOReader plugin for [Spine](https://github.com/abs3ntdev/spine): reading progress, two-way highlights & bookmarks, reading sessions, automatic shelf downloads, direct in-plugin library browsing, OPDS catalog auto-registration, background sync for in-progress books, and brick-proof over-the-air (OTA) self-updates.
+KOReader plugin for [Spine](https://github.com/abs3ntdev/spine). Open **Tools → Spine Sync** to configure an account, sync a book or upload older records.
+
+## Uploading history and saved annotations
+
+Both bulk actions show the destination user and server and require confirmation. Keep KOReader awake and online until the report appears. The plugin yields between requests and database slices, but each HTTP request is synchronous. Closing the book, suspending or switching accounts cancels queued work. Start a new confirmed upload to retry; bulk uploads never resume automatically.
+
+- **Upload full reading history** reads `statistics.sqlite3` read-only, including old books no longer on the device. It checks sidecar ownership first, then sends grouped sessions, page timers and finally explicit Finished dates. This lets Spine check for reading after a Finished date. A book with missing timer receipts waits for a confirmed retry before sending Finished. Books without timers can still send Finished, including when statistics were never enabled. The account boundary still applies.
+- **Upload saved highlights and bookmarks** sends local highlights, notes and bookmarks, including completed books, without a revision check or the 20-book sweep limit. This is upload-only: it sends no deletion keys, applies no remote changes and does not change normal two-way sync baselines. A server tombstone can still prevent restoration. Uses the open reader's current list and saved `annotations` with supported string positions for closed books. Both actions look for settings via the open book, KOReader history and EPUBs directly in the download directory. They do not recursively search the filesystem or reconstruct missing sidecars.
+- **Book diagnostics and retry** lists the current book and up to 100 recent book results by partial MD5. Select a book to inspect results or confirm another history or saved-annotation upload for just that book. A retry can resend accepted records with the same identities. Check your server version if page uploads report HTTP 404.
+
+### What automatic sync sends
+
+Automatic statistics stay within the last 90 days and the current account window. Close checks the open book; Wi-Fi connect and resume rotate through eligible books. Each adds at most one page request (up to 500 timers) while already online. Suspend and periodic progress sync add **no** page requests. The page cursor tracks SQLite row IDs per book, rechecks growth of the last timer and advances only on an exact receipt. Use a confirmed upload after editing older timers or rebuilding the database.
+
+`POST /api/v1/stats/koreader/pages` supplies page detail and Finished dates, **not** session totals. Both automatic and historical sync send grouped checkpoints to `PUT /api/v1/stats/sessions` using the same device/document/start IDs as 0.4.6. A group crossing the start of the automatic window is skipped rather than counted under a second ID. Use the full upload to include it when eligible. Statistics must be enabled in KOReader for timers to exist.
+
+Only KOReader's explicit `summary.status = "complete"` with a valid `modified` calendar date (`YYYY-MM-DD`) sends Finished. This is the last summary edit date: changing a rating or review can change it. No completion is inferred from percentage, last page or inactivity. An explicit Finished mark blocks position sync even if the date is invalid. Automatic sync defers Finished after a full 500-timer batch until it can check for more rows. A stale or unmatched Finished receipt is reported separately from accepted page rows. For old Finished dates use the confirmed history upload.
 
 ## Features
 
@@ -57,7 +73,7 @@ All-in-one, zero-config KOReader plugin for [Spine](https://github.com/abs3ntdev
 ## Privacy & Storage
 
 - Settings (`server_url`, `username`, `auth_key`, `download_dir`, `sync_shelf_slug`, `auto_sync_shelf`, etc.) are stored in KOReader's settings directory as `spine_sync.lua`.
-- `spine_sync_state.lua` stores account-specific progress (including pending offline turns) and uploaded session IDs, plus a local file hash cache. Switching servers or users starts a new reading-session window; KOReader's statistics database has no account identifiers.
+- `spine_sync_state.lua` stores account-specific progress (including pending offline turns), session acknowledgements, page cursors, Finished receipts and recent book results, plus a local file hash cache. Switching servers or users starts a new statistics window even when switching back. KOReader timers have no account identifiers. The first configured account can import pre-existing history. After a switch, even confirmed uploads exclude older timers and Finished dates on or before the switch day (there is no time of day). If the database is unreadable at the switch, timers already present at the next successful read stay local. Keep separate KOReader profiles for separate users.
 - Each `.sdr` stores its server/user and book identity, annotation keys and revision. A new sidecar first syncs without sending deletions. The plugin skips sidecars owned by another account and, after an account change, unmarked sidecars with existing reading data. Use separate book copies for separate accounts.
 - Server byte limits still apply. When Spine echoes a truncated highlight or note, the plugin keeps the full local value. Keep the original `.sdr` to retain text beyond the server limit.
 - New downloads require a partial MD5 from Spine. The plugin verifies the staged file against it and the advertised size before renaming. Another edition with the same filename gets a checksum suffix instead of replacing the original.

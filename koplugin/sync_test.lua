@@ -1,4 +1,4 @@
--- From koplugin/: luajit sync_test.lua. No device, network or Lua rocks needed.
+-- From koplugin/: luajit sync_test.lua. Uses system SQLite, no device, network or Lua rocks.
 local path, hash, other = '/books/Test.epub', ('a'):rep(32), ('b'):rep(32)
 local opds_path, config_path = '/settings/opds.lua', '/settings/spine_sync.lua'
 local disk, files, history, now, rows, fail_sidecar
@@ -39,7 +39,13 @@ mods.datastorage = { getSettingsDir = function() return '/settings' end }
 mods.luasettings, mods.docsettings = { open = open }, { open = open }
 mods['ui/widget/container/widgetcontainer'] = { extend = second }
 mods['ui/widget/infomessage'], mods['ui/widget/multiinputdialog'] = { new = second }, {}
-mods['ui/uimanager'] = { show = noop }
+local shown, tasks
+mods['ui/widget/confirmbox'], mods['ui/widget/menu'] = { new = second }, { new = second }
+mods['ui/uimanager'] = { show = function(_, widget) shown = widget end, close = noop,
+    scheduleIn = function(_, _, task) table.insert(tasks, task) end,
+    unschedule = function(_, task)
+        for i, t in ipairs(tasks) do if task == t then table.remove(tasks, i); break end end
+    end }
 mods.logger = { dbg = noop, warn = noop, info = noop }
 mods.gettext = identity
 mods['ffi/MD5'] = { sumhexa = identity }
@@ -53,16 +59,17 @@ mods['libs/libkoreader-lfs'] = {
         return key and a[key] or a
     end,
 }
-mods['lua-ljsqlite3/init'] = { open = function()
-    return { close = noop, prepare = function()
-        local i = 0
-        return { close = noop, step = function() i = i + 1; return rows[i] end }
-    end }
+local sqlite = dofile('stats_fixture.lua')
+mods['lua-ljsqlite3/init'] = { open = function(_, mode)
+    if rows == false and mode == 'ro' then error('database unavailable') end
+    return sqlite(rows or {})
 end }
 io.open = function(p)
+    if rows == nil then return nil, 'not found', 2 end
     if p == '/settings/statistics.sqlite3' then return { close = noop } end
 end
-os.time = function() return now end
+local realTime = os.time
+os.time = function(t) return t and realTime(t) or now end
 os.rename = function(a, b) files[b], files[a] = files[a], nil; return true end
 os.remove = function(p) files[p] = nil end
 local Spine = dofile('spine.koplugin/main.lua')
@@ -84,6 +91,7 @@ end
 
 local n, failures = 0, 0
 local function test(name, fn)
+    shown, tasks = nil, {}
     now, rows, history, fail_sidecar = 1700000000, {}, { { file = path } }, nil
     mods.readhistory = { hist = history }
     files = { [path] = { digest = hash, size = 100 } }
@@ -442,6 +450,337 @@ test('sessions split at the seven-day protocol limit without discarding the tail
     rows = { { hash, now-week-20, week }, { hash, now-20, 20 } }
     local items = reader(true):readUnsentSessions()
     assert(#items == 2 and items[1].seconds == week and items[2].seconds == 20)
+end)
+
+local function action(s, text)
+    for _, item in ipairs(s:buildMenuItems()) do
+        if item.text == text then return item.callback() end
+    end
+    error('missing menu action: '..text)
+end
+local function drain()
+    for i = 1, 1000 do
+        if not tasks[1] then return end
+        table.remove(tasks, 1)()
+    end
+    error('scheduled work never finished')
+end
+local function online(closed)
+    local s = reader(closed)
+    s.isOnline = function() return true end
+    return s
+end
+local function receipt(p)
+    return 200, { document = p.document, accepted = #p.pages, finished = p.summary ~= nil }
+end
+local full, notes = 'Upload full reading history', 'Upload saved highlights and bookmarks'
+local finished = { status = 'complete', modified = '2020-02-29' }
+
+test('rolling cutoff never issues a second ID for the tail of a checkpoint', function()
+    local t = now-90*86400
+    rows = { { hash, t-50, 20 }, { hash, t+20, 40 }, { hash, t+370, 10 } }
+    local items = reader(true):readUnsentSessions()
+    assert(#items == 1 and items[1].started_at == t+370, 'orphan tail uploaded')
+end)
+
+test('confirmed history streams complete checkpoints, page chunks, stats-only and Finished books', function()
+    disk[path].summary = finished
+    local t = now-400*86400
+    for i = 1, 503 do rows[i] = { hash:upper(), t+i, 1, i, 600 } end
+    rows[504] = { other, now-100, 30, 0, 0 }
+    local s, pages, sessions, summaries = online(true), {}, {}, 0
+    s.httpRequest = function(_, method, url, p)
+        assert(p.device_id == 'reader')
+        if method == 'PUT' and url:match('/stats/sessions$') then
+            local ids = {}
+            for _, item in ipairs(p.items) do
+                table.insert(sessions, item); table.insert(ids, item.session_id)
+            end
+            return 200, { accepted_session_ids = ids }
+        end
+        assert(method == 'POST' and url:match('/api/v1/stats/koreader/pages$'))
+        assert(#p.pages <= 500 and (#p.pages > 0 or p.summary))
+        if p.summary then
+            assert(#sessions == 2 and pages[t+503] and pages[now-100], 'Finished sent before all timers')
+            assert(p.document == hash and p.summary.modified == finished.modified and type(p.summary.utc_offset_minutes) == 'number')
+            summaries = summaries + 1
+        end
+        for _, row in ipairs(p.pages) do
+            assert(row.utc_offset_minutes and not pages[row.start_time])
+            pages[row.start_time] = p.document
+        end
+        return receipt(p)
+    end
+    action(s, full)
+    assert(not next(pages) and #sessions == 0 and shown.ok_callback, 'missing confirmation')
+    shown.ok_callback(); drain()
+    assert(summaries == 1 and pages[t+1] == hash and pages[t+503] == hash and pages[now-100] == other)
+    assert(#sessions == 2 and sessions[1].seconds == 503 and sessions[1].session_id == 'ko-aaaaaaaaaaaa-'..(t+1))
+    assert(sessions[2].session_id == 'ko-bbbbbbbbbbbb-'..(now-100))
+end)
+
+test('failed timer upload defers Finished; missing statistics still permits a summary', function()
+    disk[path].summary = finished
+    rows = { {hash, now-60, 5} }
+    local s, timers, summaries = online(true), 0, 0
+    s.httpRequest = function(_, _, _, p)
+        if p.summary then summaries = summaries+1; return receipt(p) end
+        timers = timers+1
+        return 503
+    end
+    action(s, full); shown.ok_callback(); drain()
+    assert(timers == 1 and summaries == 0 and shown.text:find('503'))
+    rows = nil
+    action(s, full); shown.ok_callback(); drain()
+    assert(summaries == 1 and shown.text:find('Errors: 0'))
+end)
+
+test('automatic Finished waits for the last page chunk', function()
+    disk[path].summary = {status='complete', modified='2023-11-13'}
+    for i = 1, 501 do rows[i] = {hash, now-1000+i, 1, i, 501} end
+    local s, posts = online(), {}
+    s.httpRequest = function(_, _, _, p) posts[#posts+1] = p; return receipt(p) end
+    assert(s:pushRecentPages(true))
+    assert(#posts == 1 and #posts[1].pages == 500 and not posts[1].summary)
+    assert(s:pushRecentPages(true))
+    assert(#posts == 2 and #posts[2].pages == 1 and posts[2].summary)
+end)
+
+test('saved upload visits completed sidecars beyond the sweep and ignores both deletion directions', function()
+    local s, count = online(), 0
+    s.ui.annotation.annotations = { { page = '/live' } }
+    for i = 1, 23 do
+        local file = '/books/'..i..'.epub'
+        local doc = ('%032x'):format(i)
+        history[#history+1] = { file = file }
+        files[file] = { digest = doc, size = 20 }
+        disk[file] = { summary = finished, annotations = {
+            { drawer = 'lighten', pos0 = '/x', pos1 = '/y', text = 'quote' }, { page = '/saved' } },
+            spine_sync = { scope = i == 23 and 'foreign' or s.scope, document = doc, revision = 3,
+                annotation_keys = { 'old' }, bookmark_keys = { 'missing' } } }
+    end
+    s.httpRequest = function(_, method, url, p)
+        noDeletes(p)
+        assert(method == 'POST' and p.bookmarks[1].pos == (url:match(hash..'$') and '/live' or '/saved'))
+        if p.bookmarks[1].pos == '/saved' then assert(p.annotations[1].text == 'quote') end
+        count = count + 1
+        return 200, { matched = true, bookmarks = { delete = { p.bookmarks[1].key } } }
+    end
+    action(s, notes); assert(count == 0 and shown.ok_callback)
+    shown.ok_callback(); drain()
+    assert(count == 23 and #s.ui.annotation.annotations == 1)
+    assert(#disk['/books/1.epub'].annotations == 2 and disk['/books/1.epub'].spine_sync.revision == 3)
+end)
+
+test('account switches constrain even confirmed history and invalidate pending confirmation', function()
+    local s = online(true)
+    disk[path].summary = finished
+    rows = { { hash, now-20, 20 }, { other, now-200, 30 } }
+    -- Even if the clock moved backwards, existing rows predate Bob's window.
+    rows[3] = { ('c'):rep(32), now+60, 10 }
+    action(s, full)
+    local pending = shown.ok_callback
+    s.settings:saveSetting('username', 'bob'); s.settings:flush(); s:activateAccount()
+    now = now + 300
+    rows[4] = { other, now-30, 30 }
+    local seen = {}
+    s.httpRequest = function(_, method, url, p)
+        table.insert(seen, p)
+        if p.items then return 200, { accepted_session_ids = { p.items[1].session_id } } end
+        return receipt(p)
+    end
+    pending(); drain(); assert(#seen == 0)
+    action(s, full); shown.ok_callback(); drain()
+    assert(#seen == 2)
+    for _, p in ipairs(seen) do
+        assert(not p.summary and (p.pages and #p.pages == 1 and p.pages[1].start_time == now-30
+            or p.items and #p.items == 1 and p.items[1].started_at == now-30))
+    end
+end)
+
+test('switching back excludes old owned Finished marks and cancels an in-flight backfill', function()
+    local s = online(true)
+    disk[path].spine_sync = { scope = s.scope, document = hash }
+    disk[path].summary = finished
+    rows = { {hash, now-60, 30} }
+    local seen = {}
+    s.httpRequest = function(_, _, _, p)
+        seen[#seen+1] = p
+        if p.items then return 200, {accepted_session_ids={p.items[1].session_id}} end
+        return receipt(p)
+    end
+    action(s, full); shown.ok_callback()
+    while #seen == 0 and tasks[1] do table.remove(tasks, 1)() end
+    for _, user in ipairs({'bob', 'alice'}) do
+        s.settings:saveSetting('username', user); s:activateAccount()
+    end
+    drain()
+    action(s, full); shown.ok_callback(); drain()
+    assert(#seen == 1 and seen[1].items, 'old history reached the new account window')
+end)
+
+test('unreadable switch boundary does not release pre-existing future timers on recovery', function()
+    local s = online(true)
+    rows = false
+    s.settings:saveSetting('username', 'bob'); s.settings:flush(); s:activateAccount()
+    rows = { {other, now+60, 30} }
+    now = now+100
+    s = online(true)
+    local sent = {}
+    s.httpRequest = function(_, _, _, p)
+        sent[#sent+1] = p
+        if p.items then return 200, {accepted_session_ids={p.items[1].session_id}} end
+        return receipt(p)
+    end
+    action(s, full); shown.ok_callback(); drain()
+    assert(#sent == 0, 'unknown boundary treated as empty database')
+    rows[2] = {other, now+10, 5}
+    now = now+30
+    action(s, full); shown.ok_callback(); drain()
+    assert(#sent == 1 and sent[1].pages[1].start_time == now-20)
+end)
+
+test('close retries bad receipts across restarts, drains equal-time rows once and skips corrupt timers', function()
+    rows = { { hash, now-100*86400, 10 }, { hash, now-80, 10, 101, 100 }, { hash, now-70, 90000 } }
+    for i = 1, 502 do table.insert(rows, { hash, now-20, 5, i, 502 }) end
+    local posts = {}
+    for attempt = 1, 6 do
+        local s = online()
+        s.httpRequest = function(_, method, url, p)
+            if not url:match('/pages$') then return snapshot() end
+            posts[#posts+1] = copy(p.pages)
+            if attempt == 1 then return 200, { document = other, accepted = #p.pages, finished = false } end
+            if attempt == 2 then return 200, { document = hash, accepted = 0, finished = false } end
+            if attempt == 3 then return 200, { document = hash, accepted = #p.pages } end
+            return receipt(p)
+        end
+        s:onCloseDocument()
+        assert(#posts <= attempt, 'background request budget exceeded')
+    end
+    assert(#posts == 5, 'missing upload, replay or invalid receipt acknowledged')
+    for i = 1, 4 do assert(#posts[i] == 500 and posts[i][1].page == 1) end
+    assert(#posts[5] == 2 and posts[5][1].page == 501)
+end)
+
+test('Finished blocks pending progress even on suspend; stale receipt retries, invalid dates stay local', function()
+    turn()
+    local posts, progress = {}, 0
+    for _, date in ipairs({'2023-02-29', '2023-11-14', '2023-11-14', '2023-11-14'}) do
+        disk[path].summary = { status = 'complete', modified = date }
+        local s = online()
+        s.httpRequest = function(_, method, url, p)
+            if url:match('/syncs/progress') then progress = progress+1 end
+            if not url:match('/pages$') then return snapshot() end
+            posts[#posts+1] = p
+            return 200, { document = hash, accepted = 0, finished = #posts > 1 }
+        end
+        local before = #posts
+        s:onSuspend(); assert(#posts == before)
+        s:onCloseDocument()
+    end
+    assert(progress == 0, 'progress overwrote explicit completion')
+    assert(#posts == 2 and posts[1].summary.modified == '2023-11-14' and #posts[1].pages == 0)
+end)
+
+test('a rejected first session batch cannot starve later checkpoints or the last partial batch', function()
+    local start, accepted = now-50000, {}
+    for i = 1, 41 do rows[i] = { hash, start+i*1000, 30 } end
+    for i = 1, 4 do
+        local s = reader(true)
+        s.httpRequest = function(_, _, _, p)
+            if p.items[1].started_at == start+1000 then return 500 end
+            local ids = {}
+            for _, item in ipairs(p.items) do
+                accepted[item.started_at] = true
+                ids[#ids+1] = item.session_id
+            end
+            return 200, { accepted_session_ids = ids }
+        end
+        s:pushReadingSessions({ max_batches = 2 })
+    end
+    assert(accepted[start+21000] and accepted[start+41000], 'later session batch starved')
+end)
+
+test('background rotates past failures, skips foreign closed books and tracks growing timers', function()
+    local foreign = ('0'):rep(32)
+    files[path].digest = foreign
+    disk[path].spine_sync = { scope = 'someone else', document = foreign }
+    rows = { { foreign, now-40, 10 }, { hash, now-20, 5 }, { other, now-10, 3 } }
+    local posts = {}
+    for i = 1, 5 do
+        local s = online(true)
+        if i == 4 then rows[3][3] = 7 end
+        s.httpRequest = function(_, _, url, p)
+            if url:match('/pages$') then
+                posts[#posts+1] = p
+                if p.document == hash then return 503 end
+                return receipt(p)
+            end
+            return 200, { books = {} }
+        end
+        s:pullActiveAndSweep('resume', { sweep = true })
+    end
+    assert(posts[1].document == hash and posts[2].document == other, 'foreign book uploaded or later book blocked')
+    assert(posts[4].document == other and posts[4].pages[1].duration == 7)
+end)
+
+test('book retry requires confirmation and uploads only that book after a restart', function()
+    rows = { { hash, now-110*86400, 30 }, { other, now-120*86400, 20 } }
+    local s = online(true)
+    s.httpRequest = function(_, _, url, p)
+        if p.items then return 200, { accepted_session_ids = { p.items[1].session_id, p.items[2].session_id } } end
+        if p.document == hash then return 503 end
+        return receipt(p)
+    end
+    action(s, full); shown.ok_callback(); drain()
+    assert(shown.text:match('503'), 'hidden page error')
+    s = online(true)
+    local posts = {}
+    s.httpRequest = function(_, _, url, p)
+        posts[#posts+1] = p
+        if p.items then return 200, { accepted_session_ids = { p.items[1].session_id } } end
+        return receipt(p)
+    end
+    action(s, 'Book diagnostics and retry')
+    for _, item in ipairs(shown.item_table) do
+        if item.text:find(hash:sub(1,12)) then item.callback(); break end
+    end
+    local actions = shown.item_table
+    actions[1].callback()
+    assert(shown.text:match('503'), 'failure not attributed to the book')
+    actions[2].callback()
+    assert(#posts == 0 and shown.ok_callback)
+    shown.ok_callback(); drain()
+    assert(#posts == 2 and #posts[1].items == 1 and posts[1].items[1].document == hash and posts[2].document == hash)
+end)
+
+test('suspend cancels queued confirmed work without resuming historical uploads', function()
+    local s, requests = online(true), 0
+    rows = { { hash, now-200*86400, 20 } }
+    s.httpRequest = function() requests = requests + 1 end
+    action(s, full); shown.ok_callback()
+    assert(#tasks > 0)
+    s:onSuspend(); drain()
+    assert(requests == 0)
+    action(s, full); assert(shown.ok_callback, 'cancelled job still blocking sync')
+end)
+
+test('a live Finished summary with no page rows syncs on reconnect and does not replay', function()
+    disk[path].summary = { status = 'complete', modified = '2023-11-13' }
+    local count = 0
+    for i = 1, 2 do
+        local s = online()
+        s.httpRequest = function(_, _, url, p)
+            if url:match('/pages$') then
+                assert(p.summary.status == 'complete' and #p.pages == 0)
+                count = count + 1
+                return receipt(p)
+            end
+            return snapshot()
+        end
+        s:pullActiveAndSweep('network_connected', { sweep = true, push_sessions = true })
+    end
+    assert(count == 1, 'summary requires a statistics row or replays')
 end)
 
 local book = { id = 'test', partial_md5 = other, file_name = 'Test.epub', size_bytes = 100 }
