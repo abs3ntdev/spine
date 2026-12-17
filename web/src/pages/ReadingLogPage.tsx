@@ -3,22 +3,24 @@ import { Link } from 'react-router'
 import { useQuery } from '@tanstack/react-query'
 import { Activity, ChevronLeft, ChevronRight, Clock, Loader2 } from 'lucide-react'
 import { BookCover } from '../components/BookCover'
+import { ReadingCalendar } from '../components/ReadingCalendar'
+import { calendarDate, ReadingInsights } from '../components/ReadingInsights'
 import { api } from '../lib/api'
 import {
   coverUrl,
   formatAuthors,
   formatDuration,
   formatSeriesIndex,
-  formatShortDate,
 } from '../lib/format'
 
 export function ReadingLogPage() {
   const currentYear = new Date().getFullYear()
+  const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone
   const [year, setYear] = useState(currentYear)
 
   const logQuery = useQuery({
-    queryKey: ['reading-log', year],
-    queryFn: () => api.getReadingLog(year),
+    queryKey: ['reading-log', year, timezone],
+    queryFn: () => api.getReadingLog(year, timezone),
   })
 
   const log = logQuery.data
@@ -33,7 +35,7 @@ export function ReadingLogPage() {
             Reading Log
           </h1>
           <p className="text-sm text-fg-muted">
-            Finished volumes and recorded reading time by year.
+            Reading time, page visits and finished books.
           </p>
         </div>
 
@@ -51,6 +53,7 @@ export function ReadingLogPage() {
             <button
               type="button"
               onClick={() => setYear((y) => y - 1)}
+              disabled={year <= 1900}
               aria-label="Previous year"
               className="rounded-md p-1.5 text-fg-muted hover:bg-fill-hover hover:text-fg transition-colors cursor-pointer"
             >
@@ -72,30 +75,11 @@ export function ReadingLogPage() {
         </div>
       </header>
 
-      {/* Monochrome Summary Strip */}
-      <section className="grid grid-cols-3 divide-x divide-border rounded-xl border border-border bg-surface-raised overflow-hidden">
-        <div className="px-5 py-4 space-y-1">
-          <p className="text-xs font-medium text-fg-muted">Finished</p>
-          <p className="font-display text-2xl sm:text-3xl text-fg tabular-nums">
-            {logQuery.isLoading ? '—' : (log?.finished_count ?? 0)}
-          </p>
-        </div>
-        <div className="px-5 py-4 space-y-1">
-          <p className="text-xs font-medium text-fg-muted">Reading time</p>
-          <p className="font-display text-2xl sm:text-3xl text-fg tabular-nums">
-            {logQuery.isLoading ? '—' : formatDuration(log?.total_seconds)}
-          </p>
-        </div>
-        <div className="px-5 py-4 space-y-1">
-          <p className="text-xs font-medium text-fg-muted">Sessions</p>
-          <p className="font-display text-2xl sm:text-3xl text-fg tabular-nums">
-            {logQuery.isLoading ? '—' : (log?.total_sessions ?? 0)}
-          </p>
-        </div>
-      </section>
+      {log && <ReadingCalendar key={year} log={log} />}
+      {log && <ReadingInsights log={log} />}
 
       {/* Chronological Finished Books List */}
-      <section className="space-y-3">
+      <section id="finished-books" className="space-y-3 scroll-mt-16">
         <div className="flex items-baseline justify-between">
           <h2 className="font-display text-xl text-fg">Finished in {year}</h2>
           {!logQuery.isLoading && (
@@ -129,11 +113,11 @@ export function ReadingLogPage() {
         ) : (
           <div className="divide-y divide-border rounded-xl border border-border bg-surface-raised overflow-hidden">
             {books.map((entry) => {
-              const { book, reading_progress: progress } = entry
+              const { book } = entry
               return (
                 <div
                   key={book.id}
-                  className="flex items-center gap-4 px-4 sm:px-5 py-3.5 hover:bg-fill-row-hover transition-colors"
+                  className="grid grid-cols-[auto_1fr] sm:grid-cols-[auto_1fr_auto] items-center gap-x-4 gap-y-2 px-4 sm:px-5 py-3.5 hover:bg-fill-row-hover transition-colors"
                 >
                   <Link to={`/books/${book.id}`} className="shrink-0">
                     <BookCover
@@ -159,7 +143,7 @@ export function ReadingLogPage() {
                       {book.series_name && (
                         <Link
                           to={`/?series=${encodeURIComponent(book.series_name)}`}
-                          className="text-xs text-fg-muted hover:text-fg hover:underline shrink-0"
+                          className="text-xs text-fg-muted hover:text-fg hover:underline truncate"
                         >
                           {book.series_name}
                           {book.series_index != null
@@ -171,11 +155,11 @@ export function ReadingLogPage() {
                     <p className="text-xs text-fg-muted truncate">{formatAuthors(book)}</p>
                   </div>
 
-                  <div className="text-right shrink-0 space-y-0.5">
+                  <div className="col-start-2 flex flex-wrap items-center gap-x-3 sm:col-start-auto sm:block sm:text-right">
                     <p className="font-mono text-xs font-medium text-fg tabular-nums">
-                      {formatShortDate(progress.finished_at ?? progress.updated_at)}
+                      {calendarDate(entry.finished_on)}
                     </p>
-                    <p className="inline-flex items-center justify-end gap-1 font-mono text-[11px] text-fg-subtle tabular-nums">
+                    <p className="inline-flex items-center justify-end gap-1 font-mono text-[11px] text-fg-muted tabular-nums">
                       {entry.session_count > 0 || entry.total_seconds > 0 ? (
                         <>
                           <Clock className="h-3 w-3 shrink-0" />

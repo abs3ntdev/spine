@@ -224,6 +224,7 @@ type DailyPageStats struct {
 
 // ReadingLogBook pairs a finished book with its progress and reading duration.
 type ReadingLogBook struct {
+	FinishedOn      string          `json:"finished_on"`
 	Book            Book            `json:"book"`
 	ReadingProgress ReadingProgress `json:"reading_progress"`
 	TotalSeconds    int             `json:"total_seconds"`
@@ -232,6 +233,7 @@ type ReadingLogBook struct {
 
 // ReadingLog summarizes books finished and reading time for a given calendar year.
 type ReadingLog struct {
+	Analytics     ReadingAnalytics `json:"analytics"`
 	Year          int              `json:"year"`
 	FinishedCount int              `json:"finished_count"`
 	TotalSeconds  int              `json:"total_seconds"`

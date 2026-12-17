@@ -447,6 +447,9 @@ func (s *Server) handleDownloadBook(w http.ResponseWriter, r *http.Request) {
 	safeName := strings.ReplaceAll(filepath.Base(bf.FileName), `"`, "")
 	w.Header().Set("Content-Type", "application/epub+zip")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, safeName))
+	if bf.SHA256 != "" {
+		w.Header().Set("ETag", fmt.Sprintf("%q", bf.SHA256))
+	}
 	http.ServeContent(w, r, safeName, fi.ModTime(), f)
 }
 

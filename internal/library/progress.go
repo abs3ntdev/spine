@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -184,42 +183,34 @@ func (s *Service) ListProgressEvents(ctx context.Context, userID, bookID uuid.UU
 	return events, rows.Err()
 }
 
-// GetReadingLog returns books finished by userID in the given calendar year along with
-// per-book and overall reading session totals for that year.
-func (s *Service) GetReadingLog(ctx context.Context, userID uuid.UUID, year int) (*model.ReadingLog, error) {
-	if year <= 0 {
-		year = time.Now().UTC().Year()
-	}
-
-	booksQ, booksArgs, err := bqb.New(
-		`SELECT b.id, b.hardcover_id, b.hardcover_edition_id, b.title, b.sort_title,
+func (s *Service) finishedBooks(
+	ctx context.Context, userID uuid.UUID, year int, timezone string,
+) ([]model.ReadingLogBook, error) {
+	rows, err := s.pool.Query(
+		ctx,
+		`WITH finished AS (
+		    SELECT *, COALESCE(
+		        CASE WHEN finished_at = koreader_finished_at THEN koreader_finished_on END,
+		        (COALESCE(finished_at, updated_at) AT TIME ZONE $2)::date
+		    ) AS finished_on
+		    FROM reading_progress WHERE user_id = $1 AND status = 'finished'
+		 )
+		 SELECT b.id, b.hardcover_id, b.hardcover_edition_id, b.title, b.sort_title,
 		        b.authors, b.authors_text, b.series_name, b.series_index, b.description,
 		        b.tags, b.isbn13, b.published_year, b.page_count, b.cover_path,
 		        b.locked_fields, b.metadata_rev, b.created_at, b.updated_at,
 		        rp.user_id, rp.percentage, rp.progress_locator, rp.device, rp.device_id,
 		        rp.status, rp.spine_index, rp.char_offset, rp.true_percentage,
 		        rp.chapter_title, rp.context_snippet, rp.started_at, rp.finished_at, rp.updated_at,
-		        COALESCE(rs.total_seconds, 0)::INT AS total_seconds,
-		        COALESCE(rs.session_count, 0)::INT AS session_count
-		 FROM reading_progress rp
+		        to_char(rp.finished_on, 'YYYY-MM-DD')
+		 FROM finished rp
 		 JOIN books b ON b.id = rp.book_id
-		 LEFT JOIN (
-		     SELECT book_id, SUM(seconds) AS total_seconds, COUNT(*) AS session_count
-		     FROM reading_sessions
-		     WHERE user_id = ? AND book_id IS NOT NULL
-		     GROUP BY book_id
-		 ) rs ON rs.book_id = b.id
-		 WHERE rp.user_id = ?
-		   AND rp.status = ?
-		   AND EXTRACT(YEAR FROM COALESCE(rp.finished_at, rp.updated_at)) = ?
-		 ORDER BY COALESCE(rp.finished_at, rp.updated_at) DESC, b.id DESC`,
-		userID, userID, model.ProgressStatusFinished, year,
-	).ToPgsql()
-	if err != nil {
-		return nil, fmt.Errorf("build reading log books query: %w", err)
-	}
-
-	rows, err := s.pool.Query(ctx, booksQ, booksArgs...)
+		 WHERE EXTRACT(YEAR FROM rp.finished_on) = $3::int
+		 ORDER BY rp.finished_on DESC, COALESCE(rp.finished_at, rp.updated_at) DESC, b.id DESC`,
+		userID,
+		timezone,
+		year,
+	)
 	if err != nil {
 		return nil, fmt.Errorf("query reading log books: %w", err)
 	}
@@ -241,7 +232,7 @@ func (s *Service) GetReadingLog(ctx context.Context, userID uuid.UUID, year int)
 			&rp.UserID, &rp.Percentage, &rp.ProgressLocator, &rp.Device, &rp.DeviceID,
 			&rp.Status, &rp.SpineIndex, &rp.CharOffset, &rp.TruePercentage,
 			&rp.ChapterTitle, &rp.ContextSnippet, &rp.StartedAt, &rp.FinishedAt, &rp.UpdatedAt,
-			&item.TotalSeconds, &item.SessionCount,
+			&item.FinishedOn,
 		); err != nil {
 			return nil, fmt.Errorf("scan reading log row: %w", err)
 		}
@@ -267,28 +258,5 @@ func (s *Service) GetReadingLog(ctx context.Context, userID uuid.UUID, year int)
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate reading log rows: %w", err)
 	}
-
-	totQ, totArgs, err := bqb.New(
-		`SELECT COALESCE(SUM(seconds), 0)::INT, COUNT(*)::INT
-		 FROM reading_sessions
-		 WHERE user_id = ?
-		   AND EXTRACT(YEAR FROM started_at) = ?`,
-		userID, year,
-	).ToPgsql()
-	if err != nil {
-		return nil, fmt.Errorf("build reading log totals query: %w", err)
-	}
-
-	var totalSeconds, totalSessions int
-	if err := s.pool.QueryRow(ctx, totQ, totArgs...).Scan(&totalSeconds, &totalSessions); err != nil {
-		return nil, fmt.Errorf("query reading log totals: %w", err)
-	}
-
-	return &model.ReadingLog{
-		Year:          year,
-		FinishedCount: len(books),
-		TotalSeconds:  totalSeconds,
-		TotalSessions: totalSessions,
-		Books:         books,
-	}, nil
+	return books, nil
 }

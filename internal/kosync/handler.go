@@ -125,7 +125,7 @@ func (h *Handler) requireKOSyncAuth(next http.Handler) http.Handler {
 			writeErrorEnvelope(w, http.StatusUnauthorized, CodeUnauthorized, "Unauthorized")
 			return
 		}
-		next.ServeHTTP(w, r.WithContext(auth.ContextWithUser(r.Context(), user)))
+		auth.ServeDevice(w, r.WithContext(auth.ContextWithUser(r.Context(), user)), next)
 	})
 }
 
@@ -642,9 +642,19 @@ func insertProgressEvent(
 	decision ProgressDecision,
 ) error {
 	evQ, evArgs, err := bqb.New(
-		`INSERT INTO progress_events (user_id, book_id, document_hash, device, device_id, percentage, progress_locator, accepted, reject_reason)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		userID, db.NullUUID(bookID), req.Document, req.Device, req.DeviceID, ClampPercentage(*req.Percentage), req.Progress, decision.Accepted, decision.RejectReason,
+		`INSERT INTO progress_events (user_id, book_id, document_hash, device, device_id,
+		    percentage, progress_locator, accepted, reject_reason, smoothed)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		userID,
+		db.NullUUID(bookID),
+		req.Document,
+		req.Device,
+		req.DeviceID,
+		ClampPercentage(*req.Percentage),
+		req.Progress,
+		decision.Accepted,
+		decision.RejectReason,
+		decision.PingPongSmoothed,
 	).ToPgsql()
 	if err != nil {
 		return err

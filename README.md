@@ -65,7 +65,7 @@ CREATE DATABASE spine OWNER spine;
 | `SPINE_COVERS_DIR` | `/data/covers` | No | Extracted/downloaded cover storage directory. |
 | `SPINE_CACHE_DIR` | `/data/cache` | No | Picco variant cache and upload/archive staging directory. |
 
-**Upgrading Spine:** Stop all old instances and back up PostgreSQL and your library before starting the new version. Spine runs migrations at startup. Reading sessions now use `(user_id, device_id, session_id)` as their unique key. Do not run older versions against the migrated database.
+**Upgrading Spine:** Stop all old instances and back up PostgreSQL and your library before starting the new version. Spine runs migrations at startup. Reading sessions now use `(user_id, device_id, session_id)` as their unique key. Migration 9 flags smoothed progress updates so they don’t override Finished marks. Migration 10 adds device activity and EPUB transfer records. Do not run older versions against the migrated database.
 
 **Upgrading from a URL `search_path`:** If you used `search_path` in `SPINE_DATABASE_URL` to select your library, set `SPINE_DATABASE_SCHEMA` to the existing schema name (exact case, e.g. `SpineBooks`) and remove `search_path` from the URL before restarting. With the default `public`, Spine stops before migrations if the URL would select Spine tables in another schema. Empty or unrelated paths still use `public`. To switch to `public` intentionally, remove `search_path` and leave the schema set to `public`. This does not move your data.
 
@@ -106,6 +106,12 @@ If Spine and qBittorrent mount the exact same path (e.g., `/mnt/user/downloads:/
 
 In Spine, open **Settings → Devices & sync**. Copy your personal catalog URLs and **Sync Username**, and set a **Device sync password (KOSync)**. Use these credentials on each reader. Keep the tokenized catalog URLs private.
 
+#### OPDS browsing and downloads
+
+Open the standard or Picco catalog to find **Continue Reading**, **Recently Finished** and **Next in Series**. **Next in Series** suggests the next available volume after the highest one you’ve finished, skipping series with a book in progress. Catalogs offer JPEG thumbnails (up to 192 px) alongside full covers.
+
+Compatible clients can resume interrupted EPUB downloads from OPDS, the KOReader API or the web library. With `Range` and `If-Range`, Spine resumes only if the file’s SHA-256 `ETag` still matches. Otherwise it sends the full file.
+
 #### CrossPoint / BOOX Picco
 
 1. Open **Settings → Connectivity → CrossPoint Sync**. Paste the **CrossPoint Sync Server URL** (`https://books.example.com`) into **Sync Server URL**. Existing `https://books.example.com/kosync` setups also work. Set **Server Type** to **CrossPoint** or **Other**. Plain **KOSync** omits CrossPoint extensions. Set **Document Matching** to **Binary** (partial MD5), enter your credentials and select **Authenticate**, not **Sign Up**.
@@ -114,15 +120,27 @@ In Spine, open **Settings → Devices & sync**. Copy your personal catalog URLs 
 
 #### KOReader
 
-- **Bundled [Spine Sync 0.5.0](koplugin/spine.koplugin/README.md)** syncs progress, highlights, bookmarks and reading sessions. Download `spine.koplugin.zip` from **Devices & sync**, unzip it into `koreader/plugins/` and restart KOReader. In **Tools → Spine Sync**, use **Configure Spine account** if needed (server `https://books.example.com`, without `/kosync`), then **Test connection**. The plugin registers the bundled OPDS URL as **Spine**. Use **Add/update Spine OPDS catalog** to refresh it and **Check for plugin update** for over-the-air (OTA) updates from your Spine server.
+- **Bundled [Spine Sync 0.5.1](koplugin/spine.koplugin/README.md)** syncs progress, highlights, bookmarks and reading sessions. Download `spine.koplugin.zip` from **Devices & sync**, unzip it into `koreader/plugins/` and restart KOReader. In **Tools → Spine Sync**, use **Configure Spine account** if needed (server `https://books.example.com`, without `/kosync`), then **Test connection**. The plugin registers the bundled OPDS URL as **Spine**. Use **Add/update Spine OPDS catalog** to refresh it and **Check for plugin update** for over-the-air (OTA) updates from your Spine server.
 - **Native progress sync** needs no extra plugin. Set **Tools → Progress sync → Custom sync server** to `https://books.example.com/kosync`, log in and choose **Binary** matching. Add `https://books.example.com/opds/t/<your-token>` manually in OPDS.
 - **Optional CrossPoint companion for KOReader** is separate from Spine Sync. It can upload clippings, bookmarks, page history and explicit Finished marks to Spine. Highlights without location data are stored as text only.
 
 To avoid double reporting, turn off native progress sync when using Spine Sync and don’t upload the same reading sessions through both plugins.
 
-**Upgrading to Spine Sync 0.5.0:** Update the server first (migration 8), then update the plugin. Enable KOReader’s reading statistics to collect page times. In **Tools → Spine Sync**, choose **Upload full reading history** for older sessions, page times and Finished marks, or **Upload saved highlights and bookmarks** for existing annotations. Review the destination account before confirming. Use **Book diagnostics and retry** to check individual books. A confirmed history upload can also mark linked books as Read on Hardcover when your account is connected. KOReader supplies the last summary edit date, which can change when you rate or review a book.
+**Upgrading to Spine Sync 0.5.1:** Update the server first, then the plugin. With auto-sync enabled, mark a book Finished and close it even when offline. The plugin retries on reconnect or resume. If a bulk upload stops with HTTP 401 or 403, check your credentials and permissions, run **Test connection**, then retry manually.
+
+Enable KOReader’s reading statistics to collect page times. In **Tools → Spine Sync**, choose **Upload full reading history** for older sessions, page times and Finished marks, or **Upload saved highlights and bookmarks** for existing annotations. Review the destination account before confirming. Use **Book diagnostics and retry** to check individual books. A confirmed history upload can also mark linked books as Read on Hardcover when your account is connected. KOReader supplies the last summary edit date, which can change when you rate or review a book.
+
+#### Reading Log
+
+Select a date in **Reading Log** to compare daily, weekly, monthly and yearly totals. Check streaks, personal records and reading time by device. **Currently reading** estimates time left once you’re past 5% and have at least five minutes of recorded sessions or page timers for that book.
 
 Open a book’s **Sessions** tab in Spine to see timed page visits by day, pages per hour and seconds per page. Visits include rereads. Page timers are not added to the session total.
+
+#### Device dashboard
+
+Open **Settings → Devices & sync → Your readers** and select **Refresh activity** to check last contact, successful syncs, accepted positions and recent rejections. Spine Sync 0.5.1 sends its device ID. Spine groups requests without an ID by client, so one entry can represent several readers.
+
+Expand **Recent EPUB downloads** to check HTTP status, byte ranges and preparation time for OPDS and KOReader transfers. Bytes and speeds measure server writes, possibly to a proxy, not delivery to your reader. Spine retains up to 32 recent device or client entries and 50 recent transfer records per account. The dashboard shows the latest 20 transfers.
 
 Spine links standard and Picco hashes to the same book and keeps old file and filename hashes for existing downloads. Reading positions can vary by edition and layout. For unmatched books, link the synced progress under **Settings → Unlinked sideload progress**.
 

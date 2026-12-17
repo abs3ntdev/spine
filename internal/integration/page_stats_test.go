@@ -36,8 +36,8 @@ func TestPageStats(t *testing.T) {
 	var notifications atomic.Int32
 	hook := func(ctx context.Context, user *model.User, id uuid.UUID, pct float64) {
 		progress, err := lib.GetReadingProgress(ctx, user.ID, id)
-		if err != nil || progress == nil || progress.Status != "finished" || pct != 1 {
-			t.Errorf("expected a committed completion at 100%%: %+v, %v, %f", progress, err, pct)
+		if err != nil || progress == nil || (progress.Status == "finished") != (pct == 1) {
+			t.Errorf("notification disagrees with committed progress: %+v, %v, %f", progress, err, pct)
 		}
 		notifications.Add(1)
 	}
@@ -211,4 +211,63 @@ func TestPageStats(t *testing.T) {
 		require.JSONEq(t, want, request(t, "POST", path, p, 200))
 		require.Equal(t, int32(1), notifications.Load())
 	})
+
+	for _, tc := range []struct {
+		name     string
+		hash     string
+		stored   float64
+		echo     float64
+		manual   bool
+		finished bool
+	}{
+		{name: "low echo cannot block a finish", hash: "e", stored: 0.91, echo: 0.89, finished: true},
+		{name: "high echo cannot promote a lower position", hash: "f", stored: 0.12, echo: 0.91},
+		{name: "same-day manual reading wins", hash: "1", stored: 0.91, echo: 0.92, manual: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := strings.Repeat(tc.hash, 32)
+			id := book(t, doc)
+			if tc.manual {
+				_, err := lib.SetManualProgress(ctx, user.ID, id, 0.93, "reading")
+				require.NoError(t, err)
+			}
+			_, err := pool.Exec(ctx, `INSERT INTO book_files
+				(book_id,variant,file_path,file_name,size_bytes,sha256,metadata_rev)
+				VALUES ($1,'standard',$2,'source.epub',1,'test',1)`, id, storageEPUB(t, 1))
+			require.NoError(t, err)
+			const locator = "/body/DocFragment[2]/body/text().2"
+			const snapped = "/body/DocFragment[2]/body/text().1"
+			request(t, "PUT", "/syncs/progress", object{
+				"document": doc, "progress": locator, "percentage": tc.stored,
+			}, 200)
+			before, err := lib.GetReadingProgress(ctx, user.ID, id)
+			require.NoError(t, err)
+			require.Equal(t, "reading", before.Status)
+			count := notifications.Load()
+			request(t, "PUT", "/crosspoint/syncs/progress", object{
+				"document": doc, "percentage": tc.echo,
+				"position": object{"spine": 1, "page": 1, "pages": 3, "pctQ": int(tc.echo * 1e6), "xpath": snapped},
+			}, 200)
+			require.Equal(t, count, notifications.Load())
+			events, err := lib.ListProgressEvents(ctx, user.ID, id, 2)
+			require.NoError(t, err)
+			require.Len(t, events, 2)
+			require.True(t, events[0].Accepted)
+			require.Empty(t, events[0].RejectReason)
+			require.Equal(t, tc.echo, events[0].Percentage)
+			require.Equal(t, snapped, events[0].ProgressLocator)
+
+			p := object{"document": doc, "device_id": "reader", "pages": []object{}, "summary": object{
+				"status": "complete", "modified": before.UpdatedAt.UTC().Format(time.DateOnly), "utc_offset_minutes": 0,
+			}}
+			want := fmt.Sprintf(`{"document":%q,"accepted":0,"finished":%t}`, doc, tc.finished)
+			require.JSONEq(t, want, request(t, "POST", path, p, 200))
+			after, err := lib.GetReadingProgress(ctx, user.ID, id)
+			require.NoError(t, err)
+			require.Equal(t, tc.finished, after.Status == "finished")
+			require.Equal(t, before.UpdatedAt, after.UpdatedAt)
+			require.Equal(t, locator, after.ProgressLocator)
+			require.Equal(t, tc.stored, after.Percentage)
+		})
+	}
 }

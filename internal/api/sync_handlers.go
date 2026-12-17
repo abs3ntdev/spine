@@ -16,7 +16,13 @@ import (
 
 func (s *Server) handleGetReadingLog(w http.ResponseWriter, r *http.Request) {
 	user := auth.UserFromContext(r.Context())
-	year := time.Now().UTC().Year()
+	zone, err := time.LoadLocation(strings.TrimSpace(r.URL.Query().Get("timezone")))
+	if err != nil || zone == time.Local {
+		writeError(w, http.StatusBadRequest, "invalid timezone")
+		return
+	}
+	now := time.Now().In(zone)
+	year := now.Year()
 	if rawYear := strings.TrimSpace(r.URL.Query().Get("year")); rawYear != "" {
 		parsed, err := strconv.Atoi(rawYear)
 		if err != nil || parsed < 1900 || parsed > 3000 {
@@ -26,7 +32,12 @@ func (s *Server) handleGetReadingLog(w http.ResponseWriter, r *http.Request) {
 		year = parsed
 	}
 
-	logResp, err := s.library.GetReadingLog(r.Context(), user.ID, year)
+	logResp, err := s.library.GetReadingLog(
+		r.Context(),
+		user.ID,
+		year,
+		now,
+	)
 	if err != nil {
 		s.log.Error("get reading log", "user_id", user.ID, "year", year, "error", err)
 		writeError(w, http.StatusInternalServerError, "failed to load reading log")

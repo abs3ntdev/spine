@@ -1421,8 +1421,9 @@ func TestEndToEndPostgres18(t *testing.T) {
 		if cd := dlResp.Header.Get("Content-Disposition"); !strings.Contains(cd, "attachment;") || !strings.Contains(cd, wantFileName) {
 			t.Fatalf("expected Content-Disposition attachment with %q, got %q", wantFileName, cd)
 		}
-		if etag := dlResp.Header.Get("ETag"); etag != fmt.Sprintf("%q", currentStdPartialMD5) {
-			t.Fatalf("expected ETag %q, got %q", fmt.Sprintf("%q", currentStdPartialMD5), etag)
+		wantETag := fmt.Sprintf(`"%x"`, sha256.Sum256(expectedEPUBBytes))
+		if etag := dlResp.Header.Get("ETag"); etag != wantETag {
+			t.Fatalf("expected ETag %q, got %q", wantETag, etag)
 		}
 		dlBytes, err := io.ReadAll(dlResp.Body)
 		if err != nil {

@@ -354,20 +354,12 @@ func (s *Server) handleKOReaderDownloadBook(w http.ResponseWriter, r *http.Reque
 	}
 
 	q, args, err := bqb.New(
-		`SELECT b.title, b.authors_text, bf.file_name, bf.file_path, COALESCE(bh.kosync_hash, '')
+		`SELECT b.title, b.authors_text, bf.file_name, bf.file_path, bf.sha256
 		 FROM books b
 		 INNER JOIN book_files bf ON bf.book_id = b.id AND bf.variant = ?
-		 LEFT JOIN LATERAL (
-		     SELECT kosync_hash
-		     FROM book_hashes
-		     WHERE book_id = b.id AND kind = ? AND variant = ?
-		     ORDER BY (metadata_rev = bf.metadata_rev) DESC, metadata_rev DESC, created_at DESC
-		     LIMIT 1
-		 ) bh ON TRUE
 		 WHERE b.id = ?
 		 LIMIT 1`,
 		model.VariantStandard,
-		model.HashKindPartialMD5, model.VariantStandard,
 		bookID,
 	).ToPgsql()
 	if err != nil {
@@ -377,13 +369,13 @@ func (s *Server) handleKOReaderDownloadBook(w http.ResponseWriter, r *http.Reque
 	}
 
 	item := koReaderBookItem{ID: bookID}
-	var filePath string
+	var filePath, sha256Hex string
 	err = s.pool.QueryRow(r.Context(), q, args...).Scan(
 		&item.Title,
 		&item.AuthorsText,
 		&item.FileName,
 		&filePath,
-		&item.PartialMD5,
+		&sha256Hex,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -417,8 +409,8 @@ func (s *Server) handleKOReaderDownloadBook(w http.ResponseWriter, r *http.Reque
 	safeName := item.downloadName()
 	w.Header().Set("Content-Type", "application/epub+zip")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, safeName))
-	if item.PartialMD5 != "" {
-		w.Header().Set("ETag", fmt.Sprintf(`"%s"`, item.PartialMD5))
+	if sha256Hex != "" {
+		w.Header().Set("ETag", fmt.Sprintf("%q", sha256Hex))
 	}
 	http.ServeContent(w, r, safeName, fi.ModTime(), f)
 }

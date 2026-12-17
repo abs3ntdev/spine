@@ -30,6 +30,7 @@ import type {
   SeriesSummary,
   Shelf,
   SyncEvent,
+  SyncActivity,
   UnlinkedKOSyncListResponse,
   UnlinkedKOSyncProgress,
   UpdateBookInput,
@@ -327,6 +328,8 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
+  syncActivity: (): Promise<SyncActivity> => request('/api/v1/sync/activity'),
+
   listSyncEvents: (params: { book_id?: string; limit?: number } = {}): Promise<SyncEvent[]> =>
     request<{ events?: SyncEvent[] | null }>(
       `/api/v1/sync/events${buildQuery({
@@ -393,9 +396,9 @@ export const api = {
     })),
 
   // Reading Log
-  getReadingLog: (year?: number) =>
+  getReadingLog: (year?: number, timezone?: string) =>
     request<ReadingLog & { books?: ReadingLog['books'] | null }>(
-      `/api/v1/reading-log${buildQuery({ year })}`,
+      `/api/v1/reading-log${buildQuery({ year, timezone })}`,
     ).then((res) => ({
       ...res,
       books: res.books ?? [],

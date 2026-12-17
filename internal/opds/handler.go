@@ -47,10 +47,11 @@ type feedContext struct {
 }
 
 type Handler struct {
-	cfg     *config.Config
-	auth    *auth.Service
-	library *library.Service
-	log     *slog.Logger
+	cfg        *config.Config
+	auth       *auth.Service
+	library    *library.Service
+	log        *slog.Logger
+	thumbnails *thumbnailCache
 }
 
 func NewHandler(cfg *config.Config, authSvc *auth.Service, libSvc *library.Service, log *slog.Logger) *Handler {
@@ -58,10 +59,11 @@ func NewHandler(cfg *config.Config, authSvc *auth.Service, libSvc *library.Servi
 		log = slog.Default()
 	}
 	return &Handler{
-		cfg:     cfg,
-		auth:    authSvc,
-		library: libSvc,
-		log:     log.With("component", "opds"),
+		cfg:        cfg,
+		auth:       authSvc,
+		library:    libSvc,
+		log:        log.With("component", "opds"),
+		thumbnails: newThumbnailCache(),
 	}
 }
 
@@ -93,6 +95,9 @@ func (h *Handler) mountCatalogRoutes(r chi.Router) {
 	r.Get("/", h.handleRoot)
 	r.Get("/recent", h.handleRecent)
 	r.Get("/all", h.handleAll)
+	for _, feed := range personalFeeds {
+		r.Get(feed.path, h.personalHandler(feed))
+	}
 	r.Get("/series", h.handleSeriesList)
 	r.Get("/series/{name}", h.handleSeriesBooks)
 	r.Get("/shelves", h.handleShelvesList)
@@ -101,6 +106,7 @@ func (h *Handler) mountCatalogRoutes(r chi.Router) {
 	r.Get("/opensearch.xml", h.handleOpenSearch)
 	r.Get("/books/{id}/download", h.handleDownload)
 	r.Get("/books/{id}/cover", h.handleCover)
+	r.Get("/books/{id}/thumbnail", h.handleThumbnail)
 }
 
 func (h *Handler) basicAuthMiddleware(next http.Handler) http.Handler {
@@ -122,7 +128,7 @@ func (h *Handler) basicAuthMiddleware(next http.Handler) http.Handler {
 			prefix:  "/opds",
 			variant: model.VariantStandard,
 		})
-		next.ServeHTTP(w, r.WithContext(ctx))
+		auth.ServeDevice(w, r.WithContext(ctx), next)
 	})
 }
 
@@ -144,7 +150,7 @@ func (h *Handler) tokenAuthMiddleware(variant string) func(http.Handler) http.Ha
 				prefix:  prefix,
 				variant: variant,
 			})
-			next.ServeHTTP(w, r.WithContext(ctx))
+			auth.ServeDevice(w, r.WithContext(ctx), next)
 		})
 	}
 }
@@ -328,6 +334,9 @@ func (h *Handler) handleRoot(w http.ResponseWriter, r *http.Request) {
 		},
 	}
 
+	for _, personal := range personalFeeds {
+		feed.Entries = append(feed.Entries, personal.entry(prefixURL, nowStr))
+	}
 	writeXML(w, http.StatusOK, mimeNavFeedUTF8, feed)
 }
 
@@ -591,30 +600,41 @@ func (h *Handler) handleDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", mimeEPUB)
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, safeName))
+	if bf.SHA256 != "" {
+		w.Header().Set("ETag", fmt.Sprintf("%q", bf.SHA256))
+	}
 	http.ServeContent(w, r, safeName, fi.ModTime(), f)
 }
 
-func (h *Handler) handleCover(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) coverPath(w http.ResponseWriter, r *http.Request) string {
 	bookID, err := uuid.Parse(chi.URLParam(r, "id"))
 	if err != nil {
 		http.Error(w, "Invalid book ID", http.StatusBadRequest)
-		return
+		return ""
 	}
 	book, err := h.library.GetBook(r.Context(), bookID)
 	if err != nil {
 		if errors.Is(err, library.ErrBookNotFound) {
 			http.Error(w, "Not Found", http.StatusNotFound)
-			return
+			return ""
 		}
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		return
+		return ""
 	}
 	coverPath := h.library.GetCoverFilePath(book)
 	if coverPath == "" {
 		http.Error(w, "Cover Not Found", http.StatusNotFound)
+	}
+	return coverPath
+}
+
+func (h *Handler) handleCover(w http.ResponseWriter, r *http.Request) {
+	coverPath := h.coverPath(w, r)
+	if coverPath == "" {
 		return
 	}
-	w.Header().Set("Cache-Control", "public, max-age=86400")
+	w.Header().Set("Cache-Control", "private, no-cache")
+	w.Header().Set("Content-Type", mimeFromCoverPath(coverPath))
 	http.ServeFile(w, r, coverPath)
 }
 
@@ -724,11 +744,11 @@ func (h *Handler) writeAcquisitionFeed(
 		}
 
 		if b.CoverPath != "" {
-			coverHref := prefixURL + "/books/" + b.ID.String() + "/cover"
+			bookHref := prefixURL + "/books/" + b.ID.String()
 			coverMIME := mimeFromCoverPath(b.CoverPath)
 			links = append(links,
-				atomLink{Rel: relImage, Href: coverHref, Type: coverMIME},
-				atomLink{Rel: relImageThumb, Href: coverHref, Type: coverMIME},
+				atomLink{Rel: relImage, Href: bookHref + "/cover", Type: coverMIME},
+				atomLink{Rel: relImageThumb, Href: bookHref + "/thumbnail", Type: thumbnailMIME},
 			)
 		}
 

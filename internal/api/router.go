@@ -44,6 +44,7 @@ type Server struct {
 	opds      *opds.Handler
 	validate  *validator.Validate
 	log       *slog.Logger
+	activity  activityQueue
 
 	// Unexported test hooks; zero values use production defaults.
 	openLibraryBaseURL string
@@ -142,6 +143,7 @@ func (s *Server) Router() chi.Router {
 			// Reading Log & Sync Events
 			r.Get("/reading-log", s.handleGetReadingLog)
 			r.Get("/sync/events", s.handleListSyncEvents)
+			r.Get("/sync/activity", s.handleDeviceActivity)
 
 			// Admin
 			r.Route("/admin", func(r chi.Router) {
@@ -220,6 +222,10 @@ func (s *Server) requestLogger(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
+		catalog := r.URL.Path == "/opds" || strings.HasPrefix(r.URL.Path, "/opds/")
+		if s.pool != nil && (catalog || r.Header.Get("X-Auth-User") != "") {
+			r = r.WithContext(auth.WithDeviceMiddleware(r.Context(), s.observeDevice))
+		}
 		next.ServeHTTP(ww, r)
 		status := ww.Status()
 		if status == 0 {

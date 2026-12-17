@@ -305,6 +305,48 @@ func TestEvaluateProgressWithTimestamp(t *testing.T) {
 		require.Equal(t, t1, dec.Timestamp)
 	})
 
+	t.Run("explicit finish is newer than the position clock", func(t *testing.T) {
+		finished := t0.Add(30 * time.Minute)
+		existing := &ExistingProgress{
+			Percentage:      0.91,
+			ProgressLocator: locA,
+			Status:          model.ProgressStatusFinished,
+			FinishedAt:      &finished,
+			UpdatedAt:       t0,
+		}
+		push := func(pct float64, locator string, at time.Time) ProgressDecision {
+			return EvaluateProgressWithTimestamp(existing, pct, locator, nil, false, at.Unix(), t1)
+		}
+		boundary := finished.Add(-StaleTimestampGrace)
+		stale := boundary.Add(-time.Second)
+		duplicate := push(0.91, locA, stale)
+		require.True(t, duplicate.Accepted)
+		require.True(t, duplicate.NoOp)
+		require.Equal(t, t0, duplicate.Timestamp)
+
+		blocked := push(0.25, locB, stale)
+		require.False(t, blocked.Accepted)
+		require.Equal(t, RejectReasonStaleTimestamp, blocked.RejectReason)
+		require.False(t, blocked.TriggerHardcover)
+		require.Equal(t, model.ProgressStatusFinished, blocked.Status)
+		require.Equal(t, &finished, blocked.FinishedAt)
+		require.Equal(t, t0, blocked.Timestamp)
+
+		for _, at := range []time.Time{boundary, finished.Add(time.Minute)} {
+			reread := push(0.25, locB, at)
+			require.True(t, reread.Accepted)
+			require.Equal(t, model.ProgressStatusReading, reread.Status)
+			require.Nil(t, reread.FinishedAt)
+			require.Equal(t, t1, reread.Timestamp)
+		}
+
+		// A subsequent near-end move can make the position clock newer again.
+		existing.UpdatedAt = finished.Add(10 * time.Minute)
+		late := push(0.25, locB, finished.Add(time.Minute))
+		require.Equal(t, RejectReasonStaleTimestamp, late.RejectReason)
+		require.Equal(t, existing.UpdatedAt, late.Timestamp)
+	})
+
 	t.Run("stale client timestamp beyond grace window is rejected", func(t *testing.T) {
 		existing := &ExistingProgress{
 			Percentage:      0.42,

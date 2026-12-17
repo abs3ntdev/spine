@@ -196,13 +196,52 @@ export interface ReplaceEPUBResponse {
 }
 
 export interface ReadingLogBook {
+  finished_on: string
   book: Book
   reading_progress: ReadingProgress
   total_seconds: number
   session_count: number
 }
 
+export interface ReadingTotals {
+  seconds: number
+  sessions: number
+  page_seconds: number
+  pages: number
+}
+
+export interface ReadingDay extends ReadingTotals {
+  date: string
+  items: (ReadingTotals & { book_id?: string; title: string; device_id: string })[]
+}
+
+export interface ReadingAnalytics {
+  today: string
+  year: ReadingTotals
+  months: ReadingTotals[]
+  weeks: Record<string, ReadingTotals>
+  days: ReadingDay[]
+  devices: Record<string, ReadingTotals>
+  records: {
+    current_streak: number
+    longest_streak: number
+    best_day: string
+    best_seconds: number
+    most_pages_day: string
+    most_pages: number
+  }
+  in_progress: {
+    book_id: string
+    title: string
+    percentage: number
+    seconds: number
+    source: 'sessions' | 'page timers'
+    remaining_seconds: number | null
+  }[]
+}
+
 export interface ReadingLog {
+  analytics: ReadingAnalytics
   year: number
   finished_count: number
   total_seconds: number
@@ -450,6 +489,49 @@ export interface CoverCandidate {
 export interface CoverSearchResponse {
   candidates: CoverCandidate[]
   errors: string[]
+}
+
+export interface SyncPosition {
+  book_id: string | null
+  book_title: string
+  percentage: number
+  at: string
+  reason?: string
+}
+
+export interface SyncDevice {
+  key: string
+  name: string
+  unidentified: boolean
+  client: string
+  version: string
+  update_available: boolean
+  last_contact: string
+  last_sync: string | null
+  position: SyncPosition | null
+  rejections: SyncPosition[]
+}
+
+export interface EpubTransfer {
+  id: number
+  book_id: string | null
+  book_title: string
+  device_key: string
+  source: 'OPDS' | 'KOReader'
+  status: number
+  response_bytes: number
+  duration_us: number
+  preparation_us: number
+  range_requested: boolean
+  range_start: number | null
+  interrupted: boolean
+  recorded_at: string
+}
+
+export interface SyncActivity {
+  plugin_version: string
+  devices: SyncDevice[]
+  downloads: EpubTransfer[]
 }
 
 export interface SyncEvent {

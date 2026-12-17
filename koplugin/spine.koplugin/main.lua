@@ -105,7 +105,7 @@ if not ok_md5 then
     md5_mod = nil
 end
 
-local PLUGIN_VERSION = "0.5.0"
+local PLUGIN_VERSION = "0.5.1"
 local PLUGIN_SOURCE_PATH = debug and debug.getinfo and debug.getinfo(1, "S") and debug.getinfo(1, "S").source or ""
 local SESSION_GAP_SECONDS = 300 -- 5 minutes between consecutive page turns
 local MIN_SESSION_SECONDS = 10
@@ -1053,7 +1053,7 @@ function SpineSync:getDeviceModel()
 end
 
 local function validDeviceID(id)
-    return type(id) == "string" and trim(id) ~= "" and #id <= 128 and not id:find("%z")
+    return type(id) == "string" and trim(id) ~= "" and #id <= 128 and not id:find("%c")
 end
 
 function SpineSync:getDeviceID()
@@ -1435,6 +1435,20 @@ function SpineSync:waitForOnline(max_seconds)
     return self:isOnline()
 end
 
+local function requestHeaders(self, url, accept)
+    local headers = { ["Accept"] = accept, ["User-Agent"] = "SpineSync-KOReader/" .. PLUGIN_VERSION }
+    -- Match the configured base (including any reverse proxy path) at a
+    -- slash boundary. Never forward credentials or device IDs on redirects.
+    local base = self:getServerURL()
+    if self:isConfigured() and (url == base or url:sub(1, #base + 1) == base .. "/") then
+        headers["x-auth-user"] = self:getUsername()
+        headers["x-auth-key"] = self:getAuthKey()
+        local device = self:getDeviceID()
+        if validDeviceID(device) then headers["X-Spine-Device-ID"] = device end
+    end
+    return headers
+end
+
 function SpineSync:httpRequest(method, url, payload, timeout_secs)
     if not ltn12 or not json then
         return nil, nil, "HTTP/JSON modules unavailable"
@@ -1458,12 +1472,7 @@ function SpineSync:httpRequest(method, url, payload, timeout_secs)
         body_str = encoded
     end
 
-    local headers = {
-        ["Accept"] = "application/json",
-        ["x-auth-user"] = self:getUsername(),
-        ["x-auth-key"] = self:getAuthKey(),
-        ["User-Agent"] = "SpineSync-KOReader/" .. PLUGIN_VERSION,
-    }
+    local headers = requestHeaders(self, url, "application/json")
     local source = nil
     if body_str ~= nil then
         headers["Content-Type"] = "application/json"
@@ -1482,6 +1491,7 @@ function SpineSync:httpRequest(method, url, payload, timeout_secs)
 
     local ok_req, result, status_code = pcall(transport.request, {
         url = url,
+        redirect = false,
         method = method,
         headers = headers,
         source = source,
@@ -1527,12 +1537,7 @@ function SpineSync:httpDownloadFile(url, dest_part_path, timeout_secs)
         return nil, "Failed to open download file: " .. tostring(open_err)
     end
 
-    local headers = {
-        ["Accept"] = "application/epub+zip, application/octet-stream, */*",
-        ["x-auth-user"] = self:getUsername(),
-        ["x-auth-key"] = self:getAuthKey(),
-        ["User-Agent"] = "SpineSync-KOReader/" .. PLUGIN_VERSION,
-    }
+    local headers = requestHeaders(self, url, "application/epub+zip, application/octet-stream, */*")
 
     local timeout = timeout_secs or DOWNLOAD_HTTP_TIMEOUT
     local prev_timeout = transport.TIMEOUT
@@ -1548,6 +1553,7 @@ function SpineSync:httpDownloadFile(url, dest_part_path, timeout_secs)
 
     local ok_req, result, status_code = pcall(transport.request, {
         url = url,
+        redirect = false,
         method = "GET",
         headers = headers,
         sink = ltn12.sink.file(fh),
@@ -2766,9 +2772,9 @@ function SpineSync:syncCurrentDocument(opts)
         return false, "no_document"
     end
 
-    local ok, result = self:syncAnnotations(doc_hash, self.ui.doc_settings, self:getLocalAnnotationsList(), opts, true)
+    local ok, result, status = self:syncAnnotations(doc_hash, self.ui.doc_settings, self:getLocalAnnotationsList(), opts, true)
     if ok and result.matched and not opts.upload_only then self._last_sync_by_doc[doc_hash] = os.time() end
-    return ok, result
+    return ok, result, status
 end
 
 function SpineSync:syncAnnotations(doc_hash, ds, annotations, opts, active)
@@ -2791,11 +2797,11 @@ function SpineSync:syncAnnotations(doc_hash, ds, annotations, opts, active)
 
     local url = self:getServerURL() .. "/api/v1/koreader/sync/" .. doc_hash
     local status, resp, err = self:httpRequest("POST", url, payload, opts.timeout or 15)
+    if status == 401 or status == 403 then
+        return false, "Authentication failed (HTTP " .. tostring(status) .. ")", status
+    end
     if err then
         return false, err
-    end
-    if status == 401 or status == 403 then
-        return false, "Authentication failed (HTTP " .. tostring(status) .. ")"
     end
     if status ~= 200 or type(resp) ~= "table" then
         return false, "Sync failed (HTTP " .. tostring(status) .. ")"
@@ -5173,7 +5179,7 @@ function SpineSync:pushReadingSessions(opts)
             recordResult(self, hash, "sessions", rejected[hash] or "Accepted", rejected[hash])
         end
         self:saveSentSessionsMap(sent)
-        if status == 401 or status == 403 then break end
+        if status == 401 or status == 403 then return false, reason, total_accepted, status end
         if opts.historical then coroutine.yield() end
     end
 
@@ -5233,7 +5239,7 @@ local function postPages(self, hash, pages, summary, timeout)
     local status, resp, err = self:httpRequest("POST", self:getServerURL() .. "/api/v1/stats/koreader/pages", {
         device_id = device, document = hash, pages = asJSONArray(pages), summary = summary,
     }, timeout)
-    if err or status ~= 200 then return false, err or "HTTP " .. tostring(status) end
+    if err or status ~= 200 then return false, err or "HTTP " .. tostring(status), status end
     if type(resp) ~= "table" or resp.document ~= hash or resp.accepted ~= #pages or type(resp.finished) ~= "boolean" then
         return false, "Invalid page receipt"
     end
@@ -5249,25 +5255,57 @@ local function pageState(self)
         state = { device = device, floor = floor, books = {} }
         self.state:saveSetting(key, state)
     end
+    state.pending = state.pending or {}
     return state
 end
 
+-- Save a locator, not a snapshot: the book can be reopened, replaced or
+-- marked unfinished before the next connection. One entry per document.
+local function rememberFinished(self, hash)
+    if not hash then return end
+    local state = pageState(self)
+    local summary = finishedSummary(self, self.ui.doc_settings)
+    local path
+    if summary and summary.modified ~= (state.books[hash] or {}).finished and statsAllowed(self, hash) then
+        path = self.ui.document.file
+    end
+    if state.pending[hash] ~= path then
+        state.pending[hash] = path
+        self.state:flush()
+    end
+end
+
+local function closedSummary(self, hash, path)
+    -- Do not trust a cached size/mtime or an old sidecar checksum after a
+    -- same-name replacement. Never reopen the reader's live settings.
+    if self:hasActiveDocument() and self.ui.document.file == path then return end
+    if self:getFilePartialMD5(path, nil, {}) ~= hash then return end
+    local ds = assert(DocSettings:open(path), "Cannot open book settings")
+    local saved = ds:readSetting("partial_md5_checksum")
+    if (saved and (not validHash(saved) or saved:lower() ~= hash)) or not self:ownsSidecar(ds, hash) then
+        self._blocked_stats[hash] = true
+        return
+    end
+    return finishedSummary(self, ds)
+end
+
 local function sendPrecision(self, hash, pages, summary, timeout)
-    local ok, result = postPages(self, hash, pages, summary, timeout)
+    local ok, result, status = postPages(self, hash, pages, summary, timeout)
     if #pages > 0 then
         recordResult(self, hash, "pages", ok and (#pages .. " accepted") or result, not ok)
     end
     if summary then
         if ok and result then
-            local books = pageState(self).books
-            books[hash] = books[hash] or {}
-            books[hash].finished = summary.modified
+            local state = pageState(self)
+            state.books[hash] = state.books[hash] or {}
+            state.books[hash].finished = summary.modified
+            state.pending[hash] = nil
             recordResult(self, hash, "Finished", summary.modified)
         else
             recordResult(self, hash, "Finished", ok and "Not applied (stale or unknown book)" or result, true)
         end
     end
-    return ok, result
+    return ok, result, status
 end
 
 -- At most one extra request. Connect/resume rotate even after a failure;
@@ -5280,28 +5318,43 @@ function SpineSync:pushRecentPages(active_only, timeout)
         books = active and {{ active }} or {}
     else
         books, _, err = withStats(self, function(query) return statsBooks(query, statsFloor(self), state.after) end)
-        -- A Finished book need not have statistics enabled. Give a pending
-        -- live summary a turn without letting a stale receipt starve the sweep.
-        if active and not state.tried_summary and statsAllowed(self, active) then
-            local summary = finishedSummary(self, self.ui.doc_settings)
-            if summary and summary.modified ~= (state.books[active] or {}).finished then
-                books, active_only, state.tried_summary = {{ active }}, true, true
+        -- Share the statistics scan cursor with summary-only books. A stale
+        -- receipt or failed chunk must not monopolize the next connection.
+        local seen = {}
+        for _, book in ipairs(books) do seen[book[1]] = true end
+        local function include(hash)
+            if not seen[hash] and (not state.after or hash > state.after) then
+                books[#books+1] = { hash }
+                seen[hash] = true
             end
-        else
-            state.tried_summary = nil
         end
+        for hash in pairs(state.pending) do include(hash) end
+        if active and isFinished(self.ui.doc_settings) then include(active) end
+        table.sort(books, function(a, b) return a[1] < b[1] end)
     end
     for i, book in ipairs(books) do
         if i > STAT_BOOKS then break end
         local hash = book[1]
         if not active_only then state.after = books[i+1] and hash or nil end
-        if statsAllowed(self, hash) then
-            local ack = state.books[hash] or {}
+        local ack = state.books[hash] or {}
+        local checked, summary, date_err = true
+        if hash == active then
+            summary, date_err = finishedSummary(self, self.ui.doc_settings)
+        elseif state.pending[hash] then
+            checked, summary, date_err = pcall(closedSummary, self, hash, state.pending[hash])
+        end
+        if not checked then
+            -- A temporary read error is not evidence the mark was removed.
+            logger.warn("SpineSync: cannot check Finished sidecar:", summary)
+        elseif not statsAllowed(self, hash) then
+            state.pending[hash] = nil
+        else
+            if summary and summary.modified == ack.finished then summary = nil end
+            if not summary then state.pending[hash] = nil end
             local pages, cursor, read_err = readPages(self, hash, ack.cursor or {})
-            local summary, date_err = finishedSummary(self, active == hash and self.ui.doc_settings)
             -- The server checks for later reading when applying Finished.
             -- A full chunk may still have a newer timer waiting behind it.
-            if read_err or #pages == STAT_ROWS or (summary and summary.modified == ack.finished) then summary = nil end
+            if read_err or #pages == STAT_ROWS then summary = nil end
             if date_err then recordResult(self, hash, "Finished", date_err, true) end
             if read_err then recordResult(self, hash, "pages", read_err, true) end
             if #pages > 0 or summary then
@@ -5323,9 +5376,13 @@ end
 
 -- Manual Actions
 
-local function backfillError(job, err)
+local function backfillError(job, err, status)
     job.errors = job.errors + 1
     job.last_error = tostring(err)
+    if status == 401 or status == 403 then
+        job.stopped = true
+        job.last_error = string.format(_("Upload stopped (HTTP %d). Check your Spine username, sync password and permissions, then retry."), status)
+    end
 end
 
 -- Read one sidecar at a time, including complete books outside the sweep.
@@ -5345,15 +5402,15 @@ local function visitSidecar(self, job, path, active)
     end
     if job.kind == "annotations" then
         local opts = { upload_only = true, timeout = 10 }
-        local ok, result
+        local ok, result, status
         if active then
-            ok, result = self:syncCurrentDocument(opts)
+            ok, result, status = self:syncCurrentDocument(opts)
         else
-            ok, result = self:syncClosedBookAnnotations(path, hash, ds, opts)
+            ok, result, status = self:syncClosedBookAnnotations(path, hash, ds, opts)
         end
         if not ok then
             recordResult(self, hash, "annotations", result, true)
-            backfillError(job, result)
+            backfillError(job, result, status)
         elseif not result.skipped then
             job.highlights = job.highlights + result.uploaded_annotations
             job.bookmarks = job.bookmarks + result.uploaded_bookmarks
@@ -5401,10 +5458,10 @@ end
 local function backfillStats(self, job)
     local opts = { historical = true, hash = job.hash, timeout = 10, rejected = {} }
     repeat
-        local ok, count, partial = self:pushReadingSessions(opts)
+        local ok, count, partial, status = self:pushReadingSessions(opts)
         if not ok then
-            backfillError(job, count)
-            if not partial then return end -- unknown history; do not send Finished
+            backfillError(job, count, status)
+            if partial == nil then return end -- unknown history; do not send Finished
         end
         job.sessions = job.sessions + (ok and count or partial)
         coroutine.yield()
@@ -5429,7 +5486,7 @@ local function backfillStats(self, job)
                         failed = read_err
                         backfillError(job, read_err)
                     elseif #pages > 0 then
-                        local ok, result = sendPrecision(self, hash, pages, nil, 10)
+                        local ok, result, status = sendPrecision(self, hash, pages, nil, 10)
                         if ok then
                             job.pages = job.pages + #pages
                             if not failed then
@@ -5439,7 +5496,7 @@ local function backfillStats(self, job)
                             end
                         else
                             failed = result
-                            backfillError(job, result)
+                            backfillError(job, result, status)
                         end
                         cursor = last
                     end
@@ -5458,9 +5515,9 @@ local function backfillStats(self, job)
         if opts.rejected[hash] or not statsAllowed(self, hash) then
             job.skipped = job.skipped + 1
         else
-            local ok, applied = sendPrecision(self, hash, {}, entry.summary, 10)
+            local ok, applied, status = sendPrecision(self, hash, {}, entry.summary, 10)
             if ok and applied then job.finished = job.finished + 1
-            else backfillError(job, ok and "Finished not applied" or applied) end
+            else backfillError(job, ok and "Finished not applied" or applied, status) end
             coroutine.yield()
         end
     end
@@ -5486,7 +5543,9 @@ function SpineSync:confirmBackfill(kind, hash)
             if self._backfill_step ~= step or self._account_token ~= token then return end
             local ok, err
             if self:isOnline() then ok, err = coroutine.resume(worker) else err = "Offline" end
-            if ok and coroutine.status(worker) ~= "dead" then
+            -- Every request yields after accounting for its receipts. Never
+            -- resume any phase of the job after an authentication failure.
+            if ok and not job.stopped and coroutine.status(worker) ~= "dead" then
                 UIManager:scheduleIn(0.05, step)
                 return
             end
@@ -6138,6 +6197,7 @@ function SpineSync:onCloseDocument()
         self:persistPendingPageTurn(doc_hash)
         return
     end
+    rememberFinished(self, doc_hash)
     if self._sync_in_progress then
         self:persistPendingPageTurn(doc_hash)
         return

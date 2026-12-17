@@ -13,7 +13,8 @@ import (
 func applyPageCompletion(ctx context.Context, tx pgx.Tx, userID, bookID uuid.UUID, modifiedDay time.Time) (bool, error) {
 	// Day precision cannot order a manual edit or restart against a mark
 	// on the same day. Give manual edits priority and allow an accepted
-	// position that day only if the reader ended up near the end. Use the
+	// position that day only if the reader ended up near the end. Smoothed
+	// echoes only refresh the position cache and never count as moves. Use the
 	// next local midnight, not 24 hours, for strictly newer activity.
 	after := modifiedDay.AddDate(0, 0, 1)
 	// A summary can arrive before any history. Only synthesize a position
@@ -31,7 +32,7 @@ func applyPageCompletion(ctx context.Context, tx pgx.Tx, userID, bookID uuid.UUI
 		    FROM history HAVING max(last_at) IS NULL OR max(last_at) < $5
 		 ), events AS (
 		    SELECT id, document_hash, percentage, created_at FROM progress_events
-		    WHERE user_id=$1 AND accepted AND created_at >= $4
+		    WHERE user_id=$1 AND accepted AND NOT smoothed AND created_at >= $4
 		      AND (book_id=$2 OR (book_id IS NULL AND lower(document_hash) IN (
 		          SELECT lower(kosync_hash) FROM book_hashes WHERE book_id=$2)))
 		 )

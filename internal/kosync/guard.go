@@ -129,6 +129,7 @@ func EvaluateProgressWithTimestamp(
 		effectiveIncoming = ClampPercentage(incomingCanon.TruePercentage)
 	}
 
+	wasFinished := existing != nil && existing.Status == model.ProgressStatusFinished
 	if existing != nil {
 		existingTS := existing.UpdatedAt.UTC()
 		if existingTS.IsZero() {
@@ -152,19 +153,23 @@ func EvaluateProgressWithTimestamp(
 			}
 		}
 
-		// Block stale client timestamp overwrites (allowing a small grace window for clock skew).
-		if clientTimestamp > 0 && !existing.UpdatedAt.IsZero() {
-			if time.Unix(clientTimestamp, 0).UTC().Before(existing.UpdatedAt.UTC().Add(-StaleTimestampGrace)) {
-				return ProgressDecision{
-					Accepted:         false,
-					TriggerHardcover: false,
-					RejectReason:     RejectReasonStaleTimestamp,
-					Percentage:       existing.Percentage,
-					Status:           existing.Status,
-					StartedAt:        existing.StartedAt,
-					FinishedAt:       existing.FinishedAt,
-					Timestamp:        existing.UpdatedAt.UTC(),
-				}
+		// An explicit finish can postdate the position. Protect both clocks
+		// against stale writes, but return only the position clock to devices.
+		latest := existing.UpdatedAt
+		hasFinish := wasFinished && existing.FinishedAt != nil
+		if hasFinish && existing.FinishedAt.After(latest) {
+			latest = *existing.FinishedAt
+		}
+		if clientTimestamp > 0 && time.Unix(clientTimestamp, 0).Before(latest.Add(-StaleTimestampGrace)) {
+			return ProgressDecision{
+				Accepted:         false,
+				TriggerHardcover: false,
+				RejectReason:     RejectReasonStaleTimestamp,
+				Percentage:       existing.Percentage,
+				Status:           existing.Status,
+				StartedAt:        existing.StartedAt,
+				FinishedAt:       existing.FinishedAt,
+				Timestamp:        existingTS,
 			}
 		}
 
@@ -217,7 +222,6 @@ func EvaluateProgressWithTimestamp(
 	// Keep an explicit finish through layout changes and near-end position
 	// syncs. A move back into the book still starts a reread. Do not send
 	// another Read mutation: Hardcover would stamp a new finish date.
-	wasFinished := existing != nil && existing.Status == model.ProgressStatusFinished
 	if wasFinished && (pct >= nearEndThreshold || effectiveIncoming >= nearEndThreshold) {
 		status = model.ProgressStatusFinished
 	}

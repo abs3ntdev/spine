@@ -27,6 +27,7 @@ import {
 } from 'lucide-react'
 import { HardcoverPicker, type HardcoverSelection } from '../components/HardcoverPicker'
 import { Modal } from '../components/Modal'
+import { DeviceActivity } from '../components/DeviceActivity'
 import { api } from '../lib/api'
 import { invalidateBooks } from '../lib/bookCache'
 import { refreshSession } from '../lib/session'
@@ -114,7 +115,7 @@ export function SettingsPage({ user }: SettingsPageProps) {
   const unlinkedItems = unlinkedQuery.data?.items ?? []
 
   const syncEventsQuery = useQuery({
-    queryKey: ['sync', 'events', 'recent'],
+    queryKey: ['sync', 'events', 'recent', user.id],
     queryFn: () => api.listSyncEvents({ limit: 25 }),
   })
 
@@ -355,7 +356,7 @@ export function SettingsPage({ user }: SettingsPageProps) {
       {/* 1. DEVICES & SYNC */}
       <SettingsCard
         title="Devices & sync"
-        description="Install spine.koplugin on KOReader or copy endpoints for CrossPoint and OPDS."
+        description="Check recent activity or set up KOReader, CrossPoint and OPDS."
         action={
           <button
             type="button"
@@ -381,6 +382,7 @@ export function SettingsPage({ user }: SettingsPageProps) {
         {rotateOpdsMutation.isError && (
           <p role="alert" className="px-6 pt-4 text-sm text-danger-fg">{rotateOpdsMutation.error.message}</p>
         )}
+        <DeviceActivity userId={user.id} />
         {/* KOReader + CrossPoint Row */}
         <div className="grid gap-6 p-6 md:grid-cols-2">
           {/* KOReader Column */}
@@ -411,7 +413,7 @@ export function SettingsPage({ user }: SettingsPageProps) {
               </div>
 
               {/* Primary spine.koplugin Download Box */}
-              <div className="rounded-xl border border-border bg-surface-sunken p-4 space-y-2.5">
+              <div id="spine-plugin" className="scroll-mt-20 rounded-xl border border-border bg-surface-sunken p-4 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-mono text-xs font-medium text-fg">spine.koplugin</span>
                   <span className="rounded-md bg-fill-selected px-2 py-0.5 text-[10px] font-medium text-fg">
@@ -1663,7 +1665,7 @@ function SyncEventTableRow({ ev }: { ev: SyncEvent }) {
 
       <td className="px-4 py-2.5 whitespace-nowrap">
         <span className="inline-flex items-center rounded-md border border-border bg-surface-sunken px-2 py-0.5 text-[11px] font-medium text-fg-muted">
-          {ev.device || ev.device_id || 'Web'}
+          {ev.device || ev.device_id || (ev.document_hash === 'manual' ? 'Web' : 'Unknown device')}
         </span>
       </td>
 

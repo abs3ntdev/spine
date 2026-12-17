@@ -87,6 +87,9 @@ type ListBooksFilter struct {
 	Sort      string
 	Limit     int
 	Offset    int
+
+	// NextInSeries limits the result to one successor per completed series position.
+	NextInSeries bool
 }
 
 type ListBooksResult struct {
@@ -217,6 +220,9 @@ func (s *Service) ListBooks(ctx context.Context, f ListBooksFilter) (*ListBooksR
 	if series := strings.TrimSpace(f.Series); series != "" {
 		where.And(`b.series_name = ?`, series)
 	}
+	if f.NextInSeries {
+		where.And(nextInSeriesFilter, f.UserID)
+	}
 	switch strings.TrimSpace(f.Status) {
 	case model.ProgressStatusUnread:
 		where.And(`(rp.status IS NULL OR rp.status = ?)`, model.ProgressStatusUnread)
@@ -253,6 +259,8 @@ func (s *Service) ListBooks(ctx context.Context, f ListBooksFilter) (*ListBooksR
 		orderClause = "ORDER BY b.series_name ASC NULLS LAST, b.series_index ASC NULLS LAST, LOWER(b.sort_title) ASC, b.id ASC"
 	case "progress":
 		orderClause = "ORDER BY COALESCE(rp.updated_at, to_timestamp(0)) DESC, b.created_at DESC, b.id DESC"
+	case "finished":
+		orderClause = "ORDER BY COALESCE(rp.finished_at, rp.updated_at) DESC NULLS LAST, b.id DESC"
 	}
 
 	listQ := bqb.New(

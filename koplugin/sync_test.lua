@@ -64,7 +64,8 @@ mods['lua-ljsqlite3/init'] = { open = function(_, mode)
     if rows == false and mode == 'ro' then error('database unavailable') end
     return sqlite(rows or {})
 end }
-io.open = function(p)
+io.open = function(p, mode)
+    if mode == 'wb' then return { close = noop } end
     if rows == nil then return nil, 'not found', 2 end
     if p == '/settings/statistics.sqlite3' then return { close = noop } end
 end
@@ -72,10 +73,15 @@ local realTime = os.time
 os.time = function(t) return t and realTime(t) or now end
 os.rename = function(a, b) files[b], files[a] = files[a], nil; return true end
 os.remove = function(p) files[p] = nil end
+local request
+mods['ssl.https'] = { request = function(req) request = req; return 1, 200 end }
+mods.ltn12 = { sink = { table = noop, file = noop } }
+mods.json = {}
 local Spine = dofile('spine.koplugin/main.lua')
-local function reader(closed)
-    local ds = open(nil, path)
-    local ui = { document = { file = path }, doc_settings = ds,
+local function reader(closed, file)
+    file = file or path
+    local ds = open(nil, file)
+    local ui = { document = { file = file }, doc_settings = ds,
         annotation = { annotations = ds:readSetting('annotations') or {} } }
     local s = setmetatable({ ui = not closed and ui or nil }, { __index = Spine })
     s:init()
@@ -105,6 +111,32 @@ local function test(name, fn)
     local ok, err = xpcall(fn, debug.traceback)
     if not ok then failures = failures + 1; print(name, err) end
 end
+
+test('only authenticated Spine JSON and downloads identify the device; no credential forwarding', function()
+    local s = reader(true)
+    for _, download in ipairs({ false, true }) do
+        local function headers(url)
+            request = nil
+            if download then s:httpDownloadFile(url, path) else Spine.httpRequest(s, 'GET', url) end
+            assert(request and request.url == url)
+            return request.headers
+        end
+        local url = 'https://one/api/v1/book'
+        local h = headers(url)
+        assert(h['X-Spine-Device-ID'] == 'reader' and h['x-auth-key'] == 'key')
+        assert(request.redirect == false, 'redirect could forward private headers')
+        for _, external in ipairs({'https://one.example/api', 'https://one@outside/api', 'https://one:8000/api'}) do
+            h = headers(external)
+            assert(not h['X-Spine-Device-ID'] and not h['x-auth-user'] and not h['x-auth-key'])
+        end
+        s.settings:saveSetting('auth_key', '')
+        assert(not headers(url)['X-Spine-Device-ID'])
+        s.settings:saveSetting('auth_key', 'key')
+        s.getDeviceID = function() return 'id\r\nInjected: value' end
+        assert(not headers(url)['X-Spine-Device-ID'])
+        s.getDeviceID = nil
+    end
+end)
 
 local catalog = 'https://one/opds'
 test('automatic registration repairs an obsolete marker without resetting other OPDS state', function()
@@ -535,16 +567,151 @@ test('failed timer upload defers Finished; missing statistics still permits a su
     assert(summaries == 1 and shown.text:find('Errors: 0'))
 end)
 
-test('automatic Finished waits for the last page chunk', function()
-    disk[path].summary = {status='complete', modified='2023-11-13'}
-    for i = 1, 501 do rows[i] = {hash, now-1000+i, 1, i, 501} end
-    local s, posts = online(), {}
-    s.httpRequest = function(_, _, _, p) posts[#posts+1] = p; return receipt(p) end
-    assert(s:pushRecentPages(true))
-    assert(#posts == 1 and #posts[1].pages == 500 and not posts[1].summary)
-    assert(s:pushRecentPages(true))
-    assert(#posts == 2 and #posts[2].pages == 1 and posts[2].summary)
+local second_path = '/books/Other.epub'
+local function addBook()
+    files[second_path] = { digest = other, size = 50 }
+    disk[second_path] = { summary = copy(finished), annotations = { { page = '/second' } } }
+    history[#history+1] = { file = second_path }
+end
+
+for _, phase in ipairs({'sessions', 'later session batch', 'pages', 'Finished', 'annotations'}) do
+    test('manual upload stops immediately on auth failure: '..phase, function()
+        addBook()
+        disk[path].summary, disk[path].annotations = finished, { { page = '/first' } }
+        local s, calls = online(true), 0
+        local later = phase == 'later session batch'
+        if phase == 'sessions' or later then
+            for i = 1, 21 do rows[i] = { hash, now-30000+i*1000, 20 } end
+        elseif phase == 'pages' then
+            rows = { { hash, now-50, 5 }, { other, now-20, 5 } }
+        end
+        local status = later and 403 or 401
+        s.httpRequest = function(_, _, _, p)
+            calls = calls+1
+            if later and calls == 1 then
+                local ids = {}
+                for i, item in ipairs(p.items) do ids[i] = item.session_id end
+                return 200, { accepted_session_ids = ids }
+            end
+            return status
+        end
+        action(s, phase == 'annotations' and notes or full); shown.ok_callback(); drain()
+        assert(calls == (later and 2 or 1), 'upload continued after HTTP '..status)
+        assert(shown.text:find(tostring(status)) and shown.text:lower():find('password'), shown.text)
+        if later then
+            assert(shown.text:find('20 sessions') and #reader(true):readUnsentSessions() == 1)
+        end
+    end)
+end
+
+local function finishOffline(file, busy)
+    disk[file].summary = { status = 'complete', modified = '2023-11-13' }
+    local s = reader(false, file)
+    s._sync_in_progress = busy
+    s:onCloseDocument()
+end
+local function pageRequests(posts)
+    return function(_, _, url, p)
+        if not url:match('/pages$') then return snapshot() end
+        posts[#posts+1] = p
+        return receipt(p)
+    end
+end
+local function wake(posts, connect)
+    local s = online(true)
+    s.httpRequest = pageRequests(posts)
+    if connect then s:onNetworkConnected() else s:onResume() end
+    drain()
+end
+
+for _, busy in ipairs({false, true}) do
+    test('offline close survives restart without statistics, busy='..tostring(busy), function()
+        rows = nil
+        finishOffline(path, busy)
+        history[1] = nil
+        disk[config_path].auto_sync = false
+        local paused = {}
+        wake(paused, true)
+        assert(#paused == 0)
+        disk[config_path].auto_sync = true
+        disk[path].summary.modified = '2023-11-14'
+        local posts = {}
+        wake(posts, true); wake(posts)
+        assert(#posts == 1 and posts[1].document == hash and #posts[1].pages == 0)
+        assert(posts[1].summary.modified == '2023-11-14', 'sent cached date')
+    end)
+end
+
+for _, count in ipairs({500, 501}) do
+    test('automatic Finished survives close after a full batch: '..count, function()
+        disk[path].summary = {status='complete', modified='2023-11-13'}
+        for i = 1, count do rows[i] = {hash, now-1000+i, 1, i, count} end
+        local s, posts = online(), {}
+        s.httpRequest = pageRequests(posts)
+        s:onCloseDocument()
+        assert(#posts == 1 and #posts[1].pages == 500 and not posts[1].summary)
+        wake(posts); wake(posts)
+        assert(#posts == 2 and #posts[2].pages == count-500 and posts[2].summary)
+    end)
+end
+
+test('temporary sidecar read failure leaves Finished retryable without blocking other books', function()
+    addBook()
+    finishOffline(path); finishOffline(second_path)
+    local posts = {}
+    mods.docsettings.open = function(self, file)
+        if file == path then error('settings unavailable') end
+        return open(self, file)
+    end
+    wake(posts)
+    mods.docsettings.open = open
+    wake(posts)
+    assert(#posts == 2 and posts[1].document == other and posts[2].document == hash)
 end)
+
+test('stale Finished rotates past other timers and retries only the unacknowledged summary', function()
+    finishOffline(path); finishOffline(path)
+    rows = { { hash, now-20, 5 }, { other, now-10, 5 } }
+    local posts = {}
+    for i = 1, 5 do
+        local s = online(true)
+        s.httpRequest = function(_, _, _, p)
+            posts[#posts+1] = p
+            if #posts == 1 then return 200, { document = hash, accepted = #p.pages, finished = false } end
+            return receipt(p)
+        end
+        s:onResume(); drain()
+        assert(#posts <= i, 'request budget exceeded')
+    end
+    assert(#posts == 3 and posts[1].summary and posts[2].document == other)
+    assert(posts[3].document == hash and posts[3].summary and #posts[3].pages == 0)
+end)
+
+for _, change in ipairs({'foreign', 'replaced', 'checksum', 'reopened', 'invalid', 'disabled', 'acknowledged'}) do
+    test('pending Finished rechecks '..change..' without blocking a second book', function()
+        addBook()
+        local posts = {}
+        if change == 'disabled' then disk[config_path].auto_sync = false end
+        finishOffline(path)
+        if change == 'foreign' then disk[path].spine_sync = {scope='bob', document=hash}
+        elseif change == 'replaced' then files[path].digest = ('c'):rep(32)
+        elseif change == 'checksum' then disk[path].partial_md5_checksum = other
+        elseif change == 'reopened' then disk[path].summary.status = 'reading'
+        elseif change == 'invalid' then disk[path].summary.modified = '2023-02-29'
+        elseif change == 'disabled' then disk[config_path].auto_sync = true
+        elseif change == 'acknowledged' then
+            local s = online(true)
+            s.httpRequest = pageRequests(posts)
+            s:confirmBackfill('history', hash); shown.ok_callback(); drain()
+            assert(#posts == 1 and posts[1].summary)
+            posts = {}
+        end
+        finishOffline(second_path)
+        history[1], history[2] = nil, nil
+        wake(posts); wake(posts); wake(posts)
+        assert(#posts == 1 and posts[1].document == other and posts[1].summary)
+    end)
+end
 
 test('saved upload visits completed sidecars beyond the sweep and ignores both deletion directions', function()
     local s, count = online(), 0
