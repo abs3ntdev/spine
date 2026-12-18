@@ -92,8 +92,12 @@ func TestRefreshSeriesOnly(t *testing.T) {
 		{"id":1,"position":8,"series":{"id":6014,"name":"First Law World"}},
 		{"id":2,"position":1,"series":{"id":2839,"name":"The Age of Madness"}}
 	]`, http.StatusOK)
-	var got model.BookDetail
-	decodeJSON(t, resp.Body, &got)
+	// Compare persisted timestamps directly: JSON loses the database's time zone location.
+	got, err := s.GetBookDetail(ctx, user.ID, id)
+	require.NoError(t, err)
+	payload, err := json.Marshal(got)
+	require.NoError(t, err)
+	require.JSONEq(t, string(payload), resp.Body.String())
 	want := before.Book
 	want.Series = []model.SeriesMembership{
 		{Name: "The Age of Madness", Position: new(1.0), HardcoverID: new(int64(2839)), Primary: true},
