@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -100,6 +101,7 @@ type ListBooksResult struct {
 // SeriesSummary summarizes a series in the library for a user.
 type SeriesSummary struct {
 	Name          string     `json:"name"`
+	HardcoverID   *int64     `json:"hardcover_id,omitempty"`
 	BookCount     int        `json:"book_count"`
 	FinishedCount int        `json:"finished_count"`
 	CoverBookID   *uuid.UUID `json:"cover_book_id,omitempty"`
@@ -130,6 +132,7 @@ type ImportParams struct {
 type UpdateBookParams struct {
 	Title                *string
 	Authors              *[]model.Author
+	Series               *[]model.SeriesMembership
 	SeriesName           *string
 	ClearSeries          bool
 	ClearSeriesIndex     bool
@@ -148,6 +151,7 @@ type UpdateBookParams struct {
 	HardcoverEditionID   *int64
 	LockedFields         *[]string
 	RefreshFromHardcover bool
+	RefreshSeriesOnly    bool
 	HardcoverToken       string
 	CoverURL             string
 	CoverData            []byte
@@ -207,9 +211,17 @@ func (s *Service) ListBooks(ctx context.Context, f ListBooksFilter) (*ListBooksR
 		offset = 0
 	}
 
+	from := bqb.New(`FROM books b
+		LEFT JOIN reading_progress rp ON rp.book_id = b.id AND rp.user_id = ?`, f.UserID)
 	where := bqb.Optional("WHERE")
 	if q := strings.TrimSpace(f.Query); q != "" {
-		where.And(`b.search_tsv @@ plainto_tsquery('simple', ?)`, q)
+		// The generated vector covers title, author and primary series. Keep
+		// mixed queries (e.g. author + secondary series) working as well.
+		where.And(`(b.search_tsv @@ plainto_tsquery('simple', ?) OR EXISTS (
+			SELECT 1 FROM book_series_entries se
+			WHERE se.book_id = b.id AND NOT se.is_primary
+			  AND (b.search_tsv || to_tsvector('simple', se.name)) @@ plainto_tsquery('simple', ?)
+		))`, q, q)
 	}
 	if f.ShelfID != nil {
 		where.And(`EXISTS (
@@ -217,11 +229,12 @@ func (s *Service) ListBooks(ctx context.Context, f ListBooksFilter) (*ListBooksR
 			WHERE sb.book_id = b.id AND sh.id = ? AND (sh.owner_user_id = ? OR sh.is_shared)
 		)`, *f.ShelfID, f.UserID)
 	}
-	if series := strings.TrimSpace(f.Series); series != "" {
-		where.And(`b.series_name = ?`, series)
+	series := strings.TrimSpace(f.Series)
+	if series != "" {
+		from.Space(`JOIN book_series_entries selected ON selected.book_id = b.id AND selected.name = ?`, series)
 	}
 	if f.NextInSeries {
-		where.And(nextInSeriesFilter, f.UserID)
+		from.Space(nextInSeriesJoin, f.UserID)
 	}
 	switch strings.TrimSpace(f.Status) {
 	case model.ProgressStatusUnread:
@@ -233,12 +246,7 @@ func (s *Service) ListBooks(ctx context.Context, f ListBooksFilter) (*ListBooksR
 		where.And(`b.hardcover_id IS NULL`)
 	}
 
-	countQ := bqb.New(
-		`SELECT COUNT(*)
-		 FROM books b
-		 LEFT JOIN reading_progress rp ON rp.book_id = b.id AND rp.user_id = ?`,
-		f.UserID,
-	).Space(`?`, where)
+	countQ := bqb.New(`SELECT COUNT(*) ? ?`, from, where)
 
 	countSQL, countArgs, err := countQ.ToPgsql()
 	if err != nil {
@@ -256,7 +264,14 @@ func (s *Service) ListBooks(ctx context.Context, f ListBooksFilter) (*ListBooksR
 	case "author":
 		orderClause = "ORDER BY LOWER(b.authors_text) ASC, LOWER(b.sort_title) ASC, b.id ASC"
 	case "series":
-		orderClause = "ORDER BY b.series_name ASC NULLS LAST, b.series_index ASC NULLS LAST, LOWER(b.sort_title) ASC, b.id ASC"
+		switch {
+		case series != "":
+			orderClause = "ORDER BY selected.position NULLS LAST, LOWER(b.sort_title), b.id"
+		case f.NextInSeries:
+			orderClause = "ORDER BY recommendation.name, b.id"
+		default:
+			orderClause = "ORDER BY b.series_name NULLS LAST, b.series_index NULLS LAST, LOWER(b.sort_title), b.id"
+		}
 	case "progress":
 		orderClause = "ORDER BY COALESCE(rp.updated_at, to_timestamp(0)) DESC, b.created_at DESC, b.id DESC"
 	case "finished":
@@ -271,10 +286,9 @@ func (s *Service) ListBooks(ctx context.Context, f ListBooksFilter) (*ListBooksR
 		        rp.user_id, rp.percentage, rp.progress_locator, rp.device, rp.device_id,
 		        rp.status, rp.spine_index, rp.char_offset, rp.true_percentage,
 		        rp.chapter_title, rp.context_snippet, rp.started_at, rp.finished_at, rp.updated_at
-		 FROM books b
-		 LEFT JOIN reading_progress rp ON rp.book_id = b.id AND rp.user_id = ?`,
-		f.UserID,
-	).Space(`?`, where).Space(orderClause).Space(`LIMIT ? OFFSET ?`, limit, offset)
+		 ? ?`,
+		from, where,
+	).Space(orderClause).Space(`LIMIT ? OFFSET ?`, limit, offset)
 
 	listSQL, listArgs, err := listQ.ToPgsql()
 	if err != nil {
@@ -310,8 +324,13 @@ func (s *Service) ListBooks(ctx context.Context, f ListBooksFilter) (*ListBooksR
 		if err != nil {
 			return nil, err
 		}
+		seriesByBook, err := fetchBookSeries(ctx, s.pool, bookIDs)
+		if err != nil {
+			return nil, err
+		}
 		for i := range items {
 			id := items[i].Book.ID
+			items[i].Book.Series = seriesByBook[id]
 			items[i].Files = filesByBook[id]
 			if items[i].Files == nil {
 				items[i].Files = []model.BookFile{}
@@ -331,7 +350,14 @@ func (s *Service) ListBooks(ctx context.Context, f ListBooksFilter) (*ListBooksR
 
 // GetBook fetches a single book record without user-specific progress.
 func (s *Service) GetBook(ctx context.Context, bookID uuid.UUID) (*model.Book, error) {
-	return readBook(s.pool.QueryRow(ctx, selectBook, bookID))
+	book, err := readBook(s.pool.QueryRow(ctx, selectBook, bookID))
+	if err != nil {
+		return nil, err
+	}
+	if err := loadBookSeries(ctx, s.pool, book); err != nil {
+		return nil, err
+	}
+	return book, nil
 }
 
 const selectBook = `SELECT id, hardcover_id, hardcover_edition_id, title, sort_title,
@@ -378,6 +404,9 @@ func (s *Service) GetBookDetail(ctx context.Context, userID, bookID uuid.UUID) (
 		return nil, fmt.Errorf("get book detail: %w", err)
 	}
 
+	if err := loadBookSeries(ctx, s.pool, &detail.Book); err != nil {
+		return nil, err
+	}
 	filesByBook, err := s.fetchFilesForBooks(ctx, []uuid.UUID{bookID})
 	if err != nil {
 		return nil, err
@@ -460,12 +489,14 @@ func (s *Service) ImportEPUB(ctx context.Context, p ImportParams) (*model.BookDe
 	}
 
 	// Merge metadata: explicit params > HardcoverBook > parsed EPUB > filename fallback.
+	series, err := importSeries(p, parsed)
+	if err != nil {
+		return nil, err
+	}
 	var (
 		title              = strings.TrimSpace(p.Title)
 		authors            = p.Authors
 		description        = strings.TrimSpace(p.Description)
-		seriesName         = p.SeriesName
-		seriesIndex        = p.SeriesIndex
 		isbn13             = p.ISBN13
 		publishedYear      = p.PublishedYear
 		pageCount          = p.PageCount
@@ -489,14 +520,6 @@ func (s *Service) ImportEPUB(ctx context.Context, p ImportParams) (*model.BookDe
 		}
 		if description == "" {
 			description = strings.TrimSpace(hc.Description)
-		}
-		if seriesName == nil && hc.SeriesName != nil && strings.TrimSpace(*hc.SeriesName) != "" {
-			sn := strings.TrimSpace(*hc.SeriesName)
-			seriesName = &sn
-		}
-		if seriesIndex == nil && hc.SeriesIndex != nil {
-			si := *hc.SeriesIndex
-			seriesIndex = &si
 		}
 		if isbn13 == nil && strings.TrimSpace(hc.ISBN13) != "" {
 			v := strings.TrimSpace(hc.ISBN13)
@@ -551,14 +574,6 @@ func (s *Service) ImportEPUB(ctx context.Context, p ImportParams) (*model.BookDe
 	if description == "" {
 		description = strings.TrimSpace(parsed.Description)
 	}
-	if seriesName == nil && strings.TrimSpace(parsed.SeriesName) != "" {
-		sn := strings.TrimSpace(parsed.SeriesName)
-		seriesName = &sn
-	}
-	if seriesIndex == nil && parsed.SeriesIndex != nil {
-		si := *parsed.SeriesIndex
-		seriesIndex = &si
-	}
 	if isbn13 == nil && strings.TrimSpace(parsed.ISBN13) != "" {
 		v := strings.TrimSpace(parsed.ISBN13)
 		isbn13 = &v
@@ -583,7 +598,15 @@ func (s *Service) ImportEPUB(ctx context.Context, p ImportParams) (*model.BookDe
 	change := storageChange{s: s}
 	defer change.discard()
 	bakeMeta := buildEPUBMetadata(
-		title, authors, description, seriesName, seriesIndex, isbn13, parsed.Language, tags, coverData, coverMIME,
+		title,
+		authors,
+		description,
+		series,
+		isbn13,
+		parsed.Language,
+		tags,
+		coverData,
+		coverMIME,
 	)
 	destPath, err := change.bake(bookID, p.SourcePath, bakeMeta)
 	if err != nil {
@@ -621,6 +644,7 @@ func (s *Service) ImportEPUB(ctx context.Context, p ImportParams) (*model.BookDe
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 
+	seriesName, seriesIndex := primarySeries(series)
 	insertBookQ, insertBookArgs, err := bqb.New(
 		`INSERT INTO books (
 			id, hardcover_id, hardcover_edition_id, title, sort_title, authors, authors_text,
@@ -659,6 +683,10 @@ func (s *Service) ImportEPUB(ctx context.Context, p ImportParams) (*model.BookDe
 		return nil, fmt.Errorf("insert book: %w", err)
 	}
 
+	book.Series = series
+	if err := replaceBookSeries(ctx, tx, book); err != nil {
+		return nil, err
+	}
 	managedFileName, err := allocateFilename(ctx, tx, book, 1)
 	if err != nil {
 		return nil, err
@@ -743,15 +771,29 @@ func (s *Service) ImportEPUB(ctx context.Context, p ImportParams) (*model.BookDe
 // increments metadata_rev, re-bakes the managed EPUB, appends new hashes without removing
 // historical hashes, and invalidates any stale picco variant.
 func (s *Service) UpdateBook(ctx context.Context, userID, bookID uuid.UUID, p UpdateBookParams) (*model.BookDetail, error) {
-	tx, book, err := s.lockBook(ctx, bookID)
+	tx, book, err := s.lockBookWithSeries(ctx, bookID)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 
-	stdFile, err := getBookFileRow(ctx, tx, bookID, model.VariantStandard)
-	if err != nil {
-		return nil, err
+	originalSeries := book.Series
+	if p.RefreshSeriesOnly {
+		series, err := s.refreshSeries(ctx, book, p.HardcoverToken)
+		if err != nil {
+			return nil, err
+		}
+		// Ignore unrelated edits, including any proposed change of Hardcover ID.
+		p = UpdateBookParams{RefreshSeriesOnly: true}
+		setBookSeries(book, series)
+		book.LockedFields = slices.DeleteFunc(book.LockedFields, func(key string) bool { return key == "series" })
+	} else {
+		// Reject invalid edits before touching files or requesting remote metadata.
+		series, err := p.updatedSeries(book.Series)
+		if err != nil {
+			return nil, err
+		}
+		setBookSeries(book, series)
 	}
 
 	// Apply metadata field lock updates first so Hardcover refresh respects them immediately.
@@ -763,7 +805,7 @@ func (s *Service) UpdateBook(ctx context.Context, userID, bookID uuid.UUID, p Up
 	}
 
 	// Fast path: when only locked_fields changed, persist without re-baking the EPUB.
-	onlyLocks := p.LockedFields != nil &&
+	onlyLocks := p.LockedFields != nil && p.Series == nil &&
 		!p.ClearSeriesIndex && !p.ClearISBN13 && !p.ClearPublishedYear && !p.ClearPageCount &&
 		!p.ClearHardcover && !p.ClearEdition &&
 		p.Title == nil && p.Authors == nil && p.SeriesName == nil && !p.ClearSeries &&
@@ -771,15 +813,15 @@ func (s *Service) UpdateBook(ctx context.Context, userID, bookID uuid.UUID, p Up
 		p.ISBN13 == nil && p.PublishedYear == nil && p.PageCount == nil &&
 		p.HardcoverID == nil && p.HardcoverEditionID == nil &&
 		!p.RefreshFromHardcover && strings.TrimSpace(p.CoverURL) == "" && len(p.CoverData) == 0
-	if onlyLocks {
-		lockQ, lockArgs, qErr := bqb.New(
-			`UPDATE books SET locked_fields = ?, updated_at = NOW() WHERE id = ?`,
-			pgtype.FlatArray[string](book.LockedFields), book.ID,
-		).ToPgsql()
-		if qErr != nil {
-			return nil, fmt.Errorf("build update locked_fields query: %w", qErr)
-		}
-		if _, execErr := tx.Exec(ctx, lockQ, lockArgs...); execErr != nil {
+	if onlyLocks || (p.RefreshSeriesOnly && sameSeries(originalSeries, book.Series)) {
+		_, execErr := tx.Exec(
+			ctx,
+			`UPDATE books SET locked_fields = $1, updated_at = NOW()
+			 WHERE id = $2 AND locked_fields IS DISTINCT FROM $1`,
+			book.LockedFields,
+			book.ID,
+		)
+		if execErr != nil {
 			return nil, fmt.Errorf("update locked_fields: %w", execErr)
 		}
 		if err := tx.Commit(ctx); err != nil {
@@ -788,6 +830,10 @@ func (s *Service) UpdateBook(ctx context.Context, userID, bookID uuid.UUID, p Up
 		return s.GetBookDetail(ctx, userID, bookID)
 	}
 
+	stdFile, err := getBookFileRow(ctx, tx, bookID, model.VariantStandard)
+	if err != nil {
+		return nil, err
+	}
 	locked := make(map[string]bool, len(book.LockedFields))
 	for _, lf := range book.LockedFields {
 		locked[lf] = true
@@ -811,12 +857,14 @@ func (s *Service) UpdateBook(ctx context.Context, userID, bookID uuid.UUID, p Up
 	if p.ClearHardcover {
 		book.HardcoverID = nil
 		book.HardcoverEditionID = nil
-	} else if p.HardcoverID != nil {
-		book.HardcoverID = p.HardcoverID
-		if p.RefreshFromHardcover && s.hc != nil {
-			hcBook, hcErr := s.hc.GetBook(ctx, p.HardcoverToken, *p.HardcoverID)
+	} else {
+		if p.HardcoverID != nil {
+			book.HardcoverID = p.HardcoverID
+		}
+		if p.RefreshFromHardcover && book.HardcoverID != nil && s.hc != nil {
+			hcBook, hcErr := s.hc.GetBook(ctx, p.HardcoverToken, *book.HardcoverID)
 			if hcErr != nil {
-				return nil, fmt.Errorf("fetch hardcover book %d: %w", *p.HardcoverID, hcErr)
+				return nil, fmt.Errorf("fetch hardcover book %d: %w", *book.HardcoverID, hcErr)
 			}
 			if hcBook != nil {
 				if !locked["title"] && p.Title == nil && strings.TrimSpace(hcBook.Title) != "" {
@@ -828,11 +876,15 @@ func (s *Service) UpdateBook(ctx context.Context, userID, bookID uuid.UUID, p Up
 				if !locked["description"] && p.Description == nil && strings.TrimSpace(hcBook.Description) != "" {
 					book.Description = strings.TrimSpace(hcBook.Description)
 				}
-				if !locked["series"] && p.SeriesName == nil && !p.ClearSeries && hcBook.SeriesName != nil {
-					book.SeriesName = hcBook.SeriesName
-				}
-				if !locked["series"] && p.SeriesIndex == nil && !p.ClearSeries && hcBook.SeriesIndex != nil {
-					book.SeriesIndex = hcBook.SeriesIndex
+				explicitSeries := p.Series != nil || p.SeriesName != nil || p.ClearSeries
+				if !locked["series"] && !explicitSeries {
+					series, err := normalizeSeries(hardcoverSeries(hcBook))
+					if err == nil && len(series) > 0 {
+						if p.SeriesIndex != nil || p.ClearSeriesIndex {
+							series[0].Position = p.SeriesIndex
+						}
+						setBookSeries(book, series)
+					}
 				}
 				if !locked["isbn13"] && p.ISBN13 == nil && strings.TrimSpace(hcBook.ISBN13) != "" {
 					v := strings.TrimSpace(hcBook.ISBN13)
@@ -874,22 +926,6 @@ func (s *Service) UpdateBook(ctx context.Context, userID, bookID uuid.UUID, p Up
 	if book.Authors == nil {
 		book.Authors = []model.Author{}
 	}
-	if p.ClearSeries {
-		book.SeriesName = nil
-		book.SeriesIndex = nil
-	} else {
-		if p.SeriesName != nil {
-			sn := strings.TrimSpace(*p.SeriesName)
-			if sn == "" {
-				book.SeriesName = nil
-			} else {
-				book.SeriesName = &sn
-			}
-		}
-		if p.SeriesIndex != nil || p.ClearSeriesIndex {
-			book.SeriesIndex = p.SeriesIndex
-		}
-	}
 	if p.Description != nil {
 		book.Description = strings.TrimSpace(*p.Description)
 	}
@@ -916,8 +952,10 @@ func (s *Service) UpdateBook(ctx context.Context, userID, bookID uuid.UUID, p Up
 		book.PageCount = p.PageCount
 	}
 
-	book.SortTitle = ComputeSortTitle(book.Title)
-	book.AuthorsText = AuthorsText(book.Authors)
+	if !p.RefreshSeriesOnly {
+		book.SortTitle = ComputeSortTitle(book.Title)
+		book.AuthorsText = AuthorsText(book.Authors)
+	}
 	newRev := book.MetadataRev + 1
 
 	change := storageChange{s: s, retired: []string{stdFile.FilePath}}
@@ -939,9 +977,15 @@ func (s *Service) UpdateBook(ctx context.Context, userID, bookID uuid.UUID, p Up
 	}
 
 	bakeMeta := buildEPUBMetadata(
-		book.Title, book.Authors, book.Description,
-		book.SeriesName, book.SeriesIndex, book.ISBN13, "", book.Tags,
-		coverData, coverMIME,
+		book.Title,
+		book.Authors,
+		book.Description,
+		book.Series,
+		book.ISBN13,
+		"",
+		book.Tags,
+		coverData,
+		coverMIME,
 	)
 	destPath, err := change.bake(bookID, stdFile.FilePath, bakeMeta)
 	if err != nil {
@@ -961,46 +1005,14 @@ func (s *Service) UpdateBook(ctx context.Context, userID, bookID uuid.UUID, p Up
 		return nil, fmt.Errorf("compute rebaked partial md5: %w", err)
 	}
 
-	authorsJSON, err := json.Marshal(book.Authors)
-	if err != nil {
-		return nil, fmt.Errorf("marshal authors: %w", err)
+	book.MetadataRev = newRev
+	if err := updateBookMetadataTx(ctx, tx, book, p.RefreshSeriesOnly); err != nil {
+		return nil, err
 	}
-
-	updBookQ, updBookArgs, err := bqb.New(
-		`UPDATE books SET
-			hardcover_id = ?,
-			hardcover_edition_id = ?,
-			title = ?,
-			sort_title = ?,
-			authors = ?,
-			authors_text = ?,
-			series_name = ?,
-			series_index = ?,
-			description = ?,
-			tags = ?,
-			isbn13 = ?,
-			published_year = ?,
-			page_count = ?,
-			cover_path = ?,
-			locked_fields = ?,
-			metadata_rev = ?,
-			updated_at = NOW()
-		 WHERE id = ?`,
-		book.HardcoverID, book.HardcoverEditionID, book.Title, book.SortTitle,
-		authorsJSON, book.AuthorsText, book.SeriesName, book.SeriesIndex,
-		book.Description, pgtype.FlatArray[string](book.Tags), book.ISBN13,
-		book.PublishedYear, book.PageCount, book.CoverPath,
-		pgtype.FlatArray[string](book.LockedFields), newRev, book.ID,
-	).ToPgsql()
-	if err != nil {
-		return nil, fmt.Errorf("build update book query: %w", err)
-	}
-	if _, err := tx.Exec(ctx, updBookQ, updBookArgs...); err != nil {
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-			return nil, ErrDuplicateHardcoverBook
+	if !sameSeries(originalSeries, book.Series) {
+		if err := replaceBookSeries(ctx, tx, book); err != nil {
+			return nil, err
 		}
-		return nil, fmt.Errorf("update book: %w", err)
 	}
 
 	managedFileName, err := allocateFilename(ctx, tx, book, newRev)
@@ -1039,6 +1051,67 @@ func (s *Service) UpdateBook(ctx context.Context, userID, bookID uuid.UUID, p Up
 	return s.GetBookDetail(ctx, userID, bookID)
 }
 
+func updateBookMetadataTx(ctx context.Context, tx pgx.Tx, book *model.Book, seriesOnly bool) error {
+	if seriesOnly {
+		_, err := tx.Exec(
+			ctx,
+			`UPDATE books SET series_name = $1, series_index = $2, locked_fields = $3,
+			 metadata_rev = $4, updated_at = NOW() WHERE id = $5`,
+			book.SeriesName,
+			book.SeriesIndex,
+			book.LockedFields,
+			book.MetadataRev,
+			book.ID,
+		)
+		if err != nil {
+			return fmt.Errorf("update book series: %w", err)
+		}
+		return nil
+	}
+	authorsJSON, err := json.Marshal(book.Authors)
+	if err != nil {
+		return fmt.Errorf("marshal authors: %w", err)
+	}
+
+	updBookQ, updBookArgs, err := bqb.New(
+		`UPDATE books SET
+			hardcover_id = ?,
+			hardcover_edition_id = ?,
+			title = ?,
+			sort_title = ?,
+			authors = ?,
+			authors_text = ?,
+			series_name = ?,
+			series_index = ?,
+			description = ?,
+			tags = ?,
+			isbn13 = ?,
+			published_year = ?,
+			page_count = ?,
+			cover_path = ?,
+			locked_fields = ?,
+			metadata_rev = ?,
+			updated_at = NOW()
+		 WHERE id = ?`,
+		book.HardcoverID, book.HardcoverEditionID, book.Title, book.SortTitle,
+		authorsJSON, book.AuthorsText, book.SeriesName, book.SeriesIndex,
+		book.Description, pgtype.FlatArray[string](book.Tags), book.ISBN13,
+		book.PublishedYear, book.PageCount, book.CoverPath,
+		pgtype.FlatArray[string](book.LockedFields), book.MetadataRev, book.ID,
+	).ToPgsql()
+	if err != nil {
+		return fmt.Errorf("build update book query: %w", err)
+	}
+	if _, err := tx.Exec(ctx, updBookQ, updBookArgs...); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return ErrDuplicateHardcoverBook
+		}
+		return fmt.Errorf("update book: %w", err)
+	}
+	return nil
+}
+
 // UpdateCover replaces a book's cover image, increments metadata_rev, re-bakes the managed EPUB,
 // appends updated KOSync hashes, and removes any stale picco variant.
 func (s *Service) UpdateCover(ctx context.Context, userID, bookID uuid.UUID, coverData []byte, coverMIME string) (*model.BookDetail, error) {
@@ -1063,7 +1136,7 @@ func (s *Service) ReplaceBookEPUB(
 		return nil, errors.New("source path is required")
 	}
 
-	tx, book, err := s.lockBook(ctx, bookID)
+	tx, book, err := s.lockBookWithSeries(ctx, bookID)
 	if err != nil {
 		return nil, err
 	}
@@ -1095,9 +1168,15 @@ func (s *Service) ReplaceBookEPUB(
 	change := storageChange{s: s, retired: []string{stdFile.FilePath}}
 	defer change.discard()
 	bakeMeta := buildEPUBMetadata(
-		book.Title, book.Authors, book.Description,
-		book.SeriesName, book.SeriesIndex, book.ISBN13, parsed.Language, book.Tags,
-		coverData, coverMIME,
+		book.Title,
+		book.Authors,
+		book.Description,
+		book.Series,
+		book.ISBN13,
+		parsed.Language,
+		book.Tags,
+		coverData,
+		coverMIME,
 	)
 	// Capture the original snippet windows before retiring the previous revision.
 	// An unreadable original still permits verified locators or legacy text search.
@@ -1745,15 +1824,16 @@ func (s *Service) ScanDirectory(ctx context.Context, dir string) ([]model.ScanCa
 func (s *Service) ListSeries(ctx context.Context, userID uuid.UUID) ([]SeriesSummary, error) {
 	q, args, err := bqb.New(
 		`SELECT
-			b.series_name,
+			se.name,
+			CASE WHEN MIN(se.hardcover_id) = MAX(se.hardcover_id) THEN MIN(se.hardcover_id) END,
 			COUNT(*)::INT AS book_count,
 			COUNT(*) FILTER (WHERE rp.status = ?)::INT AS finished_count,
-			(ARRAY_AGG(b.id ORDER BY b.series_index ASC NULLS LAST, b.created_at ASC))[1] AS cover_book_id
-		 FROM books b
+			(ARRAY_AGG(b.id ORDER BY se.position NULLS LAST, b.created_at, b.id))[1] AS cover_book_id
+		 FROM book_series_entries se
+		 JOIN books b ON b.id = se.book_id
 		 LEFT JOIN reading_progress rp ON rp.book_id = b.id AND rp.user_id = ?
-		 WHERE b.series_name IS NOT NULL AND b.series_name <> ''
-		 GROUP BY b.series_name
-		 ORDER BY LOWER(b.series_name) ASC`,
+		 GROUP BY se.name
+		 ORDER BY LOWER(se.name), se.name`,
 		model.ProgressStatusFinished, userID,
 	).ToPgsql()
 	if err != nil {
@@ -1769,7 +1849,13 @@ func (s *Service) ListSeries(ctx context.Context, userID uuid.UUID) ([]SeriesSum
 	series := make([]SeriesSummary, 0)
 	for rows.Next() {
 		var item SeriesSummary
-		if err := rows.Scan(&item.Name, &item.BookCount, &item.FinishedCount, &item.CoverBookID); err != nil {
+		if err := rows.Scan(
+			&item.Name,
+			&item.HardcoverID,
+			&item.BookCount,
+			&item.FinishedCount,
+			&item.CoverBookID,
+		); err != nil {
 			return nil, fmt.Errorf("scan series summary: %w", err)
 		}
 		series = append(series, item)
@@ -2077,8 +2163,7 @@ func buildEPUBMetadata(
 	title string,
 	authors []model.Author,
 	description string,
-	seriesName *string,
-	seriesIndex *float64,
+	series []model.SeriesMembership,
 	isbn13 *string,
 	language string,
 	tags []string,
@@ -2095,14 +2180,15 @@ func buildEPUBMetadata(
 		Title:       title,
 		Authors:     authorNames,
 		Description: description,
-		SeriesIndex: seriesIndex,
+		Series:      series,
 		Language:    language,
 		Tags:        tags,
 		CoverData:   coverData,
 		CoverMIME:   coverMIME,
 	}
-	if seriesName != nil {
-		meta.SeriesName = *seriesName
+	if len(series) > 0 {
+		meta.SeriesName = series[0].Name
+		meta.SeriesIndex = series[0].Position
 	}
 	if isbn13 != nil {
 		meta.ISBN13 = *isbn13

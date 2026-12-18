@@ -186,6 +186,7 @@ func (s *Server) Router() chi.Router {
 			// Series & Library Scan
 			r.Get("/series", s.handleListSeries)
 			r.Get("/series/missing", s.handleGetSeriesMissing)
+			r.With(s.auth.RequireAdmin).Get("/series/refresh-candidates", s.handleSeriesRefreshCandidates)
 			r.Post("/library/scan", s.handleLibraryScan)
 			r.Post("/library/scan/import", s.handleLibraryScanImport)
 

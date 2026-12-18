@@ -2,6 +2,8 @@ import { useState, type FormEvent } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { ArrowLeft, BookCheck, Check, Loader2, Search } from 'lucide-react'
 import { api } from '../lib/api'
+import { formatSeriesIndex } from '../lib/format'
+import { memberships } from '../lib/series'
 import type { HardcoverBook, HardcoverEdition } from '../lib/types'
 import { BookCover } from './BookCover'
 
@@ -156,14 +158,11 @@ export function HardcoverPicker({
                   <p className="text-xs text-fg-muted">
                     {(detailQuery.data.authors ?? []).map((a) => a.name).join(', ')}
                   </p>
-                  {detailQuery.data.series_name && (
-                    <p className="mt-1 text-xs text-fg-subtle">
-                      {detailQuery.data.series_name}
-                      {detailQuery.data.series_index != null
-                        ? ` #${detailQuery.data.series_index}`
-                        : ''}
+                  {memberships(detailQuery.data).map(({ name, position }) => (
+                    <p key={name} className="mt-1 text-xs text-fg-muted wrap-anywhere">
+                      {name} {formatSeriesIndex(position)}
                     </p>
-                  )}
+                  ))}
                 </div>
               </div>
 
@@ -255,7 +254,7 @@ export function HardcoverPicker({
               {(searchQuery.data ?? []).map((book) => (
                 <div
                   key={book.id}
-                  className="flex items-center justify-between gap-3 p-2.5 hover:bg-fill-row-hover transition-colors"
+                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-2.5 hover:bg-fill-row-hover transition-colors"
                 >
                   <div className="flex items-center gap-3 min-w-0">
                     <BookCover src={book.cover_url} title={book.title} size="xs" />
@@ -272,9 +271,9 @@ export function HardcoverPicker({
                       <p className="text-xs text-fg-muted truncate">
                         {(book.authors ?? []).map((a) => a.name).join(', ') || 'Unknown author'}
                         {book.published_year ? ` (${book.published_year})` : ''}
-                        {book.series_name
-                          ? ` · ${book.series_name}${book.series_index != null ? ` #${book.series_index}` : ''}`
-                          : ''}
+                        {memberships(book).map(({ name, position }) => (
+                          <span key={name}> · {name} {formatSeriesIndex(position)}</span>
+                        ))}
                       </p>
                     </div>
                   </div>

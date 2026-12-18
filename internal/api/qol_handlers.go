@@ -424,9 +424,15 @@ func (s *Server) handleGetSeriesMissing(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	// Filter memberships in the join, not the WHERE clause: every library book
+	// still counts as owned, even if it has no series or a different series.
 	rows, err := s.pool.Query(
 		r.Context(),
-		`SELECT hardcover_id, title, series_name FROM books ORDER BY series_index ASC NULLS LAST, id ASC`,
+		`SELECT b.hardcover_id, b.title, se.book_id IS NOT NULL, se.hardcover_id
+		 FROM books b
+		 LEFT JOIN book_series_entries se ON se.book_id = b.id AND lower(btrim(se.name)) = lower($1)
+		 ORDER BY se.position NULLS LAST, b.id`,
+		name,
 	)
 	if err != nil {
 		s.log.Error("query owned books for series missing", "series_name", name, "error", err)
@@ -437,22 +443,29 @@ func (s *Server) handleGetSeriesMissing(w http.ResponseWriter, r *http.Request) 
 
 	ownedByHCID := make(map[int64]struct{})
 	ownedByNormTitle := make(map[string]struct{})
-	var matchedBookHCID int64
+	var matchedBookHCID, matchedSeriesHCID int64
 
 	for rows.Next() {
 		var (
-			hcID       *int64
-			title      string
-			seriesName *string
+			hcID, seriesHCID *int64
+			title            string
+			matchesSeries    bool
 		)
-		if err := rows.Scan(&hcID, &title, &seriesName); err != nil {
+		if err := rows.Scan(&hcID, &title, &matchesSeries, &seriesHCID); err != nil {
 			s.log.Error("scan owned book for series missing", "error", err)
 			writeError(w, http.StatusInternalServerError, "failed to scan library books")
 			return
 		}
+		if seriesHCID != nil && *seriesHCID > 0 {
+			if matchedSeriesHCID != 0 && matchedSeriesHCID != *seriesHCID {
+				writeError(w, http.StatusConflict, "multiple Hardcover series share this name")
+				return
+			}
+			matchedSeriesHCID = *seriesHCID
+		}
 		if hcID != nil && *hcID > 0 {
 			ownedByHCID[*hcID] = struct{}{}
-			if matchedBookHCID == 0 && seriesName != nil && strings.EqualFold(strings.TrimSpace(*seriesName), name) {
+			if matchesSeries && matchedBookHCID == 0 {
 				matchedBookHCID = *hcID
 			}
 		}
@@ -467,8 +480,14 @@ func (s *Server) handleGetSeriesMissing(w http.ResponseWriter, r *http.Request) 
 	}
 
 	var seriesInfo *hardcover.SeriesInfo
-	if matchedBookHCID > 0 {
-		info, lookupErr := s.hardcover.GetSeriesByBookID(r.Context(), token, matchedBookHCID, name)
+	// Only use book and name heuristics for memberships without a series ID.
+	if matchedSeriesHCID == 0 && matchedBookHCID > 0 {
+		info, lookupErr := s.hardcover.GetSeriesByBookID(
+			r.Context(),
+			token,
+			matchedBookHCID,
+			name,
+		)
 		if lookupErr != nil {
 			if errors.Is(lookupErr, hardcover.ErrMissingToken) {
 				writeError(w, http.StatusBadRequest, errHardcoverTokenRequiredForSeries)
@@ -478,27 +497,27 @@ func (s *Server) handleGetSeriesMissing(w http.ResponseWriter, r *http.Request) 
 				s.log.Warn("hardcover series lookup by book id failed; falling back to name",
 					"hardcover_book_id", matchedBookHCID, "series_name", name, "error", lookupErr)
 			}
-		} else {
+		} else if info != nil && strings.EqualFold(strings.TrimSpace(info.Name), name) {
 			seriesInfo = info
 		}
 	}
 
-	if seriesInfo == nil {
-		info, lookupErr := s.hardcover.GetSeriesByName(r.Context(), token, name)
-		if lookupErr != nil {
-			if errors.Is(lookupErr, hardcover.ErrMissingToken) {
-				writeError(w, http.StatusBadRequest, errHardcoverTokenRequiredForSeries)
-				return
-			}
-			if errors.Is(lookupErr, hardcover.ErrSeriesNotFound) {
-				writeError(w, http.StatusNotFound, "series not found on Hardcover")
-				return
-			}
-			s.log.Warn("hardcover series lookup by name failed", "series_name", name, "error", lookupErr)
-			writeError(w, http.StatusBadGateway, fmt.Sprintf("Hardcover series lookup failed: %v", lookupErr))
-			return
+	if matchedSeriesHCID > 0 {
+		seriesInfo, err = s.hardcover.GetSeriesByID(r.Context(), token, matchedSeriesHCID)
+	} else if seriesInfo == nil {
+		seriesInfo, err = s.hardcover.GetSeriesByName(r.Context(), token, name)
+	}
+	if err != nil {
+		switch {
+		case errors.Is(err, hardcover.ErrMissingToken):
+			writeError(w, http.StatusBadRequest, errHardcoverTokenRequiredForSeries)
+		case errors.Is(err, hardcover.ErrSeriesNotFound):
+			writeError(w, http.StatusNotFound, "series not found on Hardcover")
+		default:
+			s.log.Warn("hardcover series lookup failed", "series_name", name, "series_id", matchedSeriesHCID, "error", err)
+			writeError(w, http.StatusBadGateway, fmt.Sprintf("Hardcover series lookup failed: %v", err))
 		}
-		seriesInfo = info
+		return
 	}
 
 	writeJSON(w, http.StatusOK, computeSeriesMissing(seriesInfo, name, ownedByHCID, ownedByNormTitle))

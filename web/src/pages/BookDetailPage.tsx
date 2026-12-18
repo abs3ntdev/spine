@@ -48,6 +48,7 @@ import {
   formatSeriesIndex,
   normalizePercent,
 } from '../lib/format'
+import { memberships, seriesUrl } from '../lib/series'
 import type { Annotation, Bookmark, ProgressStatus, ReplaceEPUBResponse } from '../lib/types'
 
 type SyncTab = 'highlights' | 'bookmarks' | 'sessions' | 'history'
@@ -322,6 +323,7 @@ function BookDetailView({ id }: { id: string }) {
 
   const detail = bookQuery.data
   const { book } = detail
+  const series = memberships(book)
   const files = detail.files ?? []
   const shelfIds = new Set(detail.shelf_ids ?? [])
   const lockedFields = book.locked_fields ?? []
@@ -638,16 +640,17 @@ function BookDetailView({ id }: { id: string }) {
         {/* Right Column: Metadata + Progress + Shelves + Synopsis */}
         <div className="space-y-6 min-w-0">
           <div className="space-y-3">
-            {book.series_name && (
+            {series.length > 0 && (
               <div className="flex items-center gap-2 flex-wrap">
-                <Link
-                  to={`/?series=${encodeURIComponent(book.series_name)}`}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface-sunken px-3 py-0.5 text-xs font-medium text-fg-muted hover:text-fg hover:border-border-strong transition-colors"
-                >
-                  {book.series_index != null
-                    ? `Book ${formatSeriesIndex(book.series_index)} of ${book.series_name}`
-                    : book.series_name}
-                </Link>
+                {series.map(({ name, position }) => (
+                  <Link
+                    key={name}
+                    to={seriesUrl(name)}
+                    className="rounded-full border border-border bg-surface-sunken px-3 py-1 text-xs font-medium text-fg-muted wrap-anywhere hover:text-fg hover:border-border-strong transition-colors"
+                  >
+                    {position != null ? `Book ${formatSeriesIndex(position)} of ${name}` : name}
+                  </Link>
+                ))}
                 {lockedSet.has('series') && <LockedFieldBadge field="series" />}
               </div>
             )}

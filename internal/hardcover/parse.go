@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -191,26 +192,21 @@ type typesenseResults struct {
 }
 
 type typesenseBookDoc struct {
-	ID               flexInt64       `json:"id"`
-	Slug             string          `json:"slug"`
-	Title            string          `json:"title"`
-	Subtitle         string          `json:"subtitle"`
-	AuthorNames      []string        `json:"author_names"`
-	Description      string          `json:"description"`
-	Image            flexImageURL    `json:"image"`
-	ReleaseYear      *int            `json:"release_year"`
-	ReleaseDate      string          `json:"release_date"`
-	Pages            *int            `json:"pages"`
-	DefaultEditionID *flexInt64      `json:"default_edition_id"`
-	ISBNs            []string        `json:"isbns"`
-	CachedTags       json.RawMessage `json:"cached_tags"`
-	FeaturedSeries   *struct {
-		Position *flexFloat64 `json:"position"`
-		Series   *struct {
-			Name string `json:"name"`
-		} `json:"series"`
-	} `json:"featured_series"`
-	Contributions []rawContribution `json:"contributions"`
+	ID               flexInt64         `json:"id"`
+	Slug             string            `json:"slug"`
+	Title            string            `json:"title"`
+	Subtitle         string            `json:"subtitle"`
+	AuthorNames      []string          `json:"author_names"`
+	Description      string            `json:"description"`
+	Image            flexImageURL      `json:"image"`
+	ReleaseYear      *int              `json:"release_year"`
+	ReleaseDate      string            `json:"release_date"`
+	Pages            *int              `json:"pages"`
+	DefaultEditionID *flexInt64        `json:"default_edition_id"`
+	ISBNs            []string          `json:"isbns"`
+	CachedTags       json.RawMessage   `json:"cached_tags"`
+	FeaturedSeries   *rawBookSeries    `json:"featured_series"`
+	Contributions    []rawContribution `json:"contributions"`
 }
 
 type rawContribution struct {
@@ -222,9 +218,13 @@ type rawContribution struct {
 }
 
 type rawBookSeries struct {
+	ID       flexInt64    `json:"id"`
 	Position *flexFloat64 `json:"position"`
+	Featured bool         `json:"featured"`
 	Series   *struct {
-		Name string `json:"name"`
+		ID   flexInt64 `json:"id"`
+		Name string    `json:"name"`
+		Slug string    `json:"slug"`
 	} `json:"series"`
 }
 
@@ -260,6 +260,7 @@ type rawBook struct {
 	CachedTags               json.RawMessage   `json:"cached_tags"`
 	Image                    flexImageURL      `json:"image"`
 	Contributions            []rawContribution `json:"contributions"`
+	FeaturedBookSeriesID     flexInt64         `json:"featured_book_series_id"`
 	BookSeries               []rawBookSeries   `json:"book_series"`
 	Editions                 []rawEdition      `json:"editions"`
 }
@@ -353,14 +354,10 @@ func parseSearchResponse(data json.RawMessage) ([]model.HardcoverBook, error) {
 			}
 		}
 
-		if doc.FeaturedSeries != nil && doc.FeaturedSeries.Series != nil {
-			if sName := strings.TrimSpace(doc.FeaturedSeries.Series.Name); sName != "" {
-				book.SeriesName = &sName
-				if doc.FeaturedSeries.Position != nil {
-					pos := float64(*doc.FeaturedSeries.Position)
-					book.SeriesIndex = &pos
-				}
-			}
+		if doc.FeaturedSeries != nil {
+			featured := *doc.FeaturedSeries
+			featured.Featured = true
+			setBookSeries(&book, []rawBookSeries{featured}, 0)
 		}
 
 		books = append(books, book)
@@ -542,17 +539,7 @@ func mapRawBook(rb *rawBook) model.HardcoverBook {
 		}
 	}
 
-	for _, bs := range rb.BookSeries {
-		if bs.Series != nil && strings.TrimSpace(bs.Series.Name) != "" {
-			name := strings.TrimSpace(bs.Series.Name)
-			book.SeriesName = &name
-			if bs.Position != nil {
-				pos := float64(*bs.Position)
-				book.SeriesIndex = &pos
-			}
-			break
-		}
-	}
+	setBookSeries(&book, rb.BookSeries, rb.FeaturedBookSeriesID)
 
 	if len(rb.Editions) > 0 {
 		book.Editions = make([]model.HardcoverEdition, 0, len(rb.Editions))
@@ -602,6 +589,85 @@ func mapRawBook(rb *rawBook) model.HardcoverBook {
 	}
 
 	return book
+}
+
+func setBookSeries(book *model.HardcoverBook, rows []rawBookSeries, featuredID flexInt64) {
+	series := make([]model.SeriesMembership, 0, len(rows))
+	primary := -1
+	var featured, featuredCount, fallback int
+	for _, row := range rows {
+		if row.Series == nil || strings.TrimSpace(row.Series.Name) == "" {
+			continue
+		}
+		m := model.SeriesMembership{Name: strings.TrimSpace(row.Series.Name), Featured: row.Featured}
+		if row.Series.ID > 0 {
+			m.HardcoverID = new(int64(row.Series.ID))
+		}
+		if slug := strings.TrimSpace(row.Series.Slug); slug != "" {
+			m.Identifier = "https://hardcover.app/series/" + slug
+		}
+		if row.Position != nil {
+			m.Position = new(float64(*row.Position))
+		}
+
+		// featured_book_series_id references the membership, not the nested series.
+		i := len(series)
+		if featuredID > 0 && row.ID == featuredID {
+			primary = i
+		}
+		if row.Featured {
+			featured = i
+			featuredCount++
+		}
+		if i > 0 && preferSeries(m, series[fallback]) {
+			fallback = i
+		}
+		series = append(series, m)
+	}
+	book.Series = series
+	if len(series) == 0 {
+		return
+	}
+	if primary < 0 {
+		primary = fallback
+		if featuredCount == 1 {
+			primary = featured
+		}
+	}
+	chosen := series[primary]
+	copy(series[1:primary+1], series[:primary])
+	series[0] = chosen
+	series[0].Primary = true
+	book.SeriesName = &series[0].Name
+	book.SeriesIndex = series[0].Position
+}
+
+// Prefer a numbered volume, then break ties independently of GraphQL row order.
+func preferSeries(a, b model.SeriesMembership) bool {
+	aPositive := a.Position != nil && *a.Position > 0
+	bPositive := b.Position != nil && *b.Position > 0
+	if aPositive != bPositive {
+		return aPositive
+	}
+	if a.Name != b.Name {
+		return a.Name < b.Name
+	}
+	if (a.HardcoverID == nil) != (b.HardcoverID == nil) {
+		return a.HardcoverID != nil
+	}
+	if a.HardcoverID != nil && *a.HardcoverID != *b.HardcoverID {
+		return *a.HardcoverID < *b.HardcoverID
+	}
+	if a.Identifier != b.Identifier {
+		return a.Identifier < b.Identifier
+	}
+	if (a.Position == nil) != (b.Position == nil) {
+		return a.Position != nil
+	}
+	if a.Position != nil && *a.Position != *b.Position {
+		return *a.Position < *b.Position
+	}
+	return a.Featured && !b.Featured
 }
 
 func mapContributions(contribs []rawContribution) []model.Author {
@@ -782,6 +848,19 @@ func parseHardcoverTime(raw string) *time.Time {
 
 func cloneBook(b model.HardcoverBook) model.HardcoverBook {
 	out := b
+	out.Series = slices.Clone(b.Series)
+	for i, m := range out.Series {
+		if m.HardcoverID != nil {
+			out.Series[i].HardcoverID = new(*m.HardcoverID)
+		}
+		if m.Position != nil {
+			out.Series[i].Position = new(*m.Position)
+		}
+	}
+	if len(out.Series) > 0 {
+		out.SeriesName = &out.Series[0].Name
+		out.SeriesIndex = out.Series[0].Position
+	}
 	if b.Authors != nil {
 		out.Authors = make([]model.Author, len(b.Authors))
 		copy(out.Authors, b.Authors)

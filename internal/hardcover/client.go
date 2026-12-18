@@ -159,6 +159,15 @@ query SearchBooks($query: String!, $perPage: Int!) {
 	return cloneBooks(books), nil
 }
 
+const bookSeriesFields = `
+    featured_book_series_id
+    book_series {
+      id
+      position
+      featured
+      series { id name slug }
+    }`
+
 func (c *Client) searchBooksFallback(ctx context.Context, token, query string, limit int) ([]model.HardcoverBook, error) {
 	const fallbackQuery = `
 query FallbackSearchBooks($pattern: String!, $limit: Int!) {
@@ -184,10 +193,7 @@ query FallbackSearchBooks($pattern: String!, $limit: Int!) {
       contribution
       author { id name }
     }
-    book_series {
-      position
-      series { name }
-    }
+    ` + bookSeriesFields + `
     editions(limit: 5) {
       id
       title
@@ -246,12 +252,7 @@ query GetBook($id: Int!) {
         name
       }
     }
-    book_series {
-      position
-      series {
-        name
-      }
-    }
+    ` + bookSeriesFields + `
     editions(order_by: { users_count: desc_nulls_last }) {
       id
       title
@@ -292,6 +293,72 @@ query GetBook($id: Int!) {
 	return &copied, nil
 }
 
+// All series lookups use the same canonical volume selection for missing books.
+const seriesDetailFields = `
+    id
+    name
+    slug
+    books_count
+    book_series(
+      distinct_on: position
+      order_by: [{position: asc}, {book: {users_count: desc}}]
+      where: {
+        book: {canonical_id: {_is_null: true}, is_partial_book: {_eq: false}},
+        compilation: {_eq: false}
+      }
+    ) {
+      position
+      book {
+        id
+        title
+        release_year
+        pages
+        image { url }
+        contributions(limit: 3) {
+          author { name }
+        }
+      }
+    }`
+
+// GetSeriesByID looks up a series by its Hardcover series ID, not a book_series row ID.
+func (c *Client) GetSeriesByID(ctx context.Context, token string, seriesID int64) (*SeriesInfo, error) {
+	if seriesID <= 0 {
+		return nil, fmt.Errorf("invalid hardcover series id: %d", seriesID)
+	}
+	cacheKey := fmt.Sprintf("id:%d", seriesID)
+	if cached, ok := c.seriesCache.GetIfPresent(cacheKey); ok {
+		copied := cloneSeriesInfo(cached)
+		return &copied, nil
+	}
+
+	const query = `
+query GetSeriesByID($id: Int!) {
+  series_by_pk(id: $id) {` + seriesDetailFields + `
+  }
+}`
+	data, err := c.doGraphQL(
+		ctx,
+		token,
+		query,
+		map[string]any{"id": seriesID},
+	)
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Series *rawSeriesDetail `json:"series_by_pk"`
+	}
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return nil, fmt.Errorf("decode series by id response: %w", err)
+	}
+	if resp.Series == nil || int64(resp.Series.ID) != seriesID {
+		return nil, ErrSeriesNotFound
+	}
+	info := mapRawSeriesDetail(resp.Series)
+	c.seriesCache.Set(cacheKey, cloneSeriesInfo(info))
+	return &info, nil
+}
+
 // GetSeriesByBookID resolves a Hardcover series starting from a known book ID,
 // preferring the series matching preferredSeriesName when a book belongs to multiple series.
 func (c *Client) GetSeriesByBookID(ctx context.Context, token string, bookID int64, preferredSeriesName string) (*SeriesInfo, error) {
@@ -311,31 +378,7 @@ query GetSeriesByBookID($id: Int!) {
   books_by_pk(id: $id) {
     id
     book_series {
-      series {
-        id
-        name
-        slug
-        books_count
-        book_series(
-          distinct_on: position
-          order_by: [{position: asc}, {book: {users_count: desc}}]
-          where: {
-            book: {canonical_id: {_is_null: true}, is_partial_book: {_eq: false}},
-            compilation: {_eq: false}
-          }
-        ) {
-          position
-          book {
-            id
-            title
-            release_year
-            pages
-            image { url }
-            contributions(limit: 3) {
-              author { name }
-            }
-          }
-        }
+      series {` + seriesDetailFields + `
       }
     }
   }
@@ -401,31 +444,7 @@ query GetSeriesByName($pattern: String!) {
     where: { name: { _ilike: $pattern } }
     order_by: { books_count: desc_nulls_last }
     limit: 5
-  ) {
-    id
-    name
-    slug
-    books_count
-    book_series(
-      distinct_on: position
-      order_by: [{position: asc}, {book: {users_count: desc}}]
-      where: {
-        book: {canonical_id: {_is_null: true}, is_partial_book: {_eq: false}},
-        compilation: {_eq: false}
-      }
-    ) {
-      position
-      book {
-        id
-        title
-        release_year
-        pages
-        image { url }
-        contributions(limit: 3) {
-          author { name }
-        }
-      }
-    }
+  ) {` + seriesDetailFields + `
   }
 }`
 
@@ -476,10 +495,7 @@ query GetWantToRead($limit: Int!) {
           contribution
           author { id name }
         }
-        book_series {
-          position
-          series { name }
-        }
+        ` + bookSeriesFields + `
         editions(limit: 5) {
           id
           title

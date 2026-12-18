@@ -52,27 +52,39 @@ type Author struct {
 	HardcoverID *int64 `json:"hardcover_id,omitempty"`
 }
 
+// SeriesMembership identifies a series, not the book's Hardcover membership row.
+// Position zero is distinct from an unspecified position.
+type SeriesMembership struct {
+	Name        string   `json:"name"`
+	Position    *float64 `json:"position"`
+	HardcoverID *int64   `json:"hardcover_id,omitempty"`
+	Identifier  string   `json:"identifier,omitempty"`
+	Featured    bool     `json:"featured,omitempty"`
+	Primary     bool     `json:"primary"`
+}
+
 // Book represents a catalog entry in the Spine library.
 type Book struct {
-	ID                 uuid.UUID `json:"id"`
-	HardcoverID        *int64    `json:"hardcover_id,omitempty"`
-	HardcoverEditionID *int64    `json:"hardcover_edition_id,omitempty"`
-	Title              string    `json:"title"`
-	SortTitle          string    `json:"sort_title"`
-	Authors            []Author  `json:"authors"`
-	AuthorsText        string    `json:"authors_text"`
-	SeriesName         *string   `json:"series_name,omitempty"`
-	SeriesIndex        *float64  `json:"series_index,omitempty"`
-	Description        string    `json:"description"`
-	Tags               []string  `json:"tags"`
-	ISBN13             *string   `json:"isbn13,omitempty"`
-	PublishedYear      *int      `json:"published_year,omitempty"`
-	PageCount          *int      `json:"page_count,omitempty"`
-	CoverPath          string    `json:"cover_path"`
-	LockedFields       []string  `json:"locked_fields"`
-	MetadataRev        int       `json:"metadata_rev"`
-	CreatedAt          time.Time `json:"created_at"`
-	UpdatedAt          time.Time `json:"updated_at"`
+	Series             []SeriesMembership `json:"series"`
+	ID                 uuid.UUID          `json:"id"`
+	HardcoverID        *int64             `json:"hardcover_id,omitempty"`
+	HardcoverEditionID *int64             `json:"hardcover_edition_id,omitempty"`
+	Title              string             `json:"title"`
+	SortTitle          string             `json:"sort_title"`
+	Authors            []Author           `json:"authors"`
+	AuthorsText        string             `json:"authors_text"`
+	SeriesName         *string            `json:"series_name,omitempty"`
+	SeriesIndex        *float64           `json:"series_index,omitempty"`
+	Description        string             `json:"description"`
+	Tags               []string           `json:"tags"`
+	ISBN13             *string            `json:"isbn13,omitempty"`
+	PublishedYear      *int               `json:"published_year,omitempty"`
+	PageCount          *int               `json:"page_count,omitempty"`
+	CoverPath          string             `json:"cover_path"`
+	LockedFields       []string           `json:"locked_fields"`
+	MetadataRev        int                `json:"metadata_rev"`
+	CreatedAt          time.Time          `json:"created_at"`
+	UpdatedAt          time.Time          `json:"updated_at"`
 }
 
 // BookFile represents a stored ebook artifact (standard or picco variant) for a Book.
@@ -310,6 +322,7 @@ type HardcoverEdition struct {
 
 // HardcoverBook represents book metadata returned from the Hardcover GraphQL API.
 type HardcoverBook struct {
+	Series           []SeriesMembership `json:"series"`
 	ID               int64              `json:"id"`
 	Slug             string             `json:"slug,omitempty"`
 	Title            string             `json:"title"`

@@ -767,8 +767,14 @@ func (h *Handler) writeAcquisitionFeed(
 			Categories: categories,
 			Links:      links,
 		}
-		if b.Description != "" {
-			description := b.Description
+		description := b.Description
+		switch {
+		case strings.HasPrefix(pathSuffix, "/series/"):
+			description = seriesSummary(b, title)
+		case pathSuffix == "/next-in-series":
+			description = seriesSummary(b, "")
+		}
+		if description != "" {
 			if len(description) > summaryBytes {
 				description = strings.ToValidUTF8(description[:summaryBytes], "")
 			}
@@ -782,6 +788,30 @@ func (h *Handler) writeAcquisitionFeed(
 	}
 
 	writeXML(w, http.StatusOK, mimeAcqFeedUTF8, feed)
+}
+
+// A shared recommendation can advance multiple series. A series page only
+// needs the position in the series being browsed, not the primary position.
+func seriesSummary(book model.Book, selected string) string {
+	labels := make([]string, 0, len(book.Series))
+	for _, membership := range book.Series {
+		if selected != "" && membership.Name != selected {
+			continue
+		}
+		label := membership.Name
+		if membership.Position != nil {
+			label += " #" + strconv.FormatFloat(*membership.Position, 'f', -1, 64)
+		}
+		labels = append(labels, label)
+	}
+	if len(labels) == 0 {
+		return book.Description
+	}
+	summary := strings.Join(labels, " · ")
+	if book.Description != "" {
+		summary += "\n\n" + book.Description
+	}
+	return summary
 }
 
 func acquisitionPagination(r *http.Request) (page, limit, offset int) {

@@ -248,8 +248,20 @@ func (s *Server) handleKOReaderListBooks(w http.ResponseWriter, r *http.Request)
 	if queryStr != "" {
 		pattern := "%" + escapeILIKEPattern(queryStr) + "%"
 		where.And(
-			`(b.search_tsv @@ plainto_tsquery('simple', ?) OR b.title ILIKE ? ESCAPE '\' OR b.authors_text ILIKE ? ESCAPE '\' OR COALESCE(b.series_name, '') ILIKE ? ESCAPE '\')`,
-			queryStr, pattern, pattern, pattern,
+			`(b.search_tsv @@ plainto_tsquery('simple', ?)
+			  OR b.title ILIKE ? ESCAPE '\' OR b.authors_text ILIKE ? ESCAPE '\'
+			  OR EXISTS (
+			      SELECT 1 FROM book_series_entries se
+			      WHERE se.book_id = b.id AND (
+			          se.name ILIKE ? ESCAPE '\'
+			          OR (b.search_tsv || to_tsvector('simple', se.name)) @@ plainto_tsquery('simple', ?)
+			      )
+			  ))`,
+			queryStr,
+			pattern,
+			pattern,
+			pattern,
+			queryStr,
 		)
 	}
 	switch status {

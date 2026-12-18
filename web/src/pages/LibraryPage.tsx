@@ -38,6 +38,7 @@ import {
   formatSeriesIndex,
   normalizePercent,
 } from '../lib/format'
+import { displaySeries, seriesUrl } from '../lib/series'
 import type { BookDetail, BulkBooksRequest, ProgressStatus, Shelf, User } from '../lib/types'
 
 interface LibraryPageProps {
@@ -79,7 +80,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
   const seriesFilter = searchParams.get('series') ?? ''
   const statusFilter = searchParams.get('status') ?? ''
   const unmatchedFilter = searchParams.get('unmatched') === 'true'
-  const sort = searchParams.get('sort') ?? ''
+  const sort = searchParams.get('sort') ?? (seriesFilter ? 'series' : '')
   const urlQuery = searchParams.get('q') ?? ''
   const rawPage = Number.parseInt(searchParams.get('page') ?? '1', 10)
   const page = Number.isFinite(rawPage) && rawPage >= 1 ? rawPage : 1
@@ -189,10 +190,12 @@ export function LibraryPage({ user }: LibraryPageProps) {
 
   const updateParam = (key: string, value: string) => {
     const next = new URLSearchParams(searchParams)
-    if (value) {
+    // An explicit empty sort selects Recently added even inside a series.
+    if (value || (key === 'sort' && seriesFilter)) {
       next.set(key, value)
     } else {
       next.delete(key)
+      if (key === 'series' && sort === 'series') next.delete('sort')
     }
     if (key !== 'page') {
       next.delete('page')
@@ -796,6 +799,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
               <BookGridCard
                 key={item.book.id}
                 detail={item}
+                seriesFilter={seriesFilter}
                 shelves={shelves}
                 selectMode={selectMode}
                 selected={selectedIds.has(item.book.id)}
@@ -831,6 +835,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
               <BookListRow
                 key={item.book.id}
                 detail={item}
+                seriesFilter={seriesFilter}
                 shelves={shelves}
                 selectMode={selectMode}
                 selected={selectedIds.has(item.book.id)}
@@ -1190,8 +1195,35 @@ function BookQuickMenu({
   )
 }
 
+function SeriesLabel({ book, filter, selectMode, grid = false }: {
+  book: BookDetail['book']
+  filter: string
+  selectMode: boolean
+  grid?: boolean
+}) {
+  const series = displaySeries(book, filter)
+  if (!series) return null
+  const { name, position } = series
+  const title = position == null ? name : `${name} ${formatSeriesIndex(position)}`
+  const style = grid
+    ? `absolute top-2 z-20 ${selectMode ? 'left-9 max-w-[68%]' : 'left-2 max-w-[74%]'} rounded-md border border-border bg-surface-raised/92 px-2 py-0.5 text-[11px] font-medium text-fg backdrop-blur-xs hover:border-border-strong`
+    : 'max-w-full text-xs text-fg-muted hover:text-fg hover:underline'
+  const label = (
+    <span className="flex gap-1">
+      <span className="truncate">{name}</span>
+      {position != null && <span className="shrink-0">{formatSeriesIndex(position)}</span>}
+    </span>
+  )
+  return selectMode ? (
+    <span className={style} title={title}>{label}</span>
+  ) : (
+    <Link to={seriesUrl(name)} className={style} title={title}>{label}</Link>
+  )
+}
+
 function BookGridCard({
   detail,
+  seriesFilter,
   shelves,
   selectMode,
   selected,
@@ -1204,6 +1236,7 @@ function BookGridCard({
   onMarkRead,
 }: {
   detail: BookDetail
+  seriesFilter: string
   shelves: Shelf[]
   selectMode: boolean
   selected: boolean
@@ -1271,26 +1304,7 @@ function BookGridCard({
           </span>
         )}
 
-        {/* Series pill */}
-        {book.series_name &&
-          (selectMode ? (
-            <span
-              title={`${book.series_name} ${formatSeriesIndex(book.series_index)}`}
-              className="absolute top-2 left-9 max-w-[68%] truncate rounded-md border border-border bg-surface-raised/92 px-2 py-0.5 text-[11px] font-medium text-fg backdrop-blur-xs"
-            >
-              {book.series_name}
-              {book.series_index != null ? ` ${formatSeriesIndex(book.series_index)}` : ''}
-            </span>
-          ) : (
-            <Link
-              to={`/?series=${encodeURIComponent(book.series_name)}`}
-              title={`${book.series_name} ${formatSeriesIndex(book.series_index)}`}
-              className="absolute top-2 left-2 max-w-[74%] truncate rounded-md border border-border bg-surface-raised/92 px-2 py-0.5 text-[11px] font-medium text-fg backdrop-blur-xs hover:border-border-strong transition-colors"
-            >
-              {book.series_name}
-              {book.series_index != null ? ` ${formatSeriesIndex(book.series_index)}` : ''}
-            </Link>
-          ))}
+        <SeriesLabel book={book} filter={seriesFilter} selectMode={selectMode} grid />
 
         {/* Finished indicator */}
         {isFinished && !menuOpen && (
@@ -1393,6 +1407,7 @@ function BookGridCard({
 
 function BookListRow({
   detail,
+  seriesFilter,
   shelves,
   selectMode,
   selected,
@@ -1405,6 +1420,7 @@ function BookListRow({
   onMarkRead,
 }: {
   detail: BookDetail
+  seriesFilter: string
   shelves: Shelf[]
   selectMode: boolean
   selected: boolean
@@ -1476,19 +1492,7 @@ function BookListRow({
               {book.title}
             </Link>
           )}
-          {book.series_name &&
-            (selectMode ? (
-              <span className="text-xs text-fg-muted">
-                {book.series_name} {formatSeriesIndex(book.series_index)}
-              </span>
-            ) : (
-              <Link
-                to={`/?series=${encodeURIComponent(book.series_name)}`}
-                className="text-xs text-fg-muted hover:text-fg hover:underline"
-              >
-                {book.series_name} {formatSeriesIndex(book.series_index)}
-              </Link>
-            ))}
+          <SeriesLabel book={book} filter={seriesFilter} selectMode={selectMode} />
         </div>
         <p className="text-xs text-fg-muted truncate">
           {formatAuthors(book)}

@@ -121,7 +121,7 @@ function Account({ user }: { user: User }) {
           <Routes>
             <Route path="/" element={<LibraryPage user={user} />} />
             <Route path="/books/:id" element={<BookDetailPage />} />
-            <Route path="/series" element={<SeriesPage />} />
+            <Route path="/series" element={<SeriesPage user={user} />} />
             <Route path="/log" element={<ReadingLogPage />} />
             <Route path="/acquire" element={<AcquirePage />} />
             <Route path="/settings" element={<SettingsPage user={user} />} />

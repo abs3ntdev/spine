@@ -405,6 +405,10 @@ export const api = {
     })),
 
   // Series
+  seriesRefreshCandidates: () =>
+    request<{ books: { id: string; title: string }[] | null }>('/api/v1/series/refresh-candidates')
+      .then((res) => res.books ?? []),
+
   listSeries: () =>
     request<{ series: SeriesSummary[] | null }>('/api/v1/series').then((res) => res.series ?? []),
 

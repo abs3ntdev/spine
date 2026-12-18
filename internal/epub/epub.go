@@ -14,9 +14,10 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
+
+	"github.com/abs3ntdev/spine/internal/model"
 )
 
 // Metadata holds extracted or target EPUB bibliographic metadata and optional cover image.
@@ -24,6 +25,9 @@ type Metadata struct {
 	Title       string
 	Authors     []string
 	Description string
+	// Series is primary first on read. On write, nil uses SeriesName/SeriesIndex
+	// (or preserves existing series if unnamed); a non-nil empty slice clears them.
+	Series      []model.SeriesMembership
 	SeriesName  string
 	SeriesIndex *float64
 	ISBN13      string
@@ -44,6 +48,8 @@ type parsedOPF struct {
 	meta         Metadata
 	manifest     []manifestItem
 	manifestByID map[string]manifestItem
+	ids          map[string]bool
+	collections  map[string]opfCollection
 	metaCoverRef string
 	coverItem    *manifestItem
 	coverZipPath string
@@ -155,7 +161,7 @@ func BakeMetadata(srcPath, dstPath string, meta Metadata) error {
 		} else {
 			// Other documents may reference the original image by path or ID.
 			// Keep both and promote a new, collision-free manifest item instead.
-			cover.ID = pickUniqueManifestID(parsed.manifestByID, "spine-cover-image")
+			cover.ID = pickUniqueID(parsed.ids, "spine-cover-image")
 			cover.Href = pickUniqueCoverHref(&zr.Reader, opfPath, parsed.manifest, ext)
 		}
 		newCoverZipPath = resolveOPFRelative(opfPath, cover.Href)
@@ -348,28 +354,19 @@ func metadataName(name xml.Name) string {
 func parseOPF(data []byte, opfPath string) (*parsedOPF, error) {
 	out := &parsedOPF{
 		manifestByID: make(map[string]manifestItem),
-	}
-
-	type collectionInfo struct {
-		id   string
-		name string
-	}
-	type refineVal struct {
-		refines string
-		value   string
+		ids:          make(map[string]bool),
+		collections:  make(map[string]opfCollection),
 	}
 
 	var (
-		inMetadata         bool
-		inManifest         bool
-		authorSet          = make(map[string]struct{})
-		tagSet             = make(map[string]struct{})
-		calibreSeries      string
-		calibreSeriesIndex string
-		collections        []collectionInfo
-		groupPositions     []refineVal
-		collectionTypes    []refineVal
-		isbnFallback       string
+		inMetadata      bool
+		inManifest      bool
+		authorSet       = make(map[string]struct{})
+		tagSet          = make(map[string]struct{})
+		depth           int
+		calibre         model.SeriesMembership
+		collectionOrder []string
+		isbnFallback    string
 	)
 
 	dec := xml.NewDecoder(bytes.NewReader(data))
@@ -385,34 +382,23 @@ func parseOPF(data []byte, opfPath string) (*parsedOPF, error) {
 		switch t := tok.(type) {
 		case xml.StartElement:
 			local := metadataName(t.Name)
-			switch local {
-			case "package":
-				version := strings.TrimSpace(attrVal(t.Attr, "version"))
-				out.epub3 = version == "3" || strings.HasPrefix(version, "3.")
-				out.uniqueID = attrVal(t.Attr, "unique-identifier")
-			case "metadata":
-				inMetadata = true
-				continue
-			case "manifest":
-				inManifest = true
-				continue
+			id := strings.TrimSpace(attrVal(t.Attr, "id"))
+			if id != "" {
+				out.ids[id] = true
 			}
-
+			// Only the package's own metadata describes the book. EPUB3
+			// <collection> elements may contain separate metadata sections.
 			if inMetadata {
+				text, err := readElementText(dec, out.ids)
+				if err != nil {
+					return nil, err
+				}
 				switch local {
 				case "title":
-					text, err := readElementText(dec)
-					if err != nil {
-						return nil, err
-					}
 					if out.meta.Title == "" && text != "" {
 						out.meta.Title = text
 					}
 				case "creator":
-					text, err := readElementText(dec)
-					if err != nil {
-						return nil, err
-					}
 					if text != "" {
 						if _, exists := authorSet[text]; !exists {
 							authorSet[text] = struct{}{}
@@ -420,18 +406,10 @@ func parseOPF(data []byte, opfPath string) (*parsedOPF, error) {
 						}
 					}
 				case "description":
-					text, err := readElementText(dec)
-					if err != nil {
-						return nil, err
-					}
 					if out.meta.Description == "" && text != "" {
 						out.meta.Description = text
 					}
 				case "subject":
-					text, err := readElementText(dec)
-					if err != nil {
-						return nil, err
-					}
 					if text != "" {
 						if _, exists := tagSet[text]; !exists {
 							tagSet[text] = struct{}{}
@@ -439,18 +417,10 @@ func parseOPF(data []byte, opfPath string) (*parsedOPF, error) {
 						}
 					}
 				case "language":
-					text, err := readElementText(dec)
-					if err != nil {
-						return nil, err
-					}
 					if out.meta.Language == "" && text != "" {
 						out.meta.Language = text
 					}
 				case "identifier":
-					text, err := readElementText(dec)
-					if err != nil {
-						return nil, err
-					}
 					isbn, identified := identifierISBN(text, t.Attr)
 					switch {
 					case !identified:
@@ -465,21 +435,13 @@ func parseOPF(data []byte, opfPath string) (*parsedOPF, error) {
 					content := strings.TrimSpace(attrVal(t.Attr, "content"))
 					prop := strings.TrimSpace(attrVal(t.Attr, "property"))
 					refines := strings.TrimSpace(attrVal(t.Attr, "refines"))
-					id := strings.TrimSpace(attrVal(t.Attr, "id"))
-
-					text, err := readElementText(dec)
-					if err != nil {
-						return nil, err
-					}
 
 					switch strings.ToLower(name) {
 					case "calibre:series":
-						if calibreSeries == "" && content != "" {
-							calibreSeries = content
-						}
+						calibre.Name = cmp.Or(calibre.Name, content)
 					case "calibre:series_index":
-						if calibreSeriesIndex == "" && content != "" {
-							calibreSeriesIndex = content
+						if calibre.Position == nil {
+							calibre.Position = parseSeriesPosition(content)
 						}
 					case "cover":
 						if out.metaCoverRef == "" && content != "" {
@@ -487,22 +449,29 @@ func parseOPF(data []byte, opfPath string) (*parsedOPF, error) {
 						}
 					}
 
-					switch strings.ToLower(prop) {
-					case "belongs-to-collection":
-						if text != "" {
-							collections = append(collections, collectionInfo{id: id, name: text})
-						}
-					case "group-position":
-						if text != "" {
-							groupPositions = append(groupPositions, refineVal{refines: refines, value: text})
-						}
-					case "collection-type":
-						if text != "" {
-							collectionTypes = append(collectionTypes, refineVal{refines: refines, value: strings.ToLower(text)})
-						}
+					if strings.EqualFold(prop, "belongs-to-collection") && id != "" {
+						c := out.collections[id]
+						c.member.Name = text
+						out.collections[id] = c
+						collectionOrder = append(collectionOrder, id)
+					} else if target, ok := strings.CutPrefix(refines, "#"); ok && target != "" {
+						c := out.collections[target]
+						c.refine(prop, text)
+						out.collections[target] = c
 					}
 				}
-			} else if inManifest && local == "item" {
+				continue // readElementText consumed this child's end tag.
+			}
+			depth++
+			switch {
+			case depth == 1 && local == "package":
+				version := strings.TrimSpace(attrVal(t.Attr, "version"))
+				out.epub3 = version == "3" || strings.HasPrefix(version, "3.")
+				out.uniqueID = attrVal(t.Attr, "unique-identifier")
+			case depth == 2:
+				inMetadata = local == "metadata"
+				inManifest = local == "manifest"
+			case inManifest && local == "item":
 				item := manifestItem{
 					ID:         strings.TrimSpace(attrVal(t.Attr, "id")),
 					Href:       strings.TrimSpace(attrVal(t.Attr, "href")),
@@ -516,10 +485,9 @@ func parseOPF(data []byte, opfPath string) (*parsedOPF, error) {
 			}
 
 		case xml.EndElement:
-			local := metadataName(t.Name)
-			if local == "metadata" {
+			depth--
+			if depth == 1 {
 				inMetadata = false
-			} else if local == "manifest" {
 				inManifest = false
 			}
 		}
@@ -528,49 +496,7 @@ func parseOPF(data []byte, opfPath string) (*parsedOPF, error) {
 	// A separate ISBN may correct the immutable package identifier.
 	out.meta.ISBN13 = cmp.Or(out.meta.ISBN13, out.packageISBN, isbnFallback)
 
-	// Resolve series (prefer EPUB3 belongs-to-collection, fall back to calibre:series).
-	if len(collections) > 0 {
-		typeByRef := make(map[string]string, len(collectionTypes))
-		for _, ct := range collectionTypes {
-			typeByRef[ct.refines] = ct.value
-		}
-		posByRef := make(map[string]string, len(groupPositions))
-		for _, gp := range groupPositions {
-			posByRef[gp.refines] = gp.value
-		}
-
-		chosen := collections[0]
-		for _, c := range collections {
-			if c.id != "" && typeByRef["#"+c.id] == "series" {
-				chosen = c
-				break
-			}
-		}
-		out.meta.SeriesName = chosen.name
-
-		posStr := ""
-		if chosen.id != "" {
-			posStr = posByRef["#"+chosen.id]
-		}
-		if posStr == "" && len(collections) == 1 {
-			posStr = posByRef[""]
-		}
-		if posStr == "" {
-			posStr = calibreSeriesIndex
-		}
-		if posStr != "" {
-			if v, err := strconv.ParseFloat(strings.TrimSpace(posStr), 64); err == nil {
-				out.meta.SeriesIndex = &v
-			}
-		}
-	} else if calibreSeries != "" {
-		out.meta.SeriesName = calibreSeries
-		if calibreSeriesIndex != "" {
-			if v, err := strconv.ParseFloat(strings.TrimSpace(calibreSeriesIndex), 64); err == nil {
-				out.meta.SeriesIndex = &v
-			}
-		}
-	}
+	out.resolveSeries(collectionOrder, calibre)
 
 	// Resolve cover manifest item.
 	out.coverItem = findCoverManifestItem(out.manifest, out.manifestByID, out.metaCoverRef)
@@ -622,7 +548,7 @@ func resolveOPFRelative(opfPath, href string) string {
 	return strings.TrimPrefix(path.Clean(path.Join(opfDir, unescaped)), "/")
 }
 
-func readElementText(dec *xml.Decoder) (string, error) {
+func readElementText(dec *xml.Decoder, ids map[string]bool) (string, error) {
 	var b strings.Builder
 	depth := 1
 	for depth > 0 {
@@ -632,6 +558,9 @@ func readElementText(dec *xml.Decoder) (string, error) {
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
+			if id := strings.TrimSpace(attrVal(t.Attr, "id")); ids != nil && id != "" {
+				ids[id] = true
+			}
 			depth++
 		case xml.EndElement:
 			depth--
@@ -770,7 +699,7 @@ func readChildren(dec *xml.Decoder, data []byte) ([]rawChildElement, error) {
 			return children, nil
 		case xml.StartElement:
 			openEnd := dec.InputOffset() - startOff
-			text, err := readElementText(dec)
+			text, err := readElementText(dec, nil)
 			if err != nil {
 				return nil, err
 			}
@@ -793,6 +722,7 @@ func writeMetadata(
 	meta Metadata,
 	coverID string,
 ) {
+	meta.Series = meta.seriesForWrite()
 	kept, hasISBN := filterMetadataChildren(children, parsed, meta, coverID != "")
 	for _, raw := range kept {
 		out.WriteString("\n    " + raw)
@@ -829,20 +759,27 @@ func writeMetadata(
 	if parsed.epub3 {
 		property("dcterms:modified", "", time.Now().UTC().Format(time.RFC3339))
 	}
-	if meta.SeriesName == "" {
-		return
-	}
-	legacy("calibre:series", meta.SeriesName)
-	var index string
-	if meta.SeriesIndex != nil {
-		index = strconv.FormatFloat(*meta.SeriesIndex, 'f', -1, 64)
-		legacy("calibre:series_index", index)
-	}
-	if parsed.epub3 {
-		property("belongs-to-collection", ` id="spine-series"`, meta.SeriesName)
-		property("collection-type", ` refines="#spine-series"`, "series")
+	for i, member := range meta.Series {
+		index := formatSeriesPosition(member.Position)
+		if i == 0 {
+			legacy("calibre:series", member.Name)
+			if index != "" {
+				legacy("calibre:series_index", index)
+			}
+		}
+		if !parsed.epub3 {
+			break
+		}
+		id := pickUniqueID(parsed.ids, "spine-series")
+		parsed.ids[id] = true
+		ref := ` refines="#` + id + `"`
+		property("belongs-to-collection", ` id="`+id+`"`, member.Name)
+		property("collection-type", ref, "series")
 		if index != "" {
-			property("group-position", ` refines="#spine-series"`, index)
+			property("group-position", ref, index)
+		}
+		if identifier := seriesIdentifier(member); identifier != "" {
+			property("dcterms:identifier", ref, identifier)
 		}
 	}
 }
@@ -854,10 +791,17 @@ func filterMetadataChildren(
 	updateCover bool,
 ) ([]string, bool) {
 	hasISBN := meta.ISBN13 != "" && meta.ISBN13 == parsed.packageISBN
-	droppedIDs := make(map[string]struct{})
+	refinements := make(map[string][]int)
+	dropped := []int{}
 	dropFlags := make([]bool, len(children))
 
 	for i, ch := range children {
+		if ch.localName == "meta" || ch.localName == "link" {
+			ref := strings.TrimSpace(attrVal(ch.attrs, "refines"))
+			if strings.HasPrefix(ref, "#") {
+				refinements[ref] = append(refinements[ref], i)
+			}
+		}
 		drop := false
 		switch ch.localName {
 		case "identifier":
@@ -890,10 +834,11 @@ func filterMetadataChildren(
 		case "meta":
 			name := strings.ToLower(strings.TrimSpace(attrVal(ch.attrs, "name")))
 			prop := strings.ToLower(strings.TrimSpace(attrVal(ch.attrs, "property")))
-			if meta.SeriesName != "" {
-				if name == "calibre:series" || name == "calibre:series_index" ||
-					prop == "belongs-to-collection" || prop == "group-position" || prop == "collection-type" {
-					drop = true
+			if meta.Series != nil {
+				drop = name == "calibre:series" || name == "calibre:series_index"
+				if prop == "belongs-to-collection" {
+					id := strings.TrimSpace(attrVal(ch.attrs, "id"))
+					drop = parsed.collections[id].series
 				}
 			}
 			if updateCover && name == "cover" {
@@ -904,23 +849,22 @@ func filterMetadataChildren(
 			}
 		}
 		if drop {
-			dropFlags[i] = true
-			if id := strings.TrimSpace(attrVal(ch.attrs, "id")); id != "" {
-				droppedIDs["#"+id] = struct{}{}
-			}
+			dropped = append(dropped, i)
 		}
 	}
 
-	// Also drop any <meta refines="#droppedID"> entries that pointed to replaced elements.
-	if len(droppedIDs) > 0 {
-		for i, ch := range children {
-			if dropFlags[i] || ch.localName != "meta" {
-				continue
-			}
-			refines := strings.TrimSpace(attrVal(ch.attrs, "refines"))
-			if _, ok := droppedIDs[refines]; ok {
-				dropFlags[i] = true
-			}
+	// Refinements can themselves be refined. Follow the full chain before
+	// reusing IDs so old metadata never attaches to a new collection.
+	for len(dropped) > 0 {
+		i := dropped[0]
+		dropped = dropped[1:]
+		if dropFlags[i] {
+			continue
+		}
+		dropFlags[i] = true
+		if id := strings.TrimSpace(attrVal(children[i].attrs, "id")); id != "" {
+			delete(parsed.ids, id)
+			dropped = append(dropped, refinements["#"+id]...)
 		}
 	}
 
@@ -1005,13 +949,13 @@ func qualifiedName(name xml.Name) string {
 	return name.Local
 }
 
-func pickUniqueManifestID(byID map[string]manifestItem, base string) string {
-	if _, exists := byID[base]; !exists {
+func pickUniqueID(ids map[string]bool, base string) string {
+	if !ids[base] {
 		return base
 	}
 	for i := 2; ; i++ {
 		cand := fmt.Sprintf("%s-%d", base, i)
-		if _, exists := byID[cand]; !exists {
+		if !ids[cand] {
 			return cand
 		}
 	}

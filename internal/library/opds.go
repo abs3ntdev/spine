@@ -17,10 +17,9 @@ type OPDSSeries struct {
 
 func (s *Service) ListOPDSSeries(ctx context.Context, limit, offset int) ([]OPDSSeries, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT series_name, count(*) FROM books
-		WHERE series_name <> ''
-		GROUP BY series_name
-		ORDER BY lower(series_name), series_name
+		SELECT name, count(*) FROM book_series_entries
+		GROUP BY name
+		ORDER BY lower(name), name
 		LIMIT $1 OFFSET $2`, limit, offset)
 	if err != nil {
 		return nil, err

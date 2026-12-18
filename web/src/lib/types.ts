@@ -28,6 +28,15 @@ export interface Author {
   hardcover_id?: number | null
 }
 
+export interface SeriesMembership {
+  name: string
+  position: number | null
+  primary: boolean
+  hardcover_id?: number
+  identifier?: string
+  featured?: boolean
+}
+
 export interface Book {
   id: string
   hardcover_id?: number | null
@@ -36,6 +45,7 @@ export interface Book {
   sort_title: string
   authors: Author[] | null
   authors_text: string
+  series?: SeriesMembership[] | null
   series_name?: string | null
   series_index?: number | null
   description: string
@@ -316,6 +326,7 @@ export interface HardcoverBook {
   title: string
   subtitle?: string
   authors: Author[] | null
+  series?: SeriesMembership[] | null
   series_name?: string | null
   series_index?: number | null
   description?: string
@@ -461,8 +472,10 @@ export interface BooksListParams {
 }
 
 export interface UpdateBookInput {
+  refresh_series_only?: boolean
   title?: string
   authors?: Author[]
+  series?: SeriesMembership[]
   series_name?: string | null
   series_index?: number | null
   description?: string

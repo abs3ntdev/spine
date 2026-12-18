@@ -12,12 +12,15 @@ import {
   Sparkles,
 } from 'lucide-react'
 import { BookCover } from '../components/BookCover'
+import { SeriesRefreshModal } from '../components/SeriesRefreshModal'
 import { api } from '../lib/api'
 import { coverUrl, formatSeriesIndex } from '../lib/format'
-import type { SeriesSummary } from '../lib/types'
+import { seriesUrl } from '../lib/series'
+import type { SeriesSummary, User } from '../lib/types'
 
-export function SeriesPage() {
+export function SeriesPage({ user }: { user: User }) {
   const [filter, setFilter] = useState('')
+  const [refreshOpen, setRefreshOpen] = useState(false)
 
   const seriesQuery = useQuery({
     queryKey: ['series'],
@@ -46,19 +49,34 @@ export function SeriesPage() {
           </p>
         </div>
 
-        {allSeries.length > 0 && (
-          <div className="relative w-full sm:w-64">
-            <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-fg-subtle" />
-            <input
-              type="text"
-              value={filter}
-              onChange={(e) => setFilter(e.target.value)}
-              placeholder="Filter series..."
-              className="w-full rounded-lg border border-border bg-surface py-1.5 pl-8 pr-3 text-xs text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
-            />
-          </div>
-        )}
+        <div className="flex w-full flex-wrap gap-2 sm:w-auto">
+          {allSeries.length > 0 && (
+            <div className="relative w-full sm:w-60">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-fg-subtle" />
+              <input
+                type="text"
+                value={filter}
+                onChange={(e) => setFilter(e.target.value)}
+                placeholder="Filter series..."
+                className="w-full rounded-lg border border-border bg-surface py-2 pl-8 pr-3 text-xs text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
+              />
+            </div>
+          )}
+          {user.role === 'admin' && (
+            <button
+              type="button"
+              onClick={() => setRefreshOpen(true)}
+              className="inline-flex w-full sm:w-auto items-center justify-center gap-1.5 rounded-lg border border-border bg-surface px-3 py-2 text-xs font-medium text-fg hover:bg-fill-hover cursor-pointer"
+            >
+              <RefreshCw className="h-3.5 w-3.5" /> Refresh series from Hardcover
+            </button>
+          )}
+        </div>
       </header>
+
+      {user.role === 'admin' && refreshOpen && (
+        <SeriesRefreshModal onClose={() => setRefreshOpen(false)} />
+      )}
 
       {seriesQuery.isLoading ? (
         <div className="flex items-center justify-center py-20 text-sm text-fg-muted gap-2">
@@ -122,7 +140,7 @@ function SeriesCard({ series: s }: { series: SeriesSummary }) {
     <article className="flex flex-col overflow-hidden rounded-xl border border-border bg-surface-raised hover:border-border-strong transition-colors">
       <div className="flex gap-4 p-4">
         <Link
-          to={`/?series=${encodeURIComponent(s.name)}&sort=series`}
+          to={seriesUrl(s.name)}
           className="relative shrink-0"
         >
           <div className="pointer-events-none absolute top-1.5 -right-1.5 bottom-1.5 w-2 rounded-r-[4px] border border-border bg-surface-sunken" />
@@ -137,7 +155,7 @@ function SeriesCard({ series: s }: { series: SeriesSummary }) {
         <div className="min-w-0 flex-1 flex flex-col justify-between gap-3">
           <div>
             <Link
-              to={`/?series=${encodeURIComponent(s.name)}&sort=series`}
+              to={seriesUrl(s.name)}
               className="font-display text-base text-fg leading-snug line-clamp-2 hover:underline"
             >
               {s.name}
@@ -163,7 +181,7 @@ function SeriesCard({ series: s }: { series: SeriesSummary }) {
 
           <div className="flex items-center justify-between gap-2 pt-1">
             <Link
-              to={`/?series=${encodeURIComponent(s.name)}&sort=series`}
+              to={seriesUrl(s.name)}
               className="text-xs font-medium text-fg-muted hover:text-fg"
             >
               View volumes

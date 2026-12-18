@@ -37,7 +37,7 @@ export function normalizePercent(pct: number | undefined | null): number {
 
 export function formatSeriesIndex(idx: number | null | undefined): string {
   if (idx === null || idx === undefined) return ''
-  return Number.isInteger(idx) ? `#${idx}` : `#${idx.toFixed(1)}`
+  return `#${idx}`
 }
 
 export function formatAuthors(book: Pick<Book, 'authors' | 'authors_text'>): string {

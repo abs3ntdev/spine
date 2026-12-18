@@ -8,11 +8,14 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/abs3ntdev/spine/internal/model"
 )
 
 func TestFormatBearerToken(t *testing.T) {
@@ -101,8 +104,9 @@ func TestParseSearchResponse(t *testing.T) {
 							"default_edition_id": 9901,
 							"isbns": ["0441172717", "978-0-441-17271-9"],
 							"featured_series": {
+								"id": 901,
 								"position": 1,
-								"series": {"name": "Dune Chronicles"}
+								"series": {"id": "70", "name": "Dune Chronicles", "slug": "dune-chronicles"}
 							},
 							"cached_tags": {
 								"Genre": [{"tag": "Science Fiction"}, {"tag": "Classic"}],
@@ -165,6 +169,13 @@ func TestParseSearchResponse(t *testing.T) {
 	if b0.SeriesIndex == nil || *b0.SeriesIndex != 1 {
 		t.Errorf("unexpected series index: %v", b0.SeriesIndex)
 	}
+	wantSeries := []model.SeriesMembership{{
+		Name: "Dune Chronicles", Position: new(1.0), HardcoverID: new(int64(70)),
+		Identifier: "https://hardcover.app/series/dune-chronicles", Featured: true, Primary: true,
+	}}
+	if !reflect.DeepEqual(b0.Series, wantSeries) {
+		t.Errorf("unexpected featured series: %+v", b0.Series)
+	}
 	if len(b0.Tags) != 3 {
 		t.Errorf("expected 3 tags, got %v", b0.Tags)
 	}
@@ -178,6 +189,9 @@ func TestParseSearchResponse(t *testing.T) {
 	}
 	if b1.SeriesIndex == nil || *b1.SeriesIndex != 2 {
 		t.Errorf("expected series index 2, got %v", b1.SeriesIndex)
+	}
+	if len(b1.Series) != 1 || b1.Series[0].HardcoverID != nil {
+		t.Errorf("expected a membership without an ID, got %+v", b1.Series)
 	}
 	if len(b1.Tags) != 2 {
 		t.Errorf("expected deduplicated 2 tags, got %v", b1.Tags)
@@ -258,6 +272,140 @@ func TestParseGetBookResponse(t *testing.T) {
 	}
 	if ed2.ReleaseYear == nil || *ed2.ReleaseYear != 2019 {
 		t.Errorf("unexpected edition[1] release year: %v", ed2.ReleaseYear)
+	}
+}
+
+func TestGetBookGreatChange(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		checkMembershipQuery(t, r)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":{"books_by_pk":{
+			"id":1118100, "featured_book_series_id":185174,
+			"book_series":[
+				{"id":185175,"position":0,"featured":true,
+				 "series":{"id":2839,"name":"The Age of Madness","slug":"the-age-of-madness"}},
+				{"id":185174,"position":11,"featured":true,
+				 "series":{"id":6014,"name":"First Law World","slug":"first-law-world"}}
+			]
+		}}}`)
+	}))
+	defer srv.Close()
+	client := NewClient(srv.URL, "test-token", nil)
+	want := []model.SeriesMembership{
+		{
+			Name: "First Law World", Position: new(11.0), HardcoverID: new(int64(6014)),
+			Identifier: "https://hardcover.app/series/first-law-world", Featured: true, Primary: true,
+		},
+		{
+			Name: "The Age of Madness", Position: new(0.0), HardcoverID: new(int64(2839)),
+			Identifier: "https://hardcover.app/series/the-age-of-madness", Featured: true,
+		},
+	}
+	for range 2 {
+		book, err := client.GetBook(t.Context(), "", 1118100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(book.Series, want) {
+			t.Fatalf("unexpected memberships: %+v", book.Series)
+		}
+		if book.SeriesName == nil || *book.SeriesName != "First Law World" {
+			t.Fatalf("unexpected primary series: %v", book.SeriesName)
+		}
+		if book.SeriesIndex == nil || *book.SeriesIndex != 11 {
+			t.Fatalf("unexpected primary index: %v", book.SeriesIndex)
+		}
+		// Neither the memberships nor their legacy fields may alias the cache.
+		*book.SeriesName = "changed"
+		*book.SeriesIndex = 99
+		*book.Series[1].Position = 1
+		*book.Series[0].HardcoverID = 1
+		book.Series[0].Primary = false
+	}
+}
+
+func checkMembershipQuery(t *testing.T, r *http.Request) {
+	t.Helper()
+	var body struct{ Query string }
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		t.Error(err)
+		return
+	}
+	query := strings.Join(strings.Fields(body.Query), " ")
+	for _, field := range []string{
+		"featured_book_series_id",
+		"book_series { id position featured series { id name slug }",
+	} {
+		if !strings.Contains(query, field) {
+			t.Errorf("missing %q in query: %s", field, query)
+		}
+	}
+}
+
+func TestSearchBooksFallbackMemberships(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if calls.Add(1) == 1 {
+			_, _ = io.WriteString(w, `{"data":{"search":{"results":{"hits":[]}}}}`)
+			return
+		}
+		checkMembershipQuery(t, r)
+		_, _ = io.WriteString(w, `{"data":{"books":[
+			{"id":1,"featured_book_series_id":"42","book_series":[
+				{"id":12,"featured":true,"position":3,"series":{"id":42,"name":"Wrong"}},
+				{"id":42,"position":"0","series":{"id":15,"name":"Zero"}}
+			]},
+			{"id":2,"featured_book_series_id":999,"book_series":[
+				{"position":1,"series":{"name":"Other"}},
+				{"featured":true,"position":null,"series":{"name":"Unknown"}}
+			]},
+			{"id":3,"book_series":[
+				{"featured":true,"position":null,"series":{"name":"Anthology"}},
+				{"featured":true,"position":0,"series":{"name":"Collection"}},
+				{"position":"2.5","series":{"name":"Fractional"}}
+			]}
+		]}}`)
+	}))
+	defer srv.Close()
+	client := NewClient(srv.URL, "test-token", nil)
+	books, err := client.SearchBooks(
+		t.Context(),
+		"",
+		"series",
+		10,
+	)
+	if err != nil || len(books) != 3 {
+		t.Fatalf("fallback search: got %d books, err %v", len(books), err)
+	}
+	want := []model.SeriesMembership{
+		{Name: "Zero", Position: new(0.0), HardcoverID: new(int64(15)), Primary: true},
+		{Name: "Unknown", Featured: true, Primary: true},
+		{Name: "Fractional", Position: new(2.5), Primary: true},
+	}
+	for i, primary := range want {
+		book := books[i]
+		if len(book.Series) == 0 || !reflect.DeepEqual(book.Series[0], primary) {
+			t.Errorf("book %d: wrong primary in %+v", book.ID, book.Series)
+		}
+		if !reflect.DeepEqual(book.SeriesName, &primary.Name) || !reflect.DeepEqual(book.SeriesIndex, primary.Position) {
+			t.Errorf("book %d: inconsistent legacy series fields", book.ID)
+		}
+	}
+}
+
+func TestSeriesFallbackIndependentOfRowOrder(t *testing.T) {
+	const a = `{"position":2,"series":{"name":"Cycle","slug":"second-cycle"}}`
+	const b = `{"position":1,"series":{"name":"Cycle","slug":"first-cycle"}}`
+	books, err := parseFallbackBooksResponse(json.RawMessage(`{"books":[
+		{"book_series":[` + a + `,` + b + `]},
+		{"book_series":[` + b + `,` + a + `]}
+	]}`))
+	if err != nil || len(books) != 2 {
+		t.Fatalf("got %d books, err %v", len(books), err)
+	}
+	if len(books[0].Series) != 2 || !reflect.DeepEqual(books[0].Series, books[1].Series) {
+		t.Fatalf("row order changed the primary: %+v vs %+v", books[0].Series, books[1].Series)
 	}
 }
 
@@ -585,6 +733,78 @@ func TestPushProgress_UpdateExistingReadSucceedsWithoutFallback(t *testing.T) {
 	}
 }
 
+func checkVolumeFilters(t *testing.T, query string) {
+	t.Helper()
+	for _, want := range []string{
+		"distinct_on: position",
+		"order_by: [{position: asc}, {book: {users_count: desc}}]",
+		"canonical_id: {_is_null: true}",
+		"is_partial_book: {_eq: false}",
+		"compilation: {_eq: false}",
+	} {
+		if !strings.Contains(query, want) {
+			t.Errorf("query missing expected Hardcover filter %q: %s", want, query)
+		}
+	}
+}
+
+func TestGetSeriesByID(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		var body struct {
+			Query     string
+			Variables struct{ ID int64 }
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			return
+		}
+		if !strings.Contains(body.Query, "series_by_pk(id: $id)") {
+			t.Errorf("expected exact series lookup: %s", body.Query)
+		}
+		checkVolumeFilters(t, body.Query)
+		w.Header().Set("Content-Type", "application/json")
+		switch body.Variables.ID {
+		case 2839:
+			_, _ = io.WriteString(w, `{"data":{"series_by_pk":{
+				"id":2839,"name":"The Age of Madness","book_series":[
+					{"position":0,"book":{"id":1118100,"title":"Great Change"}},
+					{"position":null,"book":{"id":555,"title":"Unnumbered"}}
+				]
+			}}}`)
+		case 9999:
+			_, _ = io.WriteString(w, `{"data":{"series_by_pk":null}}`)
+		default:
+			t.Errorf("unexpected lookup for series %d", body.Variables.ID)
+		}
+	}))
+	defer srv.Close()
+	client := NewClient(srv.URL, "test-token", nil)
+	for range 2 {
+		info, err := client.GetSeriesByID(t.Context(), "", 2839)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.ID != 2839 || len(info.Books) != 2 {
+			t.Fatalf("unexpected series: %+v", info)
+		}
+		if info.Books[0].HardcoverID != 1118100 || info.Books[1].Position != nil {
+			t.Fatalf("unexpected volumes: %+v", info.Books)
+		}
+		if p := info.Books[0].Position; p == nil || *p != 0 {
+			t.Fatalf("expected volume zero, got %v", p)
+		}
+		*info.Books[0].Position = 99
+	}
+	if hits.Load() != 1 {
+		t.Fatal("expected repeated ID lookup to use the cache")
+	}
+	if _, err := client.GetSeriesByID(t.Context(), "", 9999); !errors.Is(err, ErrSeriesNotFound) {
+		t.Fatalf("expected ErrSeriesNotFound, got %v", err)
+	}
+}
+
 func TestGetSeriesByBookID(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -598,17 +818,7 @@ func TestGetSeriesByBookID(t *testing.T) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		for _, wantFragment := range []string{
-			"distinct_on: position",
-			"order_by: [{position: asc}, {book: {users_count: desc}}]",
-			"canonical_id: {_is_null: true}",
-			"is_partial_book: {_eq: false}",
-			"compilation: {_eq: false}",
-		} {
-			if !strings.Contains(body.Query, wantFragment) {
-				t.Errorf("query missing expected Hardcover filter %q: %s", wantFragment, body.Query)
-			}
-		}
+		checkVolumeFilters(t, body.Query)
 
 		w.Header().Set("Content-Type", "application/json")
 		idVal, _ := body.Variables["id"].(float64)

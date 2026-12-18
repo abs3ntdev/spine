@@ -210,20 +210,22 @@ func (s *Server) handleGetBook(w http.ResponseWriter, r *http.Request) {
 }
 
 type updateBookRequest struct {
-	Title                *string         `json:"title"`
-	Authors              *[]model.Author `json:"authors"`
-	SeriesName           *string         `json:"series_name"`
-	SeriesIndex          *float64        `json:"series_index"`
-	Description          *string         `json:"description"`
-	Tags                 *[]string       `json:"tags"`
-	ISBN13               *string         `json:"isbn13"`
-	PublishedYear        *int            `json:"published_year"`
-	PageCount            *int            `json:"page_count"`
-	HardcoverID          *int64          `json:"hardcover_id"`
-	HardcoverEditionID   *int64          `json:"hardcover_edition_id"`
-	LockedFields         *[]string       `json:"locked_fields"`
-	CoverURL             string          `json:"cover_url"`
-	RefreshFromHardcover bool            `json:"refresh_from_hardcover"`
+	Title                *string                   `json:"title"`
+	Authors              *[]model.Author           `json:"authors"`
+	Series               *[]model.SeriesMembership `json:"series"`
+	SeriesName           *string                   `json:"series_name"`
+	SeriesIndex          *float64                  `json:"series_index"`
+	Description          *string                   `json:"description"`
+	Tags                 *[]string                 `json:"tags"`
+	ISBN13               *string                   `json:"isbn13"`
+	PublishedYear        *int                      `json:"published_year"`
+	PageCount            *int                      `json:"page_count"`
+	HardcoverID          *int64                    `json:"hardcover_id"`
+	HardcoverEditionID   *int64                    `json:"hardcover_edition_id"`
+	LockedFields         *[]string                 `json:"locked_fields"`
+	CoverURL             string                    `json:"cover_url"`
+	RefreshFromHardcover bool                      `json:"refresh_from_hardcover"`
+	RefreshSeriesOnly    bool                      `json:"refresh_series_only"`
 }
 
 func (s *Server) handleUpdateBook(w http.ResponseWriter, r *http.Request) {
@@ -252,13 +254,24 @@ func (s *Server) handleUpdateBook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	isNull := func(key string) bool { return string(rawMap[key]) == "null" }
+	if req.RefreshSeriesOnly && len(rawMap) != 1 {
+		writeError(w, http.StatusBadRequest, "refresh_series_only must be sent without other fields")
+		return
+	}
+	if isNull("refresh_series_only") {
+		writeError(w, http.StatusBadRequest, "refresh_series_only must be a boolean")
+		return
+	}
+	if isNull("series") {
+		writeError(w, http.StatusBadRequest, "series must be an array; use [] to clear all memberships")
+		return
+	}
 	clearSeries := isNull("series_name") || (req.SeriesName != nil && strings.TrimSpace(*req.SeriesName) == "")
-
-	hcTok, _ := s.auth.DecryptHardcoverToken(user)
 
 	detail, err := s.library.UpdateBook(r.Context(), user.ID, bookID, library.UpdateBookParams{
 		Title:                req.Title,
 		Authors:              req.Authors,
+		Series:               req.Series,
 		SeriesName:           req.SeriesName,
 		ClearSeries:          clearSeries,
 		ClearSeriesIndex:     isNull("series_index"),
@@ -277,7 +290,8 @@ func (s *Server) handleUpdateBook(w http.ResponseWriter, r *http.Request) {
 		HardcoverEditionID:   req.HardcoverEditionID,
 		LockedFields:         req.LockedFields,
 		RefreshFromHardcover: req.RefreshFromHardcover,
-		HardcoverToken:       hcTok,
+		RefreshSeriesOnly:    req.RefreshSeriesOnly,
+		HardcoverToken:       s.resolveHardcoverToken(user),
 		CoverURL:             req.CoverURL,
 	})
 	if err != nil {
@@ -286,6 +300,13 @@ func (s *Server) handleUpdateBook(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "book not found")
 		case errors.Is(err, library.ErrDuplicateHardcoverBook):
 			writeError(w, http.StatusConflict, err.Error())
+		case errors.Is(err, library.ErrInvalidSeries):
+			writeError(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, library.ErrNoSeries):
+			writeError(w, http.StatusUnprocessableEntity, "No series available from Hardcover.")
+		case errors.Is(err, library.ErrSeriesLookup):
+			writeError(w, http.StatusBadGateway,
+				"Hardcover series lookup failed. Check your API token or try again later.")
 		default:
 			s.log.Error("update book", "book_id", bookID, "error", err)
 			writeError(w, http.StatusInternalServerError, fmt.Sprintf("failed to update book: %v", err))
@@ -585,6 +606,27 @@ func (s *Server) handleListSeries(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"series": series})
+}
+
+func (s *Server) handleSeriesRefreshCandidates(w http.ResponseWriter, r *http.Request) {
+	type candidate struct {
+		ID    uuid.UUID `json:"id"`
+		Title string    `json:"title"`
+	}
+	rows, err := s.pool.Query(r.Context(), `
+		SELECT id, title FROM books WHERE hardcover_id > 0 ORDER BY lower(title), id`)
+	if err != nil {
+		s.log.Error("query series refresh candidates", "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to load series refresh candidates")
+		return
+	}
+	books, err := pgx.CollectRows(rows, pgx.RowToStructByPos[candidate])
+	if err != nil {
+		s.log.Error("read series refresh candidates", "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to load series refresh candidates")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"books": books})
 }
 
 type libraryScanRequest struct {

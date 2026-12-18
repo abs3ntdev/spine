@@ -7,13 +7,16 @@ import {
   ImageUp,
   Loader2,
   Lock,
+  Plus,
   Sparkles,
+  Trash2,
   Unlock,
 } from 'lucide-react'
 import { api } from '../lib/api'
 import { invalidateBooks } from '../lib/bookCache'
 import { coverUrl as buildCoverUrl } from '../lib/format'
-import type { Book, UpdateBookInput } from '../lib/types'
+import { memberships } from '../lib/series'
+import type { Book, SeriesMembership, UpdateBookInput } from '../lib/types'
 import { BookCover } from './BookCover'
 import { CoverPickerModal } from './CoverPickerModal'
 import { HardcoverPicker, type HardcoverSelection } from './HardcoverPicker'
@@ -29,8 +32,6 @@ function bookFields(book: Book) {
   return {
     title: book.title,
     authors: (book.authors ?? []).map((a) => a.name).join(', ') || book.authors_text,
-    series_name: book.series_name ?? '',
-    series_index: String(book.series_index ?? ''),
     published_year: String(book.published_year ?? ''),
     page_count: String(book.page_count ?? ''),
     isbn13: book.isbn13 ?? '',
@@ -41,6 +42,35 @@ function bookFields(book: Book) {
 }
 
 type FieldValues = Partial<ReturnType<typeof bookFields>>
+
+function seriesRows(series: SeriesMembership[]) {
+  return series.map((source) => ({
+    source,
+    name: source.name,
+    position: String(source.position ?? ''),
+    primary: source.primary,
+  }))
+}
+
+type SeriesRow = ReturnType<typeof seriesRows>[number]
+
+function serializeSeries(rows: SeriesRow[]): SeriesMembership[] {
+  return rows.map(({ source, name, position, primary }) => ({
+    // Keep the original identity through typing, but never transfer it to a new name.
+    ...(name.trim().toLowerCase() === source.name.toLowerCase() ? source : {}),
+    name: name.trim(),
+    position: position === '' ? null : Number(position),
+    primary,
+  }))
+}
+
+function sameSeries(a: SeriesMembership[], b: SeriesMembership[]) {
+  return a.length === b.length && a.every((s, i) =>
+    s.name === b[i].name && s.position === b[i].position && s.primary === b[i].primary &&
+    s.identifier === b[i].identifier && s.hardcover_id === b[i].hardcover_id &&
+    s.featured === b[i].featured,
+  )
+}
 
 function optionalNumber(value?: string) {
   if (value === undefined) return undefined
@@ -56,6 +86,12 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
   // Existing values are display fallbacks, not overrides of the server's Hardcover refresh.
   const [matched, setMatched] = useState<FieldValues>({})
   const [edits, setEdits] = useState<FieldValues>({})
+  const [matchedSeries, setMatchedSeries] = useState<SeriesMembership[] | null>(null)
+  const [editedSeries, setEditedSeries] = useState<SeriesRow[] | null>(null)
+  const originalSeries = memberships(book)
+  const rows = editedSeries ?? seriesRows(matchedSeries ?? originalSeries)
+  const names = rows.map((row) => row.name.trim().toLowerCase())
+  const duplicateSeries = new Set(names).size !== names.length
   const changes = { ...matched, ...edits }
   const fields = { ...bookFields(book), ...changes }
   const edit = (key: keyof FieldValues, value: string) => {
@@ -87,6 +123,8 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
     setCoverPickerOpen(false)
     setMatched({})
     setEdits({})
+    setMatchedSeries(null)
+    setEditedSeries(null)
     setCoverRev(book.metadata_rev)
     setCoverUpdatedAt(book.updated_at)
     setHasCover(Boolean(book.cover_path))
@@ -123,8 +161,11 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
     }
     apply('title', edition?.title || hc.title)
     apply('authors', hc.authors?.map((a) => a.name).join(', '))
-    apply('series_name', hc.series_name, 'series')
-    apply('series_index', hc.series_index, 'series')
+    if (!isLocked('series')) {
+      const series = memberships(hc)
+      setMatchedSeries(series.length ? series : null)
+      if (series.length) setEditedSeries(null)
+    }
     apply('published_year', edition?.release_year ?? hc.published_year)
     apply('page_count', edition?.pages ?? hc.page_count)
     apply('isbn13', edition?.isbn13?.trim() || hc.isbn13)
@@ -185,6 +226,9 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
     e.preventDefault()
     // An absent field is left to the refresh; an edited empty string is a clear.
     const values = hcSelection ? changes : fields
+    const series = serializeSeries(rows)
+    const overrideMatch = hcSelection && matchedSeries && !sameSeries(series, matchedSeries)
+    const seriesChanged = (editedSeries || matchedSeries) && !sameSeries(series, originalSeries)
     const authors = values.authors
       ?.split(',')
       .map((s) => s.trim())
@@ -197,8 +241,7 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
     const payload: UpdateBookInput = {
       title: values.title?.trim() || undefined,
       authors,
-      series_name: values.series_name === undefined ? undefined : values.series_name.trim() || null,
-      series_index: optionalNumber(values.series_index),
+      series: overrideMatch || seriesChanged ? series : undefined,
       published_year: optionalNumber(values.published_year),
       page_count: optionalNumber(values.page_count),
       isbn13: values.isbn13 === undefined ? undefined : values.isbn13.trim() || null,
@@ -234,7 +277,7 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
             <button
               type="submit"
               form="edit-book-form"
-              disabled={updateMutation.isPending}
+              disabled={updateMutation.isPending || duplicateSeries}
               className="inline-flex items-center gap-2 rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-fg hover:bg-primary-hover disabled:opacity-50 transition-colors cursor-pointer"
             >
               {updateMutation.isPending ? (
@@ -376,44 +419,81 @@ export function EditBookModal({ open, onClose, book }: EditBookModalProps) {
                 />
               </div>
 
-              <div>
+              <fieldset className="min-w-0 sm:col-span-2" aria-label="Series">
                 <div className="flex items-center justify-between mb-1">
-                  <label className="block text-xs font-medium text-fg-muted" htmlFor="edit-series">
-                    Series
-                  </label>
+                  <span className="text-xs font-medium text-fg-muted">Series and position</span>
                   <FieldLockButton
                     fieldLabel="series"
                     locked={isLocked('series')}
                     onToggle={() => toggleLock('series')}
                   />
                 </div>
-                <input
-                  id="edit-series"
-                  type="text"
-                  value={fields.series_name}
-                  onChange={(e) => edit('series_name', e.target.value)}
-                  placeholder="e.g. The Stormlight Archive"
-                  className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <label
-                  className="block text-xs font-medium text-fg-muted mb-1"
-                  htmlFor="edit-series-index"
+                {rows.map((row, index) => (
+                  <div
+                    key={index}
+                    className="mb-2 grid grid-cols-[minmax(0,1fr)_5.5rem] items-center gap-x-2 gap-y-1 border-b border-border pb-1 sm:grid-cols-[minmax(0,1fr)_7rem_auto_auto] sm:border-0 sm:pb-0"
+                  >
+                    <input
+                      aria-label={`Series name ${index + 1}`}
+                      required
+                      pattern=".*\S.*"
+                      placeholder="Series name"
+                      value={row.name}
+                      onChange={(e) => setEditedSeries(rows.map((r) =>
+                        r === row ? { ...r, name: e.target.value } : r,
+                      ))}
+                      className="min-w-0 rounded-lg border border-border bg-surface px-3 py-2 text-sm text-fg focus:border-border-strong focus:outline-none"
+                    />
+                    <input
+                      aria-label={`Position in series ${index + 1}`}
+                      type="number"
+                      step="any"
+                      placeholder="Position"
+                      value={row.position}
+                      onChange={(e) => setEditedSeries(rows.map((r) =>
+                        r === row ? { ...r, position: e.target.value } : r,
+                      ))}
+                      className="min-w-0 rounded-lg border border-border bg-surface px-2 py-2 font-mono text-sm text-fg focus:border-border-strong focus:outline-none"
+                    />
+                    <label className="flex cursor-pointer items-center gap-1.5 p-1.5 text-xs font-medium text-fg-muted">
+                      <input
+                        type="radio"
+                        name="primary-series"
+                        aria-label={`Primary series: ${row.name || index + 1}`}
+                        checked={row.primary}
+                        onChange={() => setEditedSeries(rows.map((r) => ({ ...r, primary: r === row })))}
+                        className="accent-primary"
+                      />
+                      Primary
+                    </label>
+                    <button
+                      type="button"
+                      aria-label={`Remove series: ${row.name || index + 1}`}
+                      onClick={() => {
+                        const rest = rows.filter((r) => r !== row)
+                        if (row.primary && rest.length) rest[0] = { ...rest[0], primary: true }
+                        setEditedSeries(rest)
+                      }}
+                      className="cursor-pointer justify-self-end rounded-lg p-2 text-fg-muted hover:bg-danger-soft hover:text-danger-fg"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
+                ))}
+                {duplicateSeries && (
+                  <p role="alert" className="mb-2 text-xs text-danger-fg">Use a different name for each series.</p>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setEditedSeries([
+                    ...rows,
+                    ...seriesRows([{ name: '', position: null, primary: rows.length === 0 }]),
+                  ])}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs font-medium text-fg hover:bg-fill-hover"
                 >
-                  Book number in series
-                </label>
-                <input
-                  id="edit-series-index"
-                  type="number"
-                  step="0.1"
-                  value={fields.series_index}
-                  onChange={(e) => edit('series_index', e.target.value)}
-                  placeholder="e.g. 1"
-                  className="w-full rounded-lg border border-border bg-surface px-3 py-2 font-mono text-sm text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
-                />
-              </div>
+                  <Plus className="h-3.5 w-3.5" /> Add series
+                </button>
+              </fieldset>
 
               <div>
                 <label className="block text-xs font-medium text-fg-muted mb-1" htmlFor="edit-isbn">

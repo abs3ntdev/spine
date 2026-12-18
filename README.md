@@ -10,6 +10,14 @@ Streamlined self-hosted EPUB library, Hardcover metadata manager, manual MAM acq
 - **Hardcover Integration**: Metadata search/enrichment, cover downloads, Want-to-Read (WTR) syncing, and reading-progress push with AES-256-GCM encrypted per-user tokens.
 - **Acquisition Pipeline**: Prowlarr release search and qBittorrent download monitoring with archive extraction and configurable remote-to-local path mapping.
 
+## Books in multiple series
+
+Migration 11 runs on startup. It keeps each book’s existing series and position as its primary membership without rewriting EPUBs or contacting Hardcover.
+
+As an admin, open **Series → Refresh series from Hardcover**, select linked books, then choose **Replace series**. Each successful refresh replaces all series memberships, including manual overrides, and removes only the series lock. Hardcover’s featured series becomes the new primary when available. Books with no series are skipped. Skips and failed lookups leave existing series and locks intact.
+
+Spine writes all series as collections in EPUB 3 and the primary series as Calibre tags in both EPUB 2 and 3. If the series change, Spine rewrites the EPUB and records its new KOSync hash. Old hashes stay linked so existing downloads still sync.
+
 ## Requirements
 
 - **PostgreSQL 18+** (uses native `uuidv7()` and built-in `tsvector` — no superuser extensions required)
