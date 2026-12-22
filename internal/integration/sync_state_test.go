@@ -135,6 +135,77 @@ func TestSyncState(t *testing.T) {
 		})
 	}
 
+	t.Run("manual and bulk hold preserve rich positions through resume", func(t *testing.T) {
+		id := book(t, "hold")
+		exec(t, `INSERT INTO reading_progress(user_id,book_id,status,percentage,started_at,progress_locator,
+			position_json,device,device_id,spine_index,char_offset,true_percentage,chapter_title,context_snippet)
+			VALUES ($1,$2,'reading',0.96,now(),'/p','{"xpath":"/p"}','Kobo','tablet',1,23,0.4,'c','snippet')`, user.ID, id)
+		for i, status := range []string{"on_hold", "reading", "on_hold", "reading"} {
+			var resp *httptest.ResponseRecorder
+			if i == 0 || i == 3 {
+				// Clients may include a default or rounded percentage when toggling status.
+				resp = request("POST", "/api/v1/books/"+id.String()+"/progress", map[string]any{
+					"status": status, "percentage": 0.05,
+				})
+			} else {
+				resp = request("POST", "/api/v1/books/bulk", map[string]any{
+					"action": "set_status", "status": status, "book_ids": []uuid.UUID{id},
+				})
+			}
+			require.Equal(t, 200, resp.Code, resp.Body.String())
+			var preserved bool
+			err := pool.QueryRow(ctx, `SELECT status=$2 AND percentage=0.96 AND finished_at IS NULL
+				AND progress_locator='/p' AND position_json='{"xpath":"/p"}' AND device='Kobo' AND device_id='tablet'
+				AND spine_index=1 AND char_offset=23 AND true_percentage=0.4 AND chapter_title='c' AND context_snippet='snippet'
+				FROM reading_progress WHERE book_id=$1`, id, status).Scan(&preserved)
+			require.NoError(t, err)
+			require.True(t, preserved)
+			var jobs int
+			err = pool.QueryRow(ctx, `SELECT count(*) FROM river_job WHERE kind='push_hardcover_progress'
+				AND (args->>'book_id')::uuid=$1`, id).Scan(&jobs)
+			require.NoError(t, err)
+			require.Zero(t, jobs)
+		}
+	})
+
+	t.Run("offline batch through alias cannot cross reset or reread", func(t *testing.T) {
+		id := book(t, "online")
+		exec(t, `INSERT INTO book_hashes(kosync_hash,book_id,kind,variant,metadata_rev)
+			VALUES ('offline',$1,'partial_md5','picco',1)`, id)
+		push := func(pct float64) {
+			t.Helper()
+			resp := request("PUT", "/syncs/progress", map[string]any{"document": "online", "percentage": pct})
+			require.Equal(t, 200, resp.Code, resp.Body.String())
+			var ack struct{ Accepted bool }
+			decodeJSON(t, resp.Body, &ack)
+			require.True(t, ack.Accepted)
+		}
+		batch := func(want float64) {
+			t.Helper()
+			resp := request("PUT", "/api/v1/progress/batch", map[string]any{"items": []map[string]any{{
+				"document": "OFFLINE", "percentage": 0.7, "timestamp": time.Now().Unix() - 120,
+			}}})
+			require.Equal(t, 200, resp.Code, resp.Body.String())
+			var pct float64
+			err := pool.QueryRow(ctx, `SELECT percentage FROM reading_progress
+				WHERE book_id=$1 AND status='reading'`, id).Scan(&pct)
+			require.NoError(t, err)
+			require.Equal(t, want, pct)
+		}
+		push(0.35)
+		batch(0.7)
+		push(0.98)
+		push(0.12)
+		batch(0.12)
+		// A different book has no earlier restart to mask the manual barrier.
+		id = book(t, "manual-reset")
+		exec(t, `UPDATE book_hashes SET book_id=$1 WHERE kosync_hash IN ('online','offline')`, id)
+		resp := request("POST", "/api/v1/books/"+id.String()+"/progress", map[string]any{"status": "unread"})
+		require.Equal(t, 200, resp.Code, resp.Body.String())
+		push(0.15)
+		batch(0.15)
+	})
+
 	t.Run("bulk reading", func(t *testing.T) {
 		id := book(t, "restart")
 		high, low := book(t, "near-end"), book(t, "first-page")

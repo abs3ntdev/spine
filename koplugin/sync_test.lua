@@ -373,7 +373,7 @@ test('failed open progress flush does not acknowledge a jump', function()
     assert(disk[path].last_xpointer == '/body/9' and s:getProgressTimestamp(hash) == now)
 end)
 
-test('UTF-8 truncation echoes preserve local tails but not unrelated edits', function()
+test('legacy UTF-8 echoes preserve tails; full-length edits and clears still merge', function()
     local text, note, title = ('x'):rep(4095), ('n'):rep(4999), ('b'):rep(499)
     local s = reader()
     s.httpRequest = snapshot
@@ -389,6 +389,16 @@ test('UTF-8 truncation echoes preserve local tails but not unrelated edits', fun
     assert(s:syncCurrentDocument())
     local saved = disk[path].annotations
     assert(saved[1].text == text..'文' and saved[1].note == note..'文' and saved[2].note == title..'文')
+    s.httpRequest = function(_, _, _, p)
+        assert(p.annotations[1].text == text..'文' and p.annotations[1].note == note..'文')
+        assert(p.bookmarks[1].note == title..'文')
+        local a, b = copy(ann), copy(bm)
+        a.text, a.note, b.note = text..'字', note..'字', title..'字'
+        return 200, { matched = true, annotations = { upsert = { a } }, bookmarks = { upsert = { b } } }
+    end
+    assert(s:syncCurrentDocument())
+    saved = disk[path].annotations
+    assert(#saved == 2 and saved[1].text == text..'字' and saved[1].note == note..'字' and saved[2].note == title..'字')
     s.httpRequest = snapshot
     assert(s:syncCurrentDocument())
     assert(disk[path].annotations[1].text == ann.text and not disk[path].annotations[1].note)
@@ -503,7 +513,8 @@ local function online(closed)
     return s
 end
 local function receipt(p)
-    return 200, { document = p.document, accepted = #p.pages, finished = p.summary ~= nil }
+    local status = p.summary and p.summary.status
+    return 200, { document = p.document, accepted = #p.pages, finished = status == 'complete', on_hold = status == 'abandoned' }
 end
 local full, notes = 'Upload full reading history', 'Upload saved highlights and bookmarks'
 local finished = { status = 'complete', modified = '2020-02-29' }
@@ -573,6 +584,26 @@ local function addBook()
     disk[second_path] = { summary = copy(finished), annotations = { { page = '/second' } } }
     history[#history+1] = { file = second_path }
 end
+
+test('old holds require confirmed history and wait for timer receipts', function()
+    disk[path].summary = { status = 'abandoned', modified = '2020-02-29' }
+    rows = { {hash, now-400*86400, 5} }
+    local s, posts = online(), {}
+    s.httpRequest = function(_, method, url, p)
+        assert(method == 'POST' and url:match('/api/v1/stats/koreader/pages$'))
+        posts[#posts+1] = p
+        if #posts == 1 then return 503 end
+        return receipt(p)
+    end
+    assert(s:pushRecentPages(true) and #posts == 0)
+    action(s, full); shown.ok_callback(); drain()
+    assert(#posts == 1 and #posts[1].pages == 1 and shown.text:find('503'))
+    action(s, full); shown.ok_callback(); drain()
+    assert(#posts == 3 and #posts[2].pages == 1 and #posts[3].pages == 0)
+    local mark = posts[3].summary
+    assert(mark.status == 'abandoned' and mark.modified == '2020-02-29' and type(mark.utc_offset_minutes) == 'number')
+    assert(shown.text:find('1 On hold') and shown.text:find('Errors: 0'), shown.text)
+end)
 
 for _, phase in ipairs({'sessions', 'later session batch', 'pages', 'Finished', 'annotations'}) do
     test('manual upload stops immediately on auth failure: '..phase, function()
@@ -677,7 +708,7 @@ test('stale Finished rotates past other timers and retries only the unacknowledg
         local s = online(true)
         s.httpRequest = function(_, _, _, p)
             posts[#posts+1] = p
-            if #posts == 1 then return 200, { document = hash, accepted = #p.pages, finished = false } end
+            if #posts == 1 then return 200, { document = hash, accepted = #p.pages, finished = false, on_hold = true } end
             return receipt(p)
         end
         s:onResume(); drain()
@@ -685,6 +716,42 @@ test('stale Finished rotates past other timers and retries only the unacknowledg
     end
     assert(#posts == 3 and posts[1].summary and posts[2].document == other)
     assert(posts[3].document == hash and posts[3].summary and #posts[3].pages == 0)
+end)
+
+test('offline hold retries only the summary until explicitly acknowledged', function()
+    disk[path].summary = { status = 'abandoned', modified = '2023-11-13' }
+    reader():onCloseDocument()
+    rows = { { hash, now-20, 5 } }
+    local posts = {}
+    for _, reply in ipairs({ {finished=true}, {finished=false, on_hold=false},
+        {finished=false, on_hold='true'}, {on_hold=true} }) do
+        local s = reader(true)
+        s.httpRequest = function(_, _, _, p)
+            posts[#posts+1] = p
+            reply.document, reply.accepted = hash, #p.pages
+            return 200, reply
+        end
+        local ok = s:pushRecentPages(false)
+        assert(ok == (reply.on_hold == true), 'wrong hold receipt accepted or retry dropped')
+    end
+    wake(posts)
+    assert(#posts == 4 and #posts[1].pages == 1)
+    for i, p in ipairs(posts) do
+        assert(p.summary.status == 'abandoned' and (i == 1 or #p.pages == 0))
+    end
+end)
+
+test('same-day status changes supersede the previous receipt without replay', function()
+    local posts = {}
+    for i, status in ipairs({'complete', 'abandoned', 'complete'}) do
+        disk[path].summary = { status = status, modified = '2023-11-13' }
+        local s = online()
+        s.httpRequest = pageRequests(posts)
+        s:pullActiveAndSweep('resume', { sweep = true })
+        assert(#posts == i and posts[i].summary.status == status)
+        s:onCloseDocument()
+        assert(#posts == i, 'acknowledged mark replayed on close')
+    end
 end)
 
 for _, change in ipairs({'foreign', 'replaced', 'checksum', 'reopened', 'invalid', 'disabled', 'acknowledged'}) do
@@ -847,6 +914,32 @@ test('Finished blocks pending progress even on suspend; stale receipt retries, i
     end
     assert(progress == 0, 'progress overwrote explicit completion')
     assert(#posts == 2 and posts[1].summary.modified == '2023-11-14' and #posts[1].pages == 0)
+end)
+
+test('hold blocks pending turns, delayed jumps and closed-book progress even with an invalid date', function()
+    turn()
+    disk[config_path].auto_apply_progress = false
+    local s = online()
+    local remote = { document = hash, partial_md5 = hash, timestamp = now, progress = '/body/9', percentage = 0.9 }
+    s.httpRequest = function() return 200, remote end
+    assert(s:pullCurrentProgress())
+    s.ui.doc_settings:saveSetting('summary', { status = 'abandoned', modified = '2023-02-29' })
+    s.ui.doc_settings:flush()
+    shown.ok_callback()
+    assert(s:getCurrentProgress() == '/body/6')
+    local requests = 0
+    s.httpRequest = function(_, _, url)
+        if url:match('/syncs/progress') or url:match('/pages$') then requests = requests+1 end
+        return snapshot()
+    end
+    s:manualSync()
+    assert(shown.text:find('On hold') and shown.text:find('Invalid'), shown.text)
+    s:onSuspend(); s:onCloseDocument()
+    assert(requests == 0, 'sent progress or an invalid hold')
+    s = reader(true)
+    assert(s:syncInProgressBooks()) -- unexpected batch request fails the test
+    s:seedDownloadedBookState(path, remote)
+    assert(disk[path].last_xpointer == '/body/6')
 end)
 
 test('a rejected first session batch cannot starve later checkpoints or the last partial batch', function()

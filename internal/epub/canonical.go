@@ -114,7 +114,7 @@ func ResolveXPointerPosition(book *BookDOM, xpath string) *CanonicalPosition {
 // SynthesizeXPointerFromCrossPoint synthesizes a guaranteed-valid crengine XPointer and
 // CanonicalPosition from CrossPoint's rich position fields in priority order:
 //  1. anchor != "" -> element with id == anchor -> first visible text node inside (or following) it.
-//  2. para != nil -> *para-th block element (p, h1..h6, li, blockquote, pre, or leaf div with text) in <body> -> first visible text node.
+//  2. para -> one-based <p> in body order (legacy zero selects the first block).
 //  3. pages > 0 -> interpolate charOffset = int(float64(page)/float64(pages) * float64(vmap.Length)) -> vmap.PointAt(charOffset, false).
 //  4. Fallback -> start of chapter (charOffset = 0).
 func SynthesizeXPointerFromCrossPoint(book *BookDOM, spine int, anchor string, para *int, page, pages int) *CanonicalPosition {
@@ -146,13 +146,10 @@ func SynthesizeXPointerFromCrossPoint(book *BookDOM, spine int, anchor string, p
 		}
 	}
 
-	// 2. Block/paragraph index lookup.
+	// 2. CrossPoint counts only <p>, unlike the zero-based canonical and clipping block indices.
 	if pt == nil && para != nil {
-		blocks := bodyBlockElements(root)
-		if *para >= 0 && *para < len(blocks) {
-			if tn := firstVisibleTextNode(blocks[*para]); tn != nil {
-				pt = &TextPoint{Node: tn, RuneOffset: 0}
-			}
+		if tn := firstVisibleTextNode(crossPointParagraph(root, *para)); tn != nil {
+			pt = &TextPoint{Node: tn}
 		}
 	}
 
@@ -189,6 +186,19 @@ func SynthesizeXPointerFromCrossPoint(book *BookDOM, spine int, anchor string, p
 		xpath = fmt.Sprintf("/body/DocFragment[%d]/body", spine+1)
 	}
 	return buildCanonicalPosition(book, spine, root, vmap, charOffset, xpath, pt.Node)
+}
+
+func crossPointParagraph(root *html.Node, para int) *html.Node {
+	var count int
+	for _, block := range bodyBlockElements(root) {
+		if strings.EqualFold(block.Data, "p") {
+			count++
+		}
+		if para == 0 || count == para {
+			return block
+		}
+	}
+	return nil
 }
 
 // FindSnippetPosition returns the start of a unique plain-text snippet (legacy behavior).

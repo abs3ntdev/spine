@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/abs3ntdev/spine/internal/auth"
+	"github.com/abs3ntdev/spine/internal/model"
 )
 
 type pageStatsRequest struct {
@@ -20,6 +21,7 @@ type pageStatsRequest struct {
 	DeviceID string          `json:"device_id"`
 	Pages    []pageTimer     `json:"pages"`
 	Summary  json.RawMessage `json:"summary"`
+	hold     bool
 }
 
 type pageTimer struct {
@@ -69,7 +71,14 @@ func (req *pageStatsRequest) validate() (time.Time, error) {
 		Modified string `json:"modified"`
 		Offset   *int   `json:"utc_offset_minutes"`
 	}
-	if json.Unmarshal(req.Summary, &summary) != nil || summary.Status != "complete" {
+	if json.Unmarshal(req.Summary, &summary) != nil {
+		return time.Time{}, errors.New("invalid summary")
+	}
+	switch summary.Status {
+	case "abandoned", model.ProgressStatusOnHold:
+		req.hold = true
+	case "complete":
+	default:
 		return time.Time{}, errors.New("invalid summary")
 	}
 	if !validPageOffset(summary.Offset) {
@@ -103,18 +112,19 @@ func (h *Handler) handlePageStats(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
 		return
 	}
-	if result.changed && h.onProgressUpdated != nil {
+	if result.changed && result.status == model.ProgressStatusFinished && h.onProgressUpdated != nil {
 		h.onProgressUpdated(ctx, user, result.bookID, 1)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"document": req.Document, "accepted": len(req.Pages), "finished": result.finished,
+		"document": req.Document, "accepted": len(req.Pages),
+		"finished": result.status == model.ProgressStatusFinished, "on_hold": result.status == model.ProgressStatusOnHold,
 	})
 }
 
 type pageStatsResult struct {
-	bookID   uuid.UUID
-	changed  bool
-	finished bool
+	bookID  uuid.UUID
+	changed bool
+	status  string
 }
 
 func (h *Handler) storePageStats(
@@ -137,7 +147,7 @@ func (h *Handler) storePageStats(
 	}
 	if !linked {
 		// Make the hash linkable without treating an unverified summary as
-		// progress. The plugin retries Finished until it receives a true ack.
+		// progress. The plugin retries the summary until it receives a true ack.
 		first := day
 		for _, p := range req.Pages {
 			if first.IsZero() || p.Start < first.Unix() {
@@ -152,18 +162,27 @@ func (h *Handler) storePageStats(
 	}
 	result := pageStatsResult{bookID: bookID}
 	if !day.IsZero() {
-		result.changed, err = applyPageCompletion(ctx, tx, userID, bookID, day)
+		result.changed, err = applyPageSummary(ctx, tx, userID, bookID, day, req.hold)
 		if err != nil {
 			return pageStatsResult{}, err
 		}
 	}
-	result.finished = result.changed
-	if !result.changed {
-		err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT FROM reading_progress
-			WHERE user_id=$1 AND book_id=$2 AND status='finished')`, userID, bookID).Scan(&result.finished)
+	// A timer proves later reading only after the hold's local day (or
+	// precise web edit). It supplies no position to publish to Hardcover.
+	if len(req.Pages) > 0 {
+		_, err = tx.Exec(ctx, `UPDATE reading_progress rp SET status='reading', progress_barrier_at=turn.at
+			FROM (SELECT max(started_at) AS at FROM koreader_page_stats
+			      WHERE user_id=$1 AND book_id=$2 AND started_at <= now()) turn
+			WHERE rp.user_id=$1 AND rp.book_id=$2 AND rp.status='on_hold'
+			  AND turn.at >= COALESCE(rp.koreader_held_until, rp.updated_at)`, userID, bookID)
 		if err != nil {
 			return pageStatsResult{}, err
 		}
+	}
+	err = tx.QueryRow(ctx, `SELECT status FROM reading_progress WHERE user_id=$1 AND book_id=$2`,
+		userID, bookID).Scan(&result.status)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return pageStatsResult{}, err
 	}
 	return result, tx.Commit(ctx)
 }

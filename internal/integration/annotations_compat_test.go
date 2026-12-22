@@ -12,33 +12,41 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/abs3ntdev/spine/internal/api"
 	"github.com/abs3ntdev/spine/internal/auth"
 	"github.com/abs3ntdev/spine/internal/config"
 	"github.com/abs3ntdev/spine/internal/crypto"
 	"github.com/abs3ntdev/spine/internal/kosync"
+	"github.com/abs3ntdev/spine/internal/library"
+	"github.com/abs3ntdev/spine/internal/model"
 )
 
 func TestAnnotationCompatibility(t *testing.T) {
 	pool := accessPool(t)
 	log := slog.Default()
-	svc := auth.NewService(
-		pool,
-		crypto.NewBox("annotation-integration-test-key"),
-		config.AuthConfig{},
-		log,
-	)
-	_, err := svc.CreateInitialAdmin(t.Context(), auth.CreateUserParams{Username: "reader", Password: "reader-pass"})
-	require.NoError(t, err)
-	server := httptest.NewServer(kosync.NewHandler(pool, svc, log, nil).Routes())
+	cfg := &config.Config{Auth: config.AuthConfig{SessionTTLHours: 1}}
+	svc := auth.NewService(pool, crypto.NewBox("annotation-integration-test-key"), cfg.Auth, log)
+	server := httptest.NewServer(api.NewServer(api.ServerParams{
+		Config: cfg, Pool: pool, Auth: svc, Log: log,
+		Library: library.NewService(pool, cfg, nil, log),
+		KOSync:  kosync.NewHandler(pool, svc, log, nil),
+	}).Router())
 	t.Cleanup(server.Close)
+	web := newCookieClient(t)
+	setup := doJSON(t, web, "POST", server.URL+"/api/v1/auth/setup", map[string]string{
+		"username": "reader", "display_name": "Reader", "password": "reader-pass",
+	}, nil)
+	assertStatus(t, setup, 201)
+	setup.Body.Close()
 	headers := map[string]string{"x-auth-user": "reader", "x-auth-key": auth.MD5Hex("reader-pass")}
 	type item = map[string]any
 	type response struct {
-		Accepted  int
-		Cursor    int64
-		More      bool
-		Items     []item
-		Bookmarks struct{ Upsert []item }
+		Accepted    int
+		Cursor      int64
+		More        bool
+		Items       []item
+		Bookmarks   struct{ Upsert []item }
+		Annotations struct{ Upsert []item }
 	}
 	request := func(t *testing.T, method, path string, body item) response {
 		t.Helper()
@@ -65,10 +73,189 @@ func TestAnnotationCompatibility(t *testing.T) {
 		return request(t, "GET", path+"?cursor="+strconv.FormatInt(cursor, 10), nil)
 	}
 
+	link := func(t *testing.T, docs ...string) string {
+		t.Helper()
+		var id string
+		err := pool.QueryRow(t.Context(), `INSERT INTO books(title,sort_title) VALUES ('Book','Book') RETURNING id::text`).Scan(&id)
+		require.NoError(t, err)
+		for _, doc := range docs {
+			_, err := pool.Exec(t.Context(), `INSERT INTO book_hashes(kosync_hash,book_id,kind,variant,metadata_rev)
+				VALUES ($1,$2,'partial_md5','standard',1)`, doc, id)
+			require.NoError(t, err)
+		}
+		return server.URL + "/api/v1/books/" + id + "/annotations"
+	}
+	webGet := func(t *testing.T, url string) model.Annotation {
+		t.Helper()
+		res := doReq(t, web, "GET", url, nil, nil)
+		defer res.Body.Close()
+		assertStatus(t, res, 200)
+		var result struct{ Annotations []model.Annotation }
+		decodeJSON(t, res.Body, &result)
+		require.Len(t, result.Annotations, 1)
+		return result.Annotations[0]
+	}
+	webPatch := func(t *testing.T, url string, edit item, status int) model.Annotation {
+		t.Helper()
+		res := doJSON(t, web, "PATCH", url, edit, nil)
+		defer res.Body.Close()
+		assertStatus(t, res, status)
+		var ann model.Annotation
+		if status == 200 {
+			decodeJSON(t, res.Body, &ann)
+		}
+		return ann
+	}
+
 	const koBookmark = "ko-bce15ad6c78dc8059bb7e350e05bdb0d"
 	const koClipping = "ko-6f2aa9670ab19cc26eab49f15bc5b64a"
 	const xpath = "/body/DocFragment[3]/body/p[12]/text().0"
 	const firmwareID = "7280a89cac7f13fb"
+
+	t.Run("web edits survive stale reader replay across aliases", func(t *testing.T) {
+		url := link(t, "standard", "picco")
+		clip := item{"id": firmwareID, "spine": 1, "text": "Quote", "note": "A", "color": "red"}
+		put(t, "clippings/picco", clip)
+		first := webGet(t, url)
+		require.Equal(t, "A", first.Note)
+		editURL := url + "/" + first.ID.String()
+		edited := webPatch(t, editURL, item{"revision": first.Revision, "note": "B", "color": "blue"}, 200)
+		require.Greater(t, edited.Revision, first.Revision)
+		put(t, "clippings/STANDARD", clip)
+		current := webGet(t, url)
+		require.Equal(t, "B", current.Note)
+		require.Equal(t, "blue", current.Color)
+		require.Equal(t, edited.Revision, current.Revision)
+		cleared := webPatch(t, editURL, item{"note": ""}, 200) // Legacy client.
+		clip["start_page"] = 4
+		put(t, "clippings/picco", clip)
+		delta := get(t, "clippings/standard", cleared.Revision)
+		require.Len(t, delta.Items, 1)
+		require.Subset(t, delta.Items[0], item{"note": "", "start_page": float64(4)})
+	})
+
+	t.Run("web optimistic revision", func(t *testing.T) {
+		url := link(t, "optimistic")
+		clip := item{"id": firmwareID, "spine": 1, "text": "Quote"}
+		put(t, "clippings/optimistic", clip)
+		first := webGet(t, url)
+		editURL := url + "/" + first.ID.String()
+		updated := webPatch(t, editURL, item{"revision": first.Revision, "note": "", "color": "blue"}, 200)
+		webPatch(t, editURL, item{"revision": first.Revision, "color": "red"}, 409)
+		require.Equal(t, updated, webGet(t, url))
+		// A reader that omitted notes can later replay an old value. An
+		// explicit web clear must win even if the stored note was empty.
+		clip["note"] = "old"
+		put(t, "clippings/optimistic", clip)
+		require.Empty(t, webGet(t, url).Note)
+	})
+
+	t.Run("companion PATCH", func(t *testing.T) {
+		url := link(t, "primary", "alternate")
+		clip := item{"id": firmwareID, "spine": 1, "text": "Quote", "note": "A"}
+		put(t, "clippings/primary", clip)
+		original := webGet(t, url)
+		endpoint := server.URL + "/api/v1/clippings/ALTERNATE/" + firmwareID
+		patch := func(body item, credentials map[string]string, status int) item {
+			t.Helper()
+			res := doJSON(t, server.Client(), "PATCH", endpoint, body, credentials)
+			defer res.Body.Close()
+			assertStatus(t, res, status)
+			var out item
+			decodeJSON(t, res.Body, &out)
+			return out
+		}
+		edit := item{"note": "B", "revision": original.Revision}
+		patch(edit, nil, 401)
+		_, err := svc.CreateUser(t.Context(), auth.CreateUserParams{Username: "other", Password: "other-pass"})
+		require.NoError(t, err)
+		other := map[string]string{"x-auth-user": "other", "x-auth-key": auth.MD5Hex("other-pass")}
+		require.Equal(t, "Clipping not found", patch(edit, other, 404)["message"])
+		for _, invalid := range []item{
+			{"note": "B"}, {"revision": original.Revision}, {"note": nil, "revision": -1},
+			{"note": 2, "revision": 1}, {"note": "B", "revision": 1.5}, {"note": "B", "revision": 1 << 53},
+			{"note": strings.Repeat("é", 2049), "revision": original.Revision},
+		} {
+			require.Equal(t, "Invalid note or revision", patch(invalid, headers, 400)["message"])
+		}
+		out := patch(edit, headers, 200)
+		put(t, "clippings/primary", clip)
+		updated := webGet(t, url)
+		require.Equal(t, "B", updated.Note)
+		require.Greater(t, updated.Revision, original.Revision)
+		require.Equal(t, original.Version+1, updated.Version)
+		require.Equal(t, item{"note": "B", "revision": float64(updated.Revision)}, out)
+		require.Equal(t, out, patch(out, headers, 200))
+		require.Equal(t, "Clipping changed. Reload it and try again.", patch(edit, headers, 409)["message"])
+		cleared := patch(item{"note": nil, "revision": updated.Revision}, headers, 200)
+		require.Contains(t, cleared, "note")
+		require.Nil(t, cleared["note"])
+		require.Equal(t, cleared, patch(item{"note": "", "revision": cleared["revision"]}, headers, 200))
+		put(t, "clippings/primary", clip)
+		require.Empty(t, webGet(t, url).Note)
+		put(t, "clippings/primary", item{"id": firmwareID, "deleted": 1})
+		patch(edit, headers, 404)
+	})
+
+	t.Run("concurrent companion edits on an unlinked document", func(t *testing.T) {
+		const path = "clippings/sideload"
+		put(t, path, item{"id": firmwareID, "spine": 3, "text": "Unlinked"})
+		revision := get(t, path, 0).Cursor
+		statuses := make(chan int, 2)
+		t.Run("same revision", func(t *testing.T) {
+			for _, doc := range []string{"sideload", "SIDELOAD"} {
+				t.Run(doc, func(t *testing.T) {
+					t.Parallel()
+					endpoint := server.URL + "/api/v1/clippings/" + doc + "/" + firmwareID
+					res := doJSON(t, server.Client(), "PATCH", endpoint, item{"note": doc, "revision": revision}, headers)
+					defer res.Body.Close()
+					statuses <- res.StatusCode
+				})
+			}
+		})
+		close(statuses)
+		require.ElementsMatch(t, []int{200, 409}, []int{<-statuses, <-statuses})
+		delta := get(t, path, revision)
+		require.Len(t, delta.Items, 1)
+		require.Contains(t, []string{"sideload", "SIDELOAD"}, delta.Items[0]["note"])
+	})
+
+	t.Run("two KOReader devices keep full highlights and notes", func(t *testing.T) {
+		url := link(t, "long")
+		text, note := strings.Repeat("読", 2000), strings.Repeat("書", 2000)
+		sync := func(device string, anns ...item) item {
+			t.Helper()
+			out := request(t, "POST", "koreader/sync/long", item{"device_id": device, "annotations": anns})
+			require.Len(t, out.Annotations.Upsert, 1)
+			return out.Annotations.Upsert[0]
+		}
+		sync("one", item{"datetime": "2026-04-02 08:30:15", "pos0": xpath, "pos1": xpath + "6", "text": text, "note": note})
+		second := sync("two")
+		require.Equal(t, text, second["text"])
+		require.Equal(t, note, second["note"])
+		second["text"], second["note"] = text[:4095], note[:4998]
+		sync("two", second)
+		page := get(t, "clippings/long", 0)
+		require.Len(t, page.Items, 1)
+		require.Equal(t, text[:4095], page.Items[0]["text"])
+		require.Equal(t, note[:4095], page.Items[0]["note"])
+		put(t, "clippings/long", page.Items[0])
+		require.Empty(t, get(t, "clippings/long", page.Cursor).Items)
+		current := webGet(t, url)
+		require.Equal(t, text, current.Text)
+		require.Equal(t, note, current.Note)
+		longWebNote := strings.Repeat("note", 1500)
+		webPatch(t, url+"/"+current.ID.String(), item{"note": longWebNote, "revision": current.Revision}, 200)
+		fresh := sync("one", second)
+		require.Equal(t, text, fresh["text"])
+		require.Equal(t, longWebNote, fresh["note"])
+		fresh["note"] = longWebNote[:5000]
+		sync("one", fresh)
+		require.Equal(t, longWebNote, sync("two")["note"])
+		fresh["note"], fresh["datetime_updated"] = "shorter", "2099-01-01 12:00:00"
+		sync("two", fresh)
+		require.Equal(t, "shorter", sync("one")["note"])
+	})
 
 	t.Run("companion PDF bookmark and deletion", func(t *testing.T) {
 		const path = "bookmarks/0123456789abcdef0123456789abcdef"

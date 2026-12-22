@@ -25,6 +25,9 @@ const (
 	// A near-end position can be the last page of the story before back matter.
 	// It can preserve a finish, never establish one.
 	nearEndThreshold = 0.90
+	// A rewind of ten percentage points is evidence of a new read, not
+	// just a small correction to the last page or a layout change.
+	rereadDrop = 0.10
 	// StatusReadingThreshold marks a book as reading strictly above 1% progress.
 	StatusReadingThreshold = 0.01
 
@@ -37,6 +40,7 @@ const (
 
 	RejectReasonZeroRegression = "blocked accidental 0% regression"
 	RejectReasonStaleTimestamp = "blocked stale timestamp overwrite"
+	RejectReasonReplay         = "blocked progress replay"
 )
 
 // ExistingProgress captures the relevant state of a user's current progress record
@@ -51,6 +55,10 @@ type ExistingProgress struct {
 	StartedAt       *time.Time
 	FinishedAt      *time.Time
 	UpdatedAt       time.Time
+	BarrierAt       *time.Time
+	SyntheticFinish bool
+	DifferentDevice bool
+	ConflictingHash bool
 }
 
 // ProgressDecision is the deterministic outcome of evaluating an incoming progress update.
@@ -65,6 +73,56 @@ type ProgressDecision struct {
 	StartedAt        *time.Time
 	FinishedAt       *time.Time
 	Timestamp        time.Time
+	NewBarrier       bool
+}
+
+// Compare like with like. A layout percentage cannot prove movement against
+// a canonical position. A changed percentage at the same locator is an echo.
+func (ex *ExistingProgress) movement(pct float64, locator string, canon *epub.CanonicalPosition) float64 {
+	if locator != "" && locator == ex.ProgressLocator {
+		return 0
+	}
+	if ex.TruePercentage == nil && canon == nil {
+		return pct - ex.Percentage
+	}
+	if ex.TruePercentage == nil {
+		// A summary-only hold or web finish has no canonical baseline.
+		// Require both incoming measures to agree on the direction.
+		if canon.TruePercentage > ex.Percentage {
+			return max(0, min(canon.TruePercentage, pct)-ex.Percentage)
+		}
+		return min(0, max(canon.TruePercentage, pct)-ex.Percentage)
+	}
+	if canon == nil {
+		return 0
+	}
+	return ClampPercentage(canon.TruePercentage) - *ex.TruePercentage
+}
+
+func (ex *ExistingProgress) allowsOfflineAdvance(at time.Time, movement float64, canonical bool) bool {
+	// Unlinked hashes have no reading status. Never compare across an
+	// ambiguous hash, different editions, or different measures.
+	if ex.Status != model.ProgressStatusReading || ex.ConflictingHash {
+		return false
+	}
+	if canonical != (ex.TruePercentage != nil) || movement <= NoOpPercentageEpsilon {
+		return false
+	}
+	// A first sync stamps started_at and updated_at together at receipt;
+	// that alone doesn't establish when offline reading began.
+	knownStart := ex.StartedAt != nil && ex.StartedAt.Before(ex.UpdatedAt)
+	return !knownStart || !at.Before(*ex.StartedAt)
+}
+
+func (ex *ExistingProgress) unchanged(now time.Time, reason string) ProgressDecision {
+	ts := ex.UpdatedAt.UTC()
+	if ts.IsZero() {
+		ts = now
+	}
+	return ProgressDecision{
+		Accepted: reason == "", NoOp: reason == "", RejectReason: reason,
+		Percentage: ex.Percentage, Status: ex.Status, StartedAt: ex.StartedAt, FinishedAt: ex.FinishedAt, Timestamp: ts,
+	}
 }
 
 // ClampPercentage bounds a progress percentage to [0, 1], treating NaN as 0.
@@ -130,28 +188,18 @@ func EvaluateProgressWithTimestamp(
 	}
 
 	wasFinished := existing != nil && existing.Status == model.ProgressStatusFinished
+	wasHeld := existing != nil && existing.Status == model.ProgressStatusOnHold
+	var rewind bool
 	if existing != nil {
-		existingTS := existing.UpdatedAt.UTC()
-		if existingTS.IsZero() {
-			existingTS = nowUTC
-		}
-
 		// Short-circuit identical-position pushes so devices re-syncing the same spot
 		// do not bump updated_at or re-trigger Hardcover pushes.
-		sameLocator := (incomingLocator != "" && existing.ProgressLocator != "" && incomingLocator == existing.ProgressLocator) ||
-			(incomingLocator == "" && existing.ProgressLocator == "")
-		if !hasCrossPointPosition && sameLocator && math.Abs(pct-ClampPercentage(existing.Percentage)) < NoOpPercentageEpsilon {
-			return ProgressDecision{
-				Accepted:         true,
-				NoOp:             true,
-				TriggerHardcover: false,
-				Percentage:       existing.Percentage,
-				Status:           existing.Status,
-				StartedAt:        existing.StartedAt,
-				FinishedAt:       existing.FinishedAt,
-				Timestamp:        existingTS,
-			}
+		samePosition := incomingLocator == existing.ProgressLocator &&
+			math.Abs(pct-ClampPercentage(existing.Percentage)) < NoOpPercentageEpsilon
+		if !hasCrossPointPosition && samePosition {
+			return existing.unchanged(nowUTC, "")
 		}
+		movement := existing.movement(pct, incomingLocator, incomingCanon)
+		rewind = movement <= -rereadDrop+1e-12 // Include exact 10-point drops after float subtraction.
 
 		// An explicit finish can postdate the position. Protect both clocks
 		// against stale writes, but return only the position clock to devices.
@@ -160,16 +208,12 @@ func EvaluateProgressWithTimestamp(
 		if hasFinish && existing.FinishedAt.After(latest) {
 			latest = *existing.FinishedAt
 		}
-		if clientTimestamp > 0 && time.Unix(clientTimestamp, 0).Before(latest.Add(-StaleTimestampGrace)) {
-			return ProgressDecision{
-				Accepted:         false,
-				TriggerHardcover: false,
-				RejectReason:     RejectReasonStaleTimestamp,
-				Percentage:       existing.Percentage,
-				Status:           existing.Status,
-				StartedAt:        existing.StartedAt,
-				FinishedAt:       existing.FinishedAt,
-				Timestamp:        existingTS,
+		if clientTimestamp > 0 {
+			at := time.Unix(clientTimestamp, 0)
+			stale := at.Before(latest.Add(-StaleTimestampGrace))
+			beforeBarrier := existing.BarrierAt != nil && !at.After(*existing.BarrierAt)
+			if beforeBarrier || (stale && !existing.allowsOfflineAdvance(at, movement, incomingCanon != nil)) {
+				return existing.unchanged(nowUTC, RejectReasonStaleTimestamp)
 			}
 		}
 
@@ -180,16 +224,20 @@ func EvaluateProgressWithTimestamp(
 
 		// Block accidental 0% regression when either the device-reported percentage or the
 		// canonical EPUB percentage drops below 1% while existing progress exceeds 5%.
-		if effectiveExisting > GuardExistingThreshold && (pct < GuardIncomingThreshold || effectiveIncoming < GuardIncomingThreshold) {
-			return ProgressDecision{
-				Accepted:         false,
-				TriggerHardcover: false,
-				RejectReason:     RejectReasonZeroRegression,
-				Percentage:       existing.Percentage,
-				Status:           existing.Status,
-				StartedAt:        existing.StartedAt,
-				FinishedAt:       existing.FinishedAt,
-				Timestamp:        existingTS,
+		canonicalZero := incomingCanon != nil && incomingCanon.TruePercentage < GuardIncomingThreshold
+		if effectiveExisting > GuardExistingThreshold && (pct < GuardIncomingThreshold || canonicalZero) {
+			return existing.unchanged(nowUTC, RejectReasonZeroRegression)
+		}
+
+		if wasHeld && movement <= NoOpPercentageEpsilon {
+			return existing.unchanged(nowUTC, RejectReasonReplay)
+		}
+		// Neither a synthetic finish nor another device's last page proves
+		// a rewind on this reader. Require a dated turn in those cases.
+		if wasFinished && pct < nearEndThreshold && effectiveIncoming < nearEndThreshold {
+			needsTime := existing.SyntheticFinish || existing.DifferentDevice
+			if !rewind || (needsTime && clientTimestamp <= 0) {
+				return existing.unchanged(nowUTC, RejectReasonReplay)
 			}
 		}
 
@@ -204,16 +252,9 @@ func EvaluateProgressWithTimestamp(
 				delta = -delta
 			}
 			if delta <= PingPongThresholdChars {
-				return ProgressDecision{
-					Accepted:         true,
-					PingPongSmoothed: true,
-					TriggerHardcover: false,
-					Percentage:       existing.Percentage,
-					Status:           existing.Status,
-					StartedAt:        existing.StartedAt,
-					FinishedAt:       existing.FinishedAt,
-					Timestamp:        existingTS,
-				}
+				d := existing.unchanged(nowUTC, "")
+				d.NoOp, d.PingPongSmoothed = false, true
+				return d
 			}
 		}
 	}
@@ -226,8 +267,9 @@ func EvaluateProgressWithTimestamp(
 		status = model.ProgressStatusFinished
 	}
 
+	reread := wasFinished && status != model.ProgressStatusFinished
 	var startedAt *time.Time
-	if existing != nil && existing.StartedAt != nil {
+	if !reread && existing != nil && existing.StartedAt != nil {
 		t := existing.StartedAt.UTC()
 		startedAt = &t
 	} else if status == model.ProgressStatusReading || status == model.ProgressStatusFinished {
@@ -254,5 +296,6 @@ func EvaluateProgressWithTimestamp(
 		StartedAt:        startedAt,
 		FinishedAt:       finishedAt,
 		Timestamp:        nowUTC,
+		NewBarrier:       wasHeld || reread || rewind,
 	}
 }

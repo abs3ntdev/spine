@@ -206,10 +206,10 @@ func parseBulkBooksRequest(req bulkBooksRequest) (*parsedBulkBooksRequest, error
 	case bulkActionSetStatus:
 		status := strings.TrimSpace(req.Status)
 		switch status {
-		case model.ProgressStatusUnread, model.ProgressStatusReading, model.ProgressStatusFinished:
+		case model.ProgressStatusUnread, model.ProgressStatusReading, model.ProgressStatusFinished, model.ProgressStatusOnHold:
 			out.Status = status
 		default:
-			return nil, errors.New("status must be one of unread, reading, or finished")
+			return nil, errors.New("status must be one of unread, reading, finished, or on_hold")
 		}
 	case bulkActionDelete:
 		// No extra fields required.
@@ -295,6 +295,9 @@ func (s *Server) handleBulkBooks(w http.ResponseWriter, r *http.Request) {
 		}
 		affected = len(updated)
 		for _, rp := range updated {
+			if rp.HoldOnly {
+				continue
+			}
 			err := jobs.EnqueuePushHardcoverProgress(r.Context(), s.river, user.ID, rp.BookID, rp.Percentage)
 			if err != nil {
 				s.log.Warn("enqueue push_hardcover_progress failed", "book_id", rp.BookID, "user_id", user.ID, "error", err)

@@ -115,42 +115,86 @@ func (s *Service) ListBookAnnotations(ctx context.Context, userID, bookID uuid.U
 	return out, rows.Err()
 }
 
-// UpdateBookAnnotation updates note and/or color on a user's annotation, bumping version and revision.
+var ErrAnnotationConflict = errors.New("annotation revision mismatch")
+
+type AnnotationEdit struct {
+	Note     *string `json:"note"`
+	Color    *string `json:"color"`
+	Revision *int64  `json:"revision" validate:"omitempty,gte=0"`
+}
+
+// UpdateBookAnnotation accepts a missing revision from older web clients.
 func (s *Service) UpdateBookAnnotation(
 	ctx context.Context,
 	userID, bookID, annID uuid.UUID,
-	note, color *string,
+	edit AnnotationEdit,
 ) (*model.Annotation, error) {
-	nowDT := time.Now().UTC().Format("2006-01-02 15:04:05")
-	q := bqb.New(`UPDATE annotations SET version = version + 1, revision = nextval('sync_revision_seq'), ko_datetime_updated = ?, updated_at = NOW()`, nowDT)
-	if note != nil {
-		q.Comma(`note = ?`, *note)
-	}
-	if color != nil {
-		c := strings.TrimSpace(*color)
-		if c == "" {
-			c = "yellow"
+	var updated *model.Annotation
+	err := s.withBookSync(ctx, bookID, func(tx pgx.Tx) error {
+		current, err := scanBookAnnotation(tx.QueryRow(
+			ctx,
+			`SELECT `+bookAnnotationSelectCols+` FROM annotations
+			 WHERE id = $1 AND user_id = $2 AND book_id = $3 AND NOT deleted`,
+			annID,
+			userID,
+			bookID,
+		))
+		if err != nil {
+			return err
 		}
-		q.Comma(`color = ?`, c)
-	}
-	q.Space(`WHERE id = ? AND user_id = ? AND book_id = ? AND deleted = FALSE RETURNING `+bookAnnotationSelectCols, annID, userID, bookID)
-
-	sqlStr, args, err := q.ToPgsql()
-	if err != nil {
-		return nil, fmt.Errorf("build update annotation query: %w", err)
-	}
-
-	var a model.Annotation
-	err = s.withBookSync(ctx, bookID, func(tx pgx.Tx) error {
-		var scanErr error
-		a, scanErr = scanBookAnnotation(tx.QueryRow(ctx, sqlStr, args...))
-		return scanErr
+		updated, err = ApplyAnnotationEdit(ctx, tx, current, edit)
+		return err
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrAnnotationNotFound
 		}
 		return nil, fmt.Errorf("update annotation: %w", err)
+	}
+	return updated, nil
+}
+
+// ApplyAnnotationEdit is shared by web and companion PATCH. The caller must
+// load the user's live row under the document/book sync lock in this tx.
+func ApplyAnnotationEdit(
+	ctx context.Context,
+	tx pgx.Tx,
+	current model.Annotation,
+	edit AnnotationEdit,
+) (*model.Annotation, error) {
+	if edit.Revision != nil && *edit.Revision != current.Revision {
+		return nil, ErrAnnotationConflict
+	}
+	if edit.Color != nil {
+		color := strings.TrimSpace(*edit.Color)
+		if color == "" {
+			color = "yellow"
+		}
+		edit.Color = &color
+	}
+	// Presence, not a value change, records an explicit web override. In
+	// particular an empty note is distinct from an omitted note.
+	a, err := scanBookAnnotation(tx.QueryRow(
+		ctx,
+		`UPDATE annotations SET note = COALESCE($1, note), color = COALESCE($2, color),
+		     web_note_override = web_note_override OR $1 IS NOT NULL,
+		     web_color_override = web_color_override OR $2 IS NOT NULL,
+		     version = version + 1, revision = nextval('sync_revision_seq'),
+		     ko_datetime_updated = GREATEST(ko_datetime_updated, $3), updated_at = NOW()
+		 WHERE id = $4 AND user_id = $5 AND revision = $6 AND NOT deleted
+		 RETURNING `+bookAnnotationSelectCols,
+		edit.Note,
+		edit.Color,
+		time.Now().UTC().Format(time.DateTime),
+		current.ID,
+		current.UserID,
+		current.Revision,
+	))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrAnnotationConflict
+	}
+	if err != nil {
+		return nil, err
 	}
 	return &a, nil
 }

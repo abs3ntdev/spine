@@ -1,6 +1,6 @@
 export type Role = 'admin' | 'member'
 export type Variant = 'standard' | 'picco'
-export type ProgressStatus = 'unread' | 'reading' | 'finished'
+export type ProgressStatus = 'unread' | 'reading' | 'on_hold' | 'finished'
 export type DownloadStatus =
   | 'queued'
   | 'downloading'
@@ -98,7 +98,7 @@ export interface ReadingProgress {
   progress_locator: string
   device: string
   device_id: string
-  status: ProgressStatus | string
+  status: ProgressStatus
   spine_index?: number | null
   char_offset?: number | null
   true_percentage?: number | null
@@ -144,6 +144,12 @@ export interface Annotation {
   unanchored: boolean
   created_at: string
   updated_at: string
+}
+
+export interface AnnotationEdit {
+  revision: number
+  note?: string
+  color?: string
 }
 
 export interface Bookmark {
@@ -464,7 +470,7 @@ export interface BooksListParams {
   q?: string
   shelf_id?: string
   series?: string
-  status?: string
+  status?: ProgressStatus
   unmatched?: boolean
   sort?: string
   limit?: number
@@ -565,7 +571,7 @@ export interface BulkBooksRequest {
   book_ids: string[]
   action: 'add_to_shelf' | 'remove_from_shelf' | 'set_status' | 'delete'
   shelf_id?: string
-  status?: 'unread' | 'reading' | 'finished'
+  status?: ProgressStatus
 }
 
 export interface MissingSeriesBook {

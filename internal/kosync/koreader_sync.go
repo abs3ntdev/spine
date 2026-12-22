@@ -164,9 +164,9 @@ func (h *Handler) handleKOReaderSync(w http.ResponseWriter, r *http.Request) {
 		if color == "" {
 			color = "yellow"
 		}
-		note := TruncateUTF8(ann.Note, NoteMax)
+		note := ann.Note
 		chapter := TruncateUTF8(strings.TrimSpace(ann.Chapter), ChapterMax)
-		text := TruncateUTF8(ann.Text, TextMaxBytes)
+		text := ann.Text
 		dtUpdated := strings.TrimSpace(ann.DatetimeUpdated)
 
 		existing := annByKey[key]
@@ -188,12 +188,15 @@ func (h *Handler) handleKOReaderSync(w http.ResponseWriter, r *http.Request) {
 			// keep server's note/color/drawer when incoming has no newer datetime_updated.
 			serverNewer := false
 			if existing.KODatetimeUpdated != nil && *existing.KODatetimeUpdated != "" {
-				if dtUpdated == "" || dtUpdated < *existing.KODatetimeUpdated {
+				if dtUpdated <= *existing.KODatetimeUpdated {
 					serverNewer = true
 				}
 			}
 
-			effNote := note
+			// Older KOReader clients may replay either the legacy KO note
+			// prefix or a clipping originally fetched through CrossPoint.
+			effNote := preserveFullValue(existing.Note, note, NoteMax)
+			effNote = preserveFullValue(existing.Note, effNote, TextMaxBytes)
 			effColor := color
 			effDrawer := drawer
 			effDTUpdated := existing.KODatetimeUpdated
@@ -206,7 +209,7 @@ func (h *Handler) handleKOReaderSync(w http.ResponseWriter, r *http.Request) {
 				effDTUpdated = &u
 			}
 
-			effText := text
+			effText := preserveFullValue(existing.Text, text, TextMaxBytes)
 			if effText == "" {
 				effText = existing.Text
 			}
@@ -245,7 +248,7 @@ func (h *Handler) handleKOReaderSync(w http.ResponseWriter, r *http.Request) {
 						effChapter = TruncateUTF8(offsets.Chapter, ChapterMax)
 					}
 					if effText == "" && offsets.Text != "" {
-						effText = TruncateUTF8(offsets.Text, TextMaxBytes)
+						effText = offsets.Text
 					}
 					unanchored = false
 				}
@@ -325,7 +328,7 @@ func (h *Handler) handleKOReaderSync(w http.ResponseWriter, r *http.Request) {
 					chapter = TruncateUTF8(offsets.Chapter, ChapterMax)
 				}
 				if text == "" && offsets.Text != "" {
-					text = TruncateUTF8(offsets.Text, TextMaxBytes)
+					text = offsets.Text
 				}
 				unanchored = false
 			}

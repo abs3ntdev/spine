@@ -114,7 +114,9 @@ func ParseXPointer(raw string) *ParsedXPointer {
 		})
 	}
 
-	if offset != nil && textIndex == nil {
+	// CrossPoint emits element.0 for the start of the whole element, not
+	// text()[1].0. Keep the implicit first direct text node for nonzero offsets.
+	if textIndex == nil && offset != nil && *offset > 0 {
 		one := 1
 		textIndex = &one
 	}
@@ -224,10 +226,10 @@ func textXPointer(spine int, documentElement, node *html.Node, runeOffset int) (
 	return fmt.Sprintf("/body/DocFragment[%d]/%s/%s.%d", spine+1, elPath, step, runeOffset), true
 }
 
-// resolveTextPoint resolves an XPointer that explicitly names a text node inside root.
+// resolveTextPoint resolves a range endpoint naming a text node or an element offset.
 func resolveTextPoint(root *html.Node, spine int, xpath string) *TextPoint {
 	parsed := ParseXPointer(xpath)
-	if parsed == nil || parsed.TextIndex == nil || parsed.Spine != spine {
+	if parsed == nil || parsed.Spine != spine {
 		return nil
 	}
 	cur := getDocumentElement(root)
@@ -241,7 +243,13 @@ func resolveTextPoint(root *html.Node, spine int, xpath string) *TextPoint {
 		}
 		cur = children[step.Index-1]
 	}
-	if cur == nil || *parsed.TextIndex < 1 {
+	if parsed.TextIndex == nil {
+		if parsed.Offset == nil {
+			return nil
+		}
+		if node := firstVisibleTextNode(cur); node != nil {
+			return &TextPoint{Node: node}
+		}
 		return nil
 	}
 	texts := textChildren(cur)

@@ -31,6 +31,8 @@ func (s *Service) SetManualProgress(
 
 	status := explicitStatus
 	switch status {
+	case model.ProgressStatusOnHold:
+		// The upsert retains the position, if one exists.
 	case model.ProgressStatusUnread:
 		percentage = 0
 	case model.ProgressStatusFinished:
@@ -38,7 +40,6 @@ func (s *Service) SetManualProgress(
 			percentage = 1.0
 		}
 	case model.ProgressStatusReading:
-		// Respect an explicit position unless the user is restarting a completed book.
 		if percentage == 1 {
 			percentage = 0.05
 		}
@@ -82,15 +83,19 @@ func (s *Service) setWebProgress(
 		        CASE WHEN $3 = 'finished' THEN now() END, clock_timestamp()
 		 FROM books WHERE id = ANY($2) ORDER BY id FOR NO KEY UPDATE
 		 ON CONFLICT (user_id, book_id) DO UPDATE SET
-		     -- Device percentages can disagree with canonical status. Keep the entire
-		     -- position only when reapplying Reading without an explicit percentage.
+		     -- A pause or resume keeps the device's entire position. Explicit
+		     -- moves while reading and restarts still replace stale locators.
 		     (percentage, progress_locator, position_json, device, device_id,
 		      spine_index, char_offset, true_percentage, chapter_title, context_snippet) = (
 		         SELECT p.percentage, p.progress_locator, p.position_json, p.device, p.device_id,
 		                p.spine_index, p.char_offset, p.true_percentage, p.chapter_title, p.context_snippet
-		         FROM (SELECT (CASE WHEN $4 IS NULL AND $3 = 'reading' AND reading_progress.status = 'reading'
-		                            THEN reading_progress ELSE EXCLUDED END).*) AS p
+		         FROM (SELECT (CASE
+		             WHEN $3 = 'on_hold' THEN reading_progress
+		             WHEN $3 = 'reading' AND reading_progress.status = 'on_hold' THEN reading_progress
+		             WHEN $4 IS NULL AND $3 = 'reading' AND reading_progress.status = 'reading' THEN reading_progress
+		             ELSE EXCLUDED END).*) AS p
 		     ),
+		     koreader_held_until = CASE WHEN $3 <> 'on_hold' THEN reading_progress.koreader_held_until END,
 		     status = EXCLUDED.status,
 		     started_at = CASE
 		         WHEN EXCLUDED.status = 'unread' THEN NULL
@@ -103,7 +108,8 @@ func (s *Service) setWebProgress(
 		     updated_at = EXCLUDED.updated_at
 		 RETURNING user_id, book_id, percentage, progress_locator, device, device_id, status,
 		           spine_index, char_offset, true_percentage, chapter_title, context_snippet,
-		           started_at, finished_at, updated_at
+		           started_at, finished_at, updated_at,
+		           new.status = 'on_hold' OR (new.status = 'reading' AND old.status IS NOT DISTINCT FROM 'on_hold') AS hold_only
 		), logged AS (
 		 INSERT INTO progress_events (user_id, book_id, document_hash, device, device_id,
 		                              percentage, progress_locator, accepted, reject_reason)

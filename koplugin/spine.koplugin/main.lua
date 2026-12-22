@@ -105,7 +105,7 @@ if not ok_md5 then
     md5_mod = nil
 end
 
-local PLUGIN_VERSION = "0.5.1"
+local PLUGIN_VERSION = "0.5.2"
 local PLUGIN_SOURCE_PATH = debug and debug.getinfo and debug.getinfo(1, "S") and debug.getinfo(1, "S").source or ""
 local SESSION_GAP_SECONDS = 300 -- 5 minutes between consecutive page turns
 local MIN_SESSION_SECONDS = 10
@@ -2007,12 +2007,15 @@ function SpineSync:testConnection()
     end)
 end
 
--- Keep account and document ownership with the data, not the filename.
-local function isFinished(ds)
+-- Explicit marks block position sync even when the date cannot be uploaded.
+local summaryKeys = { complete = "finished", abandoned = "on_hold" }
+local summaryLabels = { finished = "Finished", on_hold = "On hold" }
+local function summaryKey(ds)
     local summary = ds and ds:readSetting("summary")
-    return type(summary) == "table" and summary.status == "complete"
+    if type(summary) == "table" then return summaryKeys[summary.status], summary end
 end
 
+-- Keep account and document ownership with the data, not the filename.
 function SpineSync:ownsSidecar(ds, hash)
     if not ds then return false end
     local marker = ds:readSetting("spine_sync")
@@ -2023,7 +2026,7 @@ function SpineSync:ownsSidecar(ds, hash)
         -- After switching accounts do not adopt unmarked reading history.
         local items = ds:readSetting("annotations")
         if self.ui and ds == self.ui.doc_settings and next(self:getLocalAnnotationsList()) then return false end
-        if isFinished(ds) or (type(items) == "table" and next(items)) or ds:readSetting("last_xpointer")
+        if summaryKey(ds) or (type(items) == "table" and next(items)) or ds:readSetting("last_xpointer")
             or ds:readSetting("last_page") or (tonumber(ds:readSetting("percent_finished")) or 0) > 0
         then return false end
     end
@@ -2187,7 +2190,8 @@ function SpineSync:pushCurrentProgress(opts)
     end
 
     if not self:ownsSidecar(self.ui.doc_settings, doc_hash) then return false, "foreign_sidecar" end
-    if isFinished(self.ui.doc_settings) then return true, { skipped = true, reason = "finished" } end
+    local mark = summaryKey(self.ui.doc_settings)
+    if mark then return true, { skipped = true, reason = mark } end
     local saved = self:getProgressState(doc_hash)
     local dirty = self._dirty_progress_by_doc[doc_hash] or saved.pending or saved.dirty
     local progress, percentage = self:getCurrentProgress()
@@ -2348,7 +2352,8 @@ function SpineSync:pullCurrentProgress(opts)
 
     local scope = self.scope
     if not self:ownsSidecar(self.ui.doc_settings, doc_hash) then return false, "foreign_sidecar" end
-    if isFinished(self.ui.doc_settings) then return true, { updated = false, reason = "finished" } end
+    local mark = summaryKey(self.ui.doc_settings)
+    if mark then return true, { updated = false, reason = mark } end
     local url = self:getServerURL() .. "/syncs/progress/" .. doc_hash
     local status, resp, err = self:httpRequest("GET", url, nil, opts.timeout or 15)
     if err then
@@ -2419,7 +2424,7 @@ function SpineSync:pullCurrentProgress(opts)
 
     local function stillCurrent()
         return self.scope == scope and self:getDocumentHash() == doc_hash
-            and not isFinished(self.ui.doc_settings) and self:ownsSidecar(self.ui.doc_settings, doc_hash)
+            and not summaryKey(self.ui.doc_settings) and self:ownsSidecar(self.ui.doc_settings, doc_hash)
             and self:getProgressTimestamp(doc_hash) < remote_ts
     end
     local function applyJump()
@@ -2924,7 +2929,7 @@ function SpineSync:syncClosedBookAnnotations(filepath, doc_hash, doc_settings, o
 end
 
 function SpineSync:applyClosedProgress(ds, hash, remote, seeding)
-    if not self:ownsSidecar(ds, hash) or isFinished(ds) then return false end
+    if not self:ownsSidecar(ds, hash) or summaryKey(ds) then return false end
     local ts = tonumber(remote.timestamp) or 0
     local last_ts = self:getProgressTimestamp(hash)
     local local_xp = ds:readSetting("last_xpointer")
@@ -2989,7 +2994,7 @@ function SpineSync:syncInProgressBooks(opts)
                     hash_cache_dirty = hash_cache_dirty or cache_updated
                     if hash and not self:ownsSidecar(ds, hash) then
                         self._blocked_stats[hash] = true
-                    elseif hash and not isFinished(ds) and not seen_hashes[hash] then
+                    elseif hash and not summaryKey(ds) and not seen_hashes[hash] then
                         seen_hashes[hash] = true
                         table.insert(candidates, {
                             filepath = filepath,
@@ -5215,9 +5220,10 @@ local function readPages(self, hash, cursor, historical)
     end)
 end
 
-local function finishedSummary(self, ds, historical)
-    if not isFinished(ds) then return end
-    local date = ds:readSetting("summary").modified
+local function bookSummary(self, ds, historical)
+    local key, summary = summaryKey(ds)
+    if not key then return end
+    local date = summary.modified
     local year, month, day
     if type(date) == "string" then year, month, day = date:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)$") end
     if year and tonumber(year) >= 2000 then
@@ -5225,12 +5231,12 @@ local function finishedSummary(self, ds, historical)
         if ok and ts and os.date("%Y-%m-%d", ts) == date and date <= os.date("%Y-%m-%d", os.time()) then
             -- A date alone cannot prove ownership on the day of a switch.
             local boundary = tonumber(self.state:readSetting("session_start"))
-            if boundary and date <= os.date("%Y-%m-%d", boundary - 1) then return end
-            if not historical and date < os.date("%Y-%m-%d", statsFloor(self, false)) then return end
-            return { status = "complete", modified = date, utc_offset_minutes = getUtcOffsetMinutes(ts) }
+            if boundary and date <= os.date("%Y-%m-%d", boundary - 1) then return nil, nil, key end
+            if not historical and date < os.date("%Y-%m-%d", statsFloor(self, false)) then return nil, nil, key end
+            return { status = summary.status, modified = date, utc_offset_minutes = getUtcOffsetMinutes(ts) }, nil, key
         end
     end
-    return nil, "Invalid Finished date"
+    return nil, "Invalid " .. summaryLabels[key] .. " date", key
 end
 
 local function postPages(self, hash, pages, summary, timeout)
@@ -5240,10 +5246,14 @@ local function postPages(self, hash, pages, summary, timeout)
         device_id = device, document = hash, pages = asJSONArray(pages), summary = summary,
     }, timeout)
     if err or status ~= 200 then return false, err or "HTTP " .. tostring(status), status end
-    if type(resp) ~= "table" or resp.document ~= hash or resp.accepted ~= #pages or type(resp.finished) ~= "boolean" then
+    local key = summary and summaryKeys[summary.status] or "finished"
+    -- Older servers can acknowledge timers with a finished flag but cannot
+    -- acknowledge a hold. Advance the page cursor and retry only the mark.
+    if type(resp) ~= "table" or resp.document ~= hash or resp.accepted ~= #pages
+        or (type(resp.finished) ~= "boolean" and type(resp[key]) ~= "boolean") then
         return false, "Invalid page receipt"
     end
-    return true, resp.finished
+    return true, resp[key] == true
 end
 
 local function pageState(self)
@@ -5259,14 +5269,18 @@ local function pageState(self)
     return state
 end
 
--- Save a locator, not a snapshot: the book can be reopened, replaced or
--- marked unfinished before the next connection. One entry per document.
-local function rememberFinished(self, hash)
+local function summaryAcknowledged(ack, summary)
+    return ack and ack[summaryKeys[summary.status]] == summary.modified
+end
+
+-- Save a locator, not a snapshot: the book or mark can change before the
+-- next connection. One entry per document.
+local function rememberSummary(self, hash)
     if not hash then return end
     local state = pageState(self)
-    local summary = finishedSummary(self, self.ui.doc_settings)
+    local summary = bookSummary(self, self.ui.doc_settings)
     local path
-    if summary and summary.modified ~= (state.books[hash] or {}).finished and statsAllowed(self, hash) then
+    if summary and not summaryAcknowledged(state.books[hash], summary) and statsAllowed(self, hash) then
         path = self.ui.document.file
     end
     if state.pending[hash] ~= path then
@@ -5286,7 +5300,7 @@ local function closedSummary(self, hash, path)
         self._blocked_stats[hash] = true
         return
     end
-    return finishedSummary(self, ds)
+    return bookSummary(self, ds)
 end
 
 local function sendPrecision(self, hash, pages, summary, timeout)
@@ -5295,14 +5309,18 @@ local function sendPrecision(self, hash, pages, summary, timeout)
         recordResult(self, hash, "pages", ok and (#pages .. " accepted") or result, not ok)
     end
     if summary then
+        local key = summaryKeys[summary.status]
         if ok and result then
             local state = pageState(self)
-            state.books[hash] = state.books[hash] or {}
-            state.books[hash].finished = summary.modified
+            local ack = state.books[hash] or {}
+            -- Only the latest mark applies, even for same-day switches.
+            ack.finished, ack.on_hold = nil, nil
+            ack[key] = summary.modified
+            state.books[hash] = ack
             state.pending[hash] = nil
-            recordResult(self, hash, "Finished", summary.modified)
+            recordResult(self, hash, summaryLabels[key], summary.modified)
         else
-            recordResult(self, hash, "Finished", ok and "Not applied (stale or unknown book)" or result, true)
+            recordResult(self, hash, summaryLabels[key], ok and "Not applied (stale or unknown book)" or result, true)
         end
     end
     return ok, result, status
@@ -5329,7 +5347,7 @@ function SpineSync:pushRecentPages(active_only, timeout)
             end
         end
         for hash in pairs(state.pending) do include(hash) end
-        if active and isFinished(self.ui.doc_settings) then include(active) end
+        if active and summaryKey(self.ui.doc_settings) then include(active) end
         table.sort(books, function(a, b) return a[1] < b[1] end)
     end
     for i, book in ipairs(books) do
@@ -5337,25 +5355,25 @@ function SpineSync:pushRecentPages(active_only, timeout)
         local hash = book[1]
         if not active_only then state.after = books[i+1] and hash or nil end
         local ack = state.books[hash] or {}
-        local checked, summary, date_err = true
+        local checked, summary, date_err, key = true
         if hash == active then
-            summary, date_err = finishedSummary(self, self.ui.doc_settings)
+            summary, date_err, key = bookSummary(self, self.ui.doc_settings)
         elseif state.pending[hash] then
-            checked, summary, date_err = pcall(closedSummary, self, hash, state.pending[hash])
+            checked, summary, date_err, key = pcall(closedSummary, self, hash, state.pending[hash])
         end
         if not checked then
             -- A temporary read error is not evidence the mark was removed.
-            logger.warn("SpineSync: cannot check Finished sidecar:", summary)
+            logger.warn("SpineSync: cannot check book summary:", summary)
         elseif not statsAllowed(self, hash) then
             state.pending[hash] = nil
         else
-            if summary and summary.modified == ack.finished then summary = nil end
+            if summary and summaryAcknowledged(ack, summary) then summary = nil end
             if not summary then state.pending[hash] = nil end
             local pages, cursor, read_err = readPages(self, hash, ack.cursor or {})
-            -- The server checks for later reading when applying Finished.
+            -- The server checks for later reading before applying a mark.
             -- A full chunk may still have a newer timer waiting behind it.
             if read_err or #pages == STAT_ROWS then summary = nil end
-            if date_err then recordResult(self, hash, "Finished", date_err, true) end
+            if date_err then recordResult(self, hash, summaryLabels[key], date_err, true) end
             if read_err then recordResult(self, hash, "pages", read_err, true) end
             if #pages > 0 or summary then
                 state.books[hash] = ack
@@ -5363,7 +5381,9 @@ function SpineSync:pushRecentPages(active_only, timeout)
                 if ok and #pages > 0 then ack.cursor = cursor end
                 self.state:flush()
                 if not ok then return false, result end
-                if summary and not result then return false, "Finished not applied (stale or unknown book)" end
+                if summary and not result then
+                    return false, summaryLabels[key] .. " not applied (stale or unknown book)"
+                end
                 return not date_err and not read_err, date_err or read_err or #pages
             end
             err = err or read_err or date_err
@@ -5385,7 +5405,7 @@ local function backfillError(job, err, status)
     end
 end
 
--- Read one sidecar at a time, including complete books outside the sweep.
+-- Read one sidecar at a time, including finished and held books outside the sweep.
 -- Never reopen the live sidecar behind ReaderAnnotation's back.
 local function visitSidecar(self, job, path, active)
     local ds = active and self.ui.doc_settings or DocSettings:open(path)
@@ -5417,16 +5437,16 @@ local function visitSidecar(self, job, path, active)
             recordResult(self, hash, "annotations", string.format("%d highlights, %d bookmarks",
                 result.uploaded_annotations, result.uploaded_bookmarks))
         end
-    elseif isFinished(ds) then
-        local summary, err = finishedSummary(self, ds, true)
+    else
+        local summary, err, key = bookSummary(self, ds, true)
         if summary then
             -- Check ownership before scanning timers, but do not apply a
-            -- completion until the server has seen subsequent reading.
+            -- mark until the server has seen subsequent reading.
             job.summaries[#job.summaries+1] = { hash = hash, summary = summary }
         elseif err then
-            recordResult(self, hash, "Finished", err, true)
+            recordResult(self, hash, summaryLabels[key], err, true)
             backfillError(job, err)
-        else
+        elseif key then
             job.skipped = job.skipped + 1
         end
     end
@@ -5461,7 +5481,7 @@ local function backfillStats(self, job)
         local ok, count, partial, status = self:pushReadingSessions(opts)
         if not ok then
             backfillError(job, count, status)
-            if partial == nil then return end -- unknown history; do not send Finished
+            if partial == nil then return end -- unknown history; do not send summaries
         end
         job.sessions = job.sessions + (ok and count or partial)
         coroutine.yield()
@@ -5516,8 +5536,9 @@ local function backfillStats(self, job)
             job.skipped = job.skipped + 1
         else
             local ok, applied, status = sendPrecision(self, hash, {}, entry.summary, 10)
-            if ok and applied then job.finished = job.finished + 1
-            else backfillError(job, ok and "Finished not applied" or applied, status) end
+            local key = summaryKeys[entry.summary.status]
+            if ok and applied then job[key] = job[key] + 1
+            else backfillError(job, ok and summaryLabels[key] .. " not applied" or applied, status) end
             coroutine.yield()
         end
     end
@@ -5531,7 +5552,7 @@ function SpineSync:confirmBackfill(kind, hash)
     local token = self._account_token
     local function start()
         if self._account_token ~= token or self._sync_in_progress or not self:isConfigured() then return end
-        local job = { hash = hash, kind = kind, summaries = {}, sessions = 0, pages = 0, finished = 0,
+        local job = { hash = hash, kind = kind, summaries = {}, sessions = 0, pages = 0, finished = 0, on_hold = 0,
             highlights = 0, bookmarks = 0, skipped = 0, errors = 0 }
         local worker = coroutine.create(function()
             backfillSidecars(self, job)
@@ -5552,9 +5573,9 @@ function SpineSync:confirmBackfill(kind, hash)
             self._backfill_step, self._sync_in_progress = nil, false
             if not ok then backfillError(job, err) end
             self.state:flush()
-            local text = kind == "history" and string.format(_("Accepted: %d sessions, %d pages, %d Finished."),
-                job.sessions, job.pages, job.finished) or string.format(_("Uploaded: %d highlights, %d bookmarks."),
-                job.highlights, job.bookmarks)
+            local text = kind == "history" and string.format(_("Accepted: %d sessions, %d pages, %d Finished, %d On hold."),
+                job.sessions, job.pages, job.finished, job.on_hold)
+                or string.format(_("Uploaded: %d highlights, %d bookmarks."), job.highlights, job.bookmarks)
             text = text .. string.format(_("\nSkipped books: %d. Errors: %d."), job.skipped, job.errors)
             if job.last_error then text = text .. "\n" .. job.last_error .. _("\nSee Book diagnostics and retry.") end
             UIManager:show(InfoMessage:new{ text = text })
@@ -5562,8 +5583,8 @@ function SpineSync:confirmBackfill(kind, hash)
         self._sync_in_progress, self._backfill_step = true, step
         UIManager:scheduleIn(0.05, step)
     end
-    local what = kind == "history" and _("all eligible reading sessions, page times and Finished dates, including old books")
-        or _("saved highlights, notes and bookmarks, including completed books (upload only, no deletions)")
+    local what = kind == "history" and _("all eligible reading sessions, page times, Finished and On hold dates, including old books")
+        or _("saved highlights, notes and bookmarks, including finished and held books (upload only, no deletions)")
     UIManager:show(ConfirmBox:new{
         text = string.format(_("Upload %s to %s at %s?\n%s\nKeep KOReader awake until the report appears."),
             what, self:getUsername(), self:getServerURL(), hash or _("All eligible books on this device")),
@@ -5580,17 +5601,20 @@ function SpineSync:showBookDiagnostics()
         local lines = { hash }
         if hash == active then
             lines[#lines+1] = getBasename(self.ui.document.file)
+            local mark = summaryKey(self.ui.doc_settings)
             if not self:ownsSidecar(self.ui.doc_settings, hash) then
                 lines[#lines+1] = _("Skipped: different or unknown owner")
-            elseif isFinished(self.ui.doc_settings) then
+            elseif mark == "finished" then
                 lines[#lines+1] = _("Finished locally; position sync blocked")
+            elseif mark == "on_hold" then
+                lines[#lines+1] = _("On hold locally; position sync blocked")
             elseif self._dirty_progress_by_doc[hash] or self:getProgressState(hash).dirty then
                 lines[#lines+1] = _("Position pending")
             end
         end
         if entry.time then lines[#lines+1] = os.date("%Y-%m-%d %H:%M", entry.time) end
         local failed = false
-        for _, k in ipairs({ "sessions", "pages", "Finished", "annotations" }) do
+        for _, k in ipairs({ "sessions", "pages", "Finished", "On hold", "annotations" }) do
             if entry[k] then
                 lines[#lines+1] = k .. ": " .. entry[k]
                 if entry[k]:match("^Error:") then failed = true end
@@ -5656,6 +5680,8 @@ function SpineSync:manualSync()
                     ))
                 elseif type(pull_res) == "table" and pull_res.reason == "finished" then
                     table.insert(lines, _("Marked Finished; position left unchanged."))
+                elseif type(pull_res) == "table" and pull_res.reason == "on_hold" then
+                    table.insert(lines, _("On hold; position left unchanged."))
                 elseif type(pull_res) == "table" and pull_res.prompted then
                     table.insert(lines, _("Remote progress available (confirm to jump)."))
                 else
@@ -5702,7 +5728,7 @@ function SpineSync:manualSync()
             local ok_pages, pages = self:pushRecentPages(true, 10)
             if not ok_pages then
                 had_error = true
-                table.insert(lines, _("Page / Finished sync failed: ") .. tostring(pages))
+                table.insert(lines, _("Page / book status sync failed: ") .. tostring(pages))
             elseif pages > 0 then
                 table.insert(lines, string.format(_("Uploaded %d page timer(s)."), pages))
             end
@@ -6197,7 +6223,7 @@ function SpineSync:onCloseDocument()
         self:persistPendingPageTurn(doc_hash)
         return
     end
-    rememberFinished(self, doc_hash)
+    rememberSummary(self, doc_hash)
     if self._sync_in_progress then
         self:persistPendingPageTurn(doc_hash)
         return
@@ -6209,7 +6235,7 @@ function SpineSync:onCloseDocument()
     end
 
     local now = os.time()
-    if doc_hash and not isFinished(self.ui.doc_settings) and not self._dirty_progress_by_doc[doc_hash]
+    if doc_hash and not summaryKey(self.ui.doc_settings) and not self._dirty_progress_by_doc[doc_hash]
         and (now - (self._last_sync_by_doc[doc_hash] or 0)) < CLOSE_SYNC_DEBOUNCE_SECONDS then
         self:persistPendingPageTurn(doc_hash)
         return

@@ -546,7 +546,7 @@ func (s *Server) handleReplaceBookEPUB(w http.ResponseWriter, r *http.Request) {
 
 type updateProgressRequest struct {
 	Percentage float64 `json:"percentage" validate:"gte=0,lte=1"`
-	Status     string  `json:"status" validate:"omitempty,oneof=unread reading finished"`
+	Status     string  `json:"status" validate:"omitempty,oneof=unread reading finished on_hold"`
 	Force      bool    `json:"force"`
 }
 
@@ -574,6 +574,10 @@ func (s *Server) handleUpdateBookProgress(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	if rp.HoldOnly {
+		writeJSON(w, http.StatusOK, rp)
+		return
+	}
 	if err := jobs.EnqueuePushHardcoverProgress(r.Context(), s.river, user.ID, bookID, rp.Percentage); err != nil {
 		s.log.Warn("enqueue push_hardcover_progress failed", "book_id", bookID, "user_id", user.ID, "error", err)
 	}
@@ -916,39 +920,8 @@ func (s *Server) handleListUnlinkedKOSync(w http.ResponseWriter, r *http.Request
 	}
 	rows.Close()
 
-	// Populate best case-insensitive title match suggestion when title_hint is present.
-	for i := range items {
-		hint := strings.TrimSpace(items[i].TitleHint)
-		if hint == "" {
-			continue
-		}
-		var (
-			sugID    uuid.UUID
-			sugTitle string
-		)
-		exactQ, exactArgs, qErr := bqb.New(
-			`SELECT id, title FROM books WHERE LOWER(title) = LOWER(?) LIMIT 1`,
-			hint,
-		).ToPgsql()
-		if qErr == nil {
-			if scanErr := s.pool.QueryRow(r.Context(), exactQ, exactArgs...).Scan(&sugID, &sugTitle); scanErr == nil {
-				idCopy := sugID
-				items[i].SuggestedBookID = &idCopy
-				items[i].SuggestedBookTitle = sugTitle
-				continue
-			}
-		}
-		fuzzyQ, fuzzyArgs, qErr := bqb.New(
-			`SELECT id, title FROM books WHERE title ILIKE ? ORDER BY LENGTH(title) ASC LIMIT 1`,
-			"%"+hint+"%",
-		).ToPgsql()
-		if qErr == nil {
-			if scanErr := s.pool.QueryRow(r.Context(), fuzzyQ, fuzzyArgs...).Scan(&sugID, &sugTitle); scanErr == nil {
-				idCopy := sugID
-				items[i].SuggestedBookID = &idCopy
-				items[i].SuggestedBookTitle = sugTitle
-			}
-		}
+	if err := s.suggestUnlinkedBooks(r.Context(), items); err != nil {
+		s.log.Warn("skip unlinked book suggestions", "error", err)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
@@ -976,17 +949,6 @@ func (s *Server) handleLinkUnlinkedKOSync(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	book, err := s.library.GetBook(r.Context(), bookID)
-	if err != nil {
-		if errors.Is(err, library.ErrBookNotFound) {
-			writeError(w, http.StatusNotFound, "book not found")
-			return
-		}
-		s.log.Error("load book for kosync link", "book_id", bookID, "error", err)
-		writeError(w, http.StatusInternalServerError, "failed to load book")
-		return
-	}
-
 	tx, err := s.pool.Begin(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to start transaction")
@@ -998,13 +960,30 @@ func (s *Server) handleLinkUnlinkedKOSync(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusInternalServerError, "failed to lock document hash")
 		return
 	}
-	if err := library.LockSyncBook(r.Context(), tx, book.ID); err != nil {
+	if err := library.LockSyncBook(r.Context(), tx, bookID); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to lock book")
 		return
 	}
 
+	// Read the current edition under the same lock as EPUB replacement.
+	var book model.Book
+	var path string
+	err = tx.QueryRow(r.Context(), `SELECT b.id, b.title, b.authors_text, b.metadata_rev, COALESCE(f.file_path, '')
+		FROM books b LEFT JOIN book_files f ON f.book_id=b.id AND f.variant='standard'
+		WHERE b.id=$1`, bookID).Scan(&book.ID, &book.Title, &book.AuthorsText, &book.MetadataRev, &path)
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "book not found")
+		return
+	}
+	if err != nil {
+		s.log.Error("load book for kosync link", "book_id", bookID, "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to load book")
+		return
+	}
+
 	selQ, selArgs, err := bqb.New(
-		`SELECT percentage, progress_locator, device, device_id, position_json, updated_at, document_hash
+		`SELECT percentage, progress_locator, device, device_id, position_json, updated_at, document_hash,
+		        title_hint, authors_hint
 		 FROM unlinked_kosync_progress
 		 WHERE user_id = ? AND LOWER(document_hash) = LOWER(?)
 		 ORDER BY updated_at DESC LIMIT 1 FOR UPDATE`,
@@ -1025,6 +1004,8 @@ func (s *Server) handleLinkUnlinkedKOSync(w http.ResponseWriter, r *http.Request
 		&unlinkedPosJSON,
 		&unlinked.UpdatedAt,
 		&hash,
+		&unlinked.TitleHint,
+		&unlinked.AuthorsHint,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -1055,9 +1036,12 @@ func (s *Server) handleLinkUnlinkedKOSync(w http.ResponseWriter, r *http.Request
 
 	// ON CONFLICT can wait for another transaction. Verify ownership in a
 	// fresh snapshot, including legacy hashes stored with different casing.
-	var ownsHash bool
-	err = tx.QueryRow(r.Context(), `SELECT COALESCE(bool_and(book_id = $1), false)
-		FROM book_hashes WHERE LOWER(kosync_hash) = LOWER($2)`, book.ID, hash).Scan(&ownsHash)
+	// Revision zero denotes raw uploads and manual aliases, not a known old revision.
+	var ownsHash, differentRevision bool
+	err = tx.QueryRow(r.Context(), `SELECT COALESCE(bool_and(book_id = $1), false),
+		COALESCE(bool_or(metadata_rev > 0 AND metadata_rev <> $3), false)
+		FROM book_hashes WHERE LOWER(kosync_hash) = LOWER($2)`,
+		book.ID, hash, book.MetadataRev).Scan(&ownsHash, &differentRevision)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to verify document hash")
 		return
@@ -1090,6 +1074,11 @@ func (s *Server) handleLinkUnlinkedKOSync(w http.ResponseWriter, r *http.Request
 	}
 
 	if shouldMigrate {
+		// An explicit link chooses the book, not necessarily a compatible layout.
+		if differentRevision || unlinked.positionConflicts(&book, path, unlinkedPosJSON) {
+			unlinked.ProgressLocator = ""
+			unlinkedPosJSON = nil
+		}
 		status := model.ProgressStatusUnread
 		var startedAt, finishedAt *time.Time
 		switch {

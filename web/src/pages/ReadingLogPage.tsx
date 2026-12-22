@@ -35,7 +35,7 @@ export function ReadingLogPage() {
             Reading Log
           </h1>
           <p className="text-sm text-fg-muted">
-            Reading time, page visits and finished books.
+            Reading time, pages and finished books.
           </p>
         </div>
 

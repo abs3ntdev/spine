@@ -33,7 +33,7 @@ import { BookCover } from '../components/BookCover'
 import { BookPageStats } from '../components/BookPageStats'
 import { CoverPickerModal } from '../components/CoverPickerModal'
 import { EditBookModal } from '../components/EditBookModal'
-import { api } from '../lib/api'
+import { api, ApiError } from '../lib/api'
 import { forgetBooks, invalidateBooks } from '../lib/bookCache'
 import {
   coverUrl,
@@ -47,9 +47,10 @@ import {
   formatRelativeTime,
   formatSeriesIndex,
   normalizePercent,
+  STATUS_OPTIONS,
 } from '../lib/format'
 import { memberships, seriesUrl } from '../lib/series'
-import type { Annotation, Bookmark, ProgressStatus, ReplaceEPUBResponse } from '../lib/types'
+import type { Annotation, AnnotationEdit, Bookmark, ProgressStatus, ReplaceEPUBResponse } from '../lib/types'
 
 type SyncTab = 'highlights' | 'bookmarks' | 'sessions' | 'history'
 const SESSION_BATCH_SIZE = 25
@@ -167,8 +168,8 @@ function BookDetailView({ id }: { id: string }) {
   const [statusBanner, setStatusBanner] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
 
-  // Inline annotation editing state
-  const [editingAnnId, setEditingAnnId] = useState<string | null>(null)
+  // Keep the original revision and values independent of background refetches.
+  const [editingAnn, setEditingAnn] = useState<Annotation | null>(null)
   const [editAnnNote, setEditAnnNote] = useState('')
   const [editAnnColor, setEditAnnColor] = useState('yellow')
 
@@ -209,7 +210,7 @@ function BookDetailView({ id }: { id: string }) {
   })
 
   const progressMutation = useMutation({
-    mutationFn: (payload: { percentage: number; status?: string; force?: boolean }) =>
+    mutationFn: (payload: { percentage: number; status?: ProgressStatus; force?: boolean }) =>
       api.updateProgress(id, payload),
     onSuccess: () => {
       invalidateBooks(qc, id)
@@ -273,13 +274,18 @@ function BookDetailView({ id }: { id: string }) {
   })
 
   const updateAnnotationMutation = useMutation({
-    mutationFn: ({ annId, note, color }: { annId: string; note: string; color: string }) =>
-      api.updateBookAnnotation(id, annId, { note, color }),
+    mutationFn: ({ annId, ...patch }: AnnotationEdit & { annId: string }) =>
+      api.updateBookAnnotation(id, annId, patch),
     onSuccess: () => {
-      setEditingAnnId(null)
+      setEditingAnn(null)
       void qc.invalidateQueries({ queryKey: ['book', id, 'annotations'] })
     },
+    onError: (error) => {
+      if (error instanceof ApiError && error.status === 409) void annotationsQuery.refetch()
+    },
   })
+  const saveError = updateAnnotationMutation.error
+  const conflict = saveError instanceof ApiError && saveError.status === 409
 
   const deleteAnnotationMutation = useMutation({
     mutationFn: (annId: string) => api.deleteBookAnnotation(id, annId),
@@ -330,13 +336,20 @@ function BookDetailView({ id }: { id: string }) {
   const lockedSet = new Set(lockedFields)
   const progress = detail.reading_progress
   const pct = normalizePercent(progress?.percentage)
-  const currentStatus = (progress?.status || 'unread') as ProgressStatus
+  const currentStatus = progress?.status || 'unread'
   const standardFile = findVariantFile(files, 'standard')
   const piccoFile = findVariantFile(files, 'picco')
   const shelves = shelvesQuery.data ?? []
   const events = eventsQuery.data ?? []
   const recentSyncEvents = syncHistoryQuery.data ?? []
   const annotations = annotationsQuery.data ?? []
+  // Keep even a remotely deleted highlight available to copy the draft from.
+  const missingEdit = editingAnn && !annotations.some((ann) => ann.id === editingAnn.id)
+  const visibleAnnotations = missingEdit ? [editingAnn, ...annotations] : annotations
+  const noteChanged = editAnnNote !== (editingAnn?.note ?? '')
+  const colorChanged = editAnnColor !== (editingAnn?.color || 'yellow')
+  const canSave =
+    !updateAnnotationMutation.isPending && !conflict && !missingEdit && (noteChanged || colorChanged)
   const bookmarks = bookmarksQuery.data ?? []
   const sessions = sessionsQuery.data?.sessions ?? []
   const sessionsSummary = sessionsQuery.data?.summary ?? { total_seconds: 0, session_count: 0 }
@@ -346,6 +359,9 @@ function BookDetailView({ id }: { id: string }) {
       progressMutation.mutate({ percentage: 1, status: 'finished', force: true })
     } else if (status === 'unread') {
       progressMutation.mutate({ percentage: 0, status: 'unread', force: true })
+    } else if (status === 'on_hold' || currentStatus === 'on_hold') {
+      // Holding and resuming preserve the reader's position, even at 0% or 100%.
+      progressMutation.mutate({ percentage: pct / 100, status, force: true })
     } else {
       progressMutation.mutate({
         percentage: pct > 0 && pct < 100 ? pct / 100 : 0.05,
@@ -407,10 +423,11 @@ function BookDetailView({ id }: { id: string }) {
     window.setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
 
-  const startEditAnnotation = (ann: Annotation) => {
-    setEditingAnnId(ann.id)
-    setEditAnnNote(ann.note ?? '')
-    setEditAnnColor(ann.color || 'yellow')
+  const startEditAnnotation = (ann: Annotation, keepChanges = false) => {
+    updateAnnotationMutation.reset()
+    setEditingAnn(ann)
+    if (!keepChanges || !noteChanged) setEditAnnNote(ann.note ?? '')
+    if (!keepChanges || !colorChanged) setEditAnnColor(ann.color || 'yellow')
   }
 
   return (
@@ -792,46 +809,51 @@ function BookDetailView({ id }: { id: string }) {
             )}
 
             <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-              <div className="inline-flex rounded-lg border border-border bg-surface-sunken p-0.5">
-                {(['unread', 'reading', 'finished'] as const).map((st) => (
+              <div className="inline-flex flex-wrap rounded-lg border border-border bg-surface-sunken p-0.5">
+                {STATUS_OPTIONS.map(({ value: st, label }) => (
                   <button
                     key={st}
                     type="button"
+                    aria-pressed={currentStatus === st}
                     disabled={progressMutation.isPending}
                     onClick={() => handleStatusChange(st)}
-                    className={`rounded-md px-3 py-1 text-xs font-medium capitalize transition-colors cursor-pointer ${
+                    className={`rounded-md px-3 py-1 text-xs font-medium transition-colors cursor-pointer ${
                       currentStatus === st
                         ? 'bg-surface-raised text-fg shadow-xs ring-1 ring-border'
                         : 'text-fg-muted hover:text-fg'
                     }`}
                   >
-                    {st}
+                    {label}
                   </button>
                 ))}
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                <div className="flex items-center gap-1">
-                  <input
-                    type="number"
-                    min={0}
-                    max={100}
-                    step={1}
-                    value={customPct}
-                    onChange={(e) => setCustomPct(e.target.value)}
-                    placeholder={`${Math.round(pct)}%`}
-                    aria-label="Set percentage"
-                    className="w-16 rounded-lg border border-border bg-surface px-2 py-1.5 font-mono text-xs text-fg focus:border-border-strong focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    disabled={!customPct || progressMutation.isPending}
-                    onClick={handleCustomPctSubmit}
-                    className="rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs font-medium text-fg hover:bg-fill-hover disabled:opacity-40 cursor-pointer"
-                  >
-                    Set %
-                  </button>
-                </div>
+                {currentStatus === 'on_hold' ? (
+                  <span className="text-xs text-fg-muted">Select Reading to resume at your saved position.</span>
+                ) : (
+                  <div className="flex items-center gap-1">
+                    <input
+                      type="number"
+                      min={0}
+                      max={100}
+                      step={1}
+                      value={customPct}
+                      onChange={(e) => setCustomPct(e.target.value)}
+                      placeholder={`${Math.round(pct)}%`}
+                      aria-label="Set percentage"
+                      className="w-16 rounded-lg border border-border bg-surface px-2 py-1.5 font-mono text-xs text-fg focus:border-border-strong focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={!customPct || progressMutation.isPending}
+                      onClick={handleCustomPctSubmit}
+                      className="rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs font-medium text-fg hover:bg-fill-hover disabled:opacity-40 cursor-pointer"
+                    >
+                      Set %
+                    </button>
+                  </div>
+                )}
 
                 <button
                   type="button"
@@ -1071,9 +1093,9 @@ function BookDetailView({ id }: { id: string }) {
         {/* HIGHLIGHTS TAB */}
         {activeTab === 'highlights' && (
           <div className="space-y-3">
-            {(updateAnnotationMutation.isError || deleteAnnotationMutation.isError) && (
+            {deleteAnnotationMutation.isError && (
               <p className="rounded-lg border border-danger-border bg-danger-soft px-3.5 py-2 text-xs text-danger-fg">
-                {updateAnnotationMutation.error?.message || deleteAnnotationMutation.error?.message}
+                {deleteAnnotationMutation.error.message}
               </p>
             )}
 
@@ -1082,19 +1104,19 @@ function BookDetailView({ id }: { id: string }) {
                 <Loader2 className="h-4 w-4 animate-spin" />
                 Loading highlights...
               </div>
-            ) : annotationsQuery.isError ? (
+            ) : annotationsQuery.isError && !editingAnn ? (
               <div className="rounded-xl border border-danger-border bg-danger-soft px-4 py-3 text-sm text-danger-fg">
                 Could not load highlights: {annotationsQuery.error.message}
               </div>
-            ) : annotations.length === 0 ? (
+            ) : visibleAnnotations.length === 0 ? (
               <div className="rounded-xl border border-border bg-surface-raised px-5 py-8 text-center text-sm text-fg-muted">
                 No highlights or notes synced for this volume yet.
               </div>
             ) : (
               <div className="space-y-3">
-                {annotations.map((ann) => {
+                {visibleAnnotations.map((ann) => {
                   const cm = colorMeta(ann.color)
-                  const isEditing = editingAnnId === ann.id
+                  const isEditing = editingAnn?.id === ann.id
                   const deleting =
                     deleteAnnotationMutation.isPending &&
                     deleteAnnotationMutation.variables === ann.id
@@ -1129,7 +1151,7 @@ function BookDetailView({ id }: { id: string }) {
                         </div>
 
                         <div className="flex items-center gap-1">
-                          {!isEditing && (
+                          {!editingAnn && !deleting && (
                             <button
                               type="button"
                               onClick={() => startEditAnnotation(ann)}
@@ -1141,7 +1163,7 @@ function BookDetailView({ id }: { id: string }) {
                           )}
                           <button
                             type="button"
-                            disabled={deleting}
+                            disabled={deleting || isEditing}
                             onClick={() => deleteAnnotationMutation.mutate(ann.id)}
                             aria-label="Delete highlight"
                             className="rounded-md p-1.5 text-fg-subtle hover:bg-danger-soft hover:text-danger-fg disabled:opacity-40 transition-colors cursor-pointer"
@@ -1165,14 +1187,51 @@ function BookDetailView({ id }: { id: string }) {
                         <form
                           onSubmit={(e) => {
                             e.preventDefault()
+                            if (!canSave) return
                             updateAnnotationMutation.mutate({
-                              annId: ann.id,
-                              note: editAnnNote,
-                              color: editAnnColor,
+                              annId: editingAnn.id,
+                              revision: editingAnn.revision,
+                              note: noteChanged ? editAnnNote : undefined,
+                              color: colorChanged ? editAnnColor : undefined,
                             })
                           }}
                           className="rounded-lg border border-border bg-surface-sunken p-3 space-y-3"
                         >
+                          {missingEdit ? (
+                            <p role="alert" className="text-xs text-warning-fg">
+                              This highlight is no longer available. Copy your draft before closing.
+                            </p>
+                          ) : conflict ? (
+                            <div role="alert" className="space-y-2 rounded-lg border border-warning-border bg-warning-soft p-3 text-xs text-warning-fg">
+                              <p>This highlight changed elsewhere. Your draft below hasn’t been saved.</p>
+                              {ann.revision !== editingAnn.revision ? (
+                                <>
+                                  <p>Compare your draft with the saved note and color ({cm.label}):</p>
+                                  <p className="max-h-40 overflow-auto whitespace-pre-wrap break-words">
+                                    {ann.note || 'No note'}
+                                  </p>
+                                  <button
+                                    type="button"
+                                    className="cursor-pointer font-medium underline"
+                                    onClick={() => startEditAnnotation(ann, true)}
+                                  >
+                                    Keep my changes and edit the latest version
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="cursor-pointer underline"
+                                  disabled={annotationsQuery.isFetching}
+                                  onClick={() => void annotationsQuery.refetch()}
+                                >
+                                  {annotationsQuery.isFetching ? 'Loading latest version…' : 'Reload latest version to compare'}
+                                </button>
+                              )}
+                            </div>
+                          ) : saveError && (
+                            <p role="alert" className="text-xs text-danger-fg">{saveError.message}</p>
+                          )}
                           <div className="flex flex-wrap items-center gap-2">
                             <span className="text-xs font-medium text-fg-muted">Color</span>
                             <div className="flex items-center gap-1.5">
@@ -1182,6 +1241,7 @@ function BookDetailView({ id }: { id: string }) {
                                   <button
                                     key={c.key}
                                     type="button"
+                                    disabled={updateAnnotationMutation.isPending}
                                     onClick={() => setEditAnnColor(c.key)}
                                     title={c.label}
                                     aria-label={`Color ${c.label}`}
@@ -1208,6 +1268,7 @@ function BookDetailView({ id }: { id: string }) {
                               id={`ann-note-${ann.id}`}
                               rows={2}
                               value={editAnnNote}
+                              readOnly={updateAnnotationMutation.isPending}
                               onChange={(e) => setEditAnnNote(e.target.value)}
                               placeholder="Add a personal margin note..."
                               className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-xs text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
@@ -1217,14 +1278,15 @@ function BookDetailView({ id }: { id: string }) {
                           <div className="flex items-center justify-end gap-2">
                             <button
                               type="button"
-                              onClick={() => setEditingAnnId(null)}
+                              disabled={updateAnnotationMutation.isPending}
+                              onClick={() => setEditingAnn(null)}
                               className="rounded-md px-2.5 py-1 text-xs text-fg-muted hover:text-fg cursor-pointer"
                             >
-                              Cancel
+                              {conflict || missingEdit ? 'Discard draft' : 'Cancel'}
                             </button>
                             <button
                               type="submit"
-                              disabled={updateAnnotationMutation.isPending}
+                              disabled={!canSave}
                               className="inline-flex items-center gap-1 rounded-md bg-primary px-3 py-1 text-xs font-medium text-primary-fg hover:bg-primary-hover disabled:opacity-50 cursor-pointer"
                             >
                               {updateAnnotationMutation.isPending ? (
@@ -1239,7 +1301,7 @@ function BookDetailView({ id }: { id: string }) {
                       ) : (
                         ann.note &&
                         ann.note.trim() && (
-                          <p className="rounded-lg bg-surface-sunken px-3 py-2 text-xs text-fg-muted leading-relaxed whitespace-pre-line">
+                          <p className="rounded-lg bg-surface-sunken px-3 py-2 text-xs text-fg-muted leading-relaxed whitespace-pre-line break-words">
                             {ann.note}
                           </p>
                         )

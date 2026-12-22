@@ -37,6 +37,7 @@ import {
   formatRelativeTime,
   formatSeriesIndex,
   normalizePercent,
+  STATUS_OPTIONS,
 } from '../lib/format'
 import { displaySeries, seriesUrl } from '../lib/series'
 import type { BookDetail, BulkBooksRequest, ProgressStatus, Shelf, User } from '../lib/types'
@@ -45,13 +46,14 @@ interface LibraryPageProps {
   user: User
 }
 
-type SegmentTab = 'all' | 'reading' | 'unread' | 'finished' | 'unmatched'
+type SegmentTab = 'all' | ProgressStatus | 'unmatched'
 
 const PAGE_SIZE = 48
 
 const SEGMENT_TABS: { value: SegmentTab; label: string }[] = [
   { value: 'all', label: 'All' },
   { value: 'reading', label: 'Reading' },
+  { value: 'on_hold', label: 'On hold' },
   { value: 'unread', label: 'Unread' },
   { value: 'finished', label: 'Finished' },
   { value: 'unmatched', label: 'Unmatched' },
@@ -65,12 +67,6 @@ const SORT_OPTIONS = [
   { value: 'series', label: 'Series order' },
 ] as const
 
-const STATUS_OPTIONS: { value: ProgressStatus; label: string }[] = [
-  { value: 'unread', label: 'Unread' },
-  { value: 'reading', label: 'Reading' },
-  { value: 'finished', label: 'Finished' },
-]
-
 export function LibraryPage({ user }: LibraryPageProps) {
   const navigate = useNavigate()
   const qc = useQueryClient()
@@ -78,18 +74,14 @@ export function LibraryPage({ user }: LibraryPageProps) {
 
   const shelfId = searchParams.get('shelf_id') ?? searchParams.get('shelf') ?? ''
   const seriesFilter = searchParams.get('series') ?? ''
-  const statusFilter = searchParams.get('status') ?? ''
+  const statusFilter = STATUS_OPTIONS.find((opt) => opt.value === searchParams.get('status'))?.value
   const unmatchedFilter = searchParams.get('unmatched') === 'true'
   const sort = searchParams.get('sort') ?? (seriesFilter ? 'series' : '')
   const urlQuery = searchParams.get('q') ?? ''
   const rawPage = Number.parseInt(searchParams.get('page') ?? '1', 10)
   const page = Number.isFinite(rawPage) && rawPage >= 1 ? rawPage : 1
 
-  const activeSegment: SegmentTab = unmatchedFilter
-    ? 'unmatched'
-    : statusFilter === 'reading' || statusFilter === 'unread' || statusFilter === 'finished'
-      ? statusFilter
-      : 'all'
+  const activeSegment: SegmentTab = unmatchedFilter ? 'unmatched' : statusFilter ?? 'all'
 
   const [searchInput, setSearchInput] = useState(urlQuery)
   const [viewMode, setViewMode] = useState<'grid' | 'list'>(() => {
@@ -267,7 +259,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
         q: urlQuery || undefined,
         shelf_id: shelfId || undefined,
         series: seriesFilter || undefined,
-        status: statusFilter || undefined,
+        status: statusFilter,
         unmatched: unmatchedFilter || undefined,
         sort,
         limit: PAGE_SIZE,
@@ -1252,6 +1244,7 @@ function BookGridCard({
   const pct = normalizePercent(progress?.percentage)
   const isFinished = progress?.status === 'finished'
   const isReading = progress?.status === 'reading'
+  const isHeld = progress?.status === 'on_hold'
 
   return (
     <article
@@ -1394,8 +1387,9 @@ function BookGridCard({
           </Link>
         )}
         <p className="text-xs text-fg-muted truncate">{formatAuthors(book)}</p>
-        {(isReading || isFinished) && (
+        {(isReading || isHeld || isFinished) && (
           <p className="pt-0.5 font-mono text-[11px] text-fg-subtle tabular-nums">
+            {isHeld && 'On hold · '}
             {isFinished ? 'Finished' : formatPercent(progress?.percentage)}
             {progress?.device ? ` · ${progress.device}` : ''}
           </p>
@@ -1493,6 +1487,7 @@ function BookListRow({
             </Link>
           )}
           <SeriesLabel book={book} filter={seriesFilter} selectMode={selectMode} />
+          {progress?.status === 'on_hold' && <span className="text-xs text-fg-muted">On hold</span>}
         </div>
         <p className="text-xs text-fg-muted truncate">
           {formatAuthors(book)}

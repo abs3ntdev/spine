@@ -87,16 +87,21 @@ func (h *Handler) MountRoot(r chi.Router) {
 func (h *Handler) MountAPIV1(r chi.Router) {
 	r.Group(func(r chi.Router) {
 		r.Use(h.requireKOSyncAuth)
+		r.Get("/progress", h.handleCompanionProgress)
+		r.Get("/clippings", h.handleCompanionClippings)
+		r.Put("/documents/{document}/rating", h.handleCompanionRating)
 		r.Put("/progress/batch", h.handlePutProgressBatch)
 		r.Get("/progress/changes", h.handleGetProgressChanges)
 		r.Get("/clippings/{document}", h.handleGetClippings)
 		r.Put("/clippings/{document}", h.handlePutClippings)
+		r.Patch("/clippings/{document}/{id}", h.handlePatchClipping)
 		r.Get("/bookmarks/{document}", h.handleGetBookmarks)
 		r.Put("/bookmarks/{document}", h.handlePutBookmarks)
 		r.Put("/stats/sessions", h.handlePutSessions)
 		r.Post("/stats/koreader", h.handleKOReaderStats)
 		r.Post("/stats/koreader/pages", h.handlePageStats)
 		h.mountCounters(r)
+		h.mountCompanionStats(r)
 
 		r.Post("/koreader/sync/batch", h.handleKOReaderSyncBatch)
 		r.Post("/koreader/sync/{document}", h.handleKOReaderSync)
@@ -459,11 +464,19 @@ func applyBookProgress(
 	posJSON []byte,
 ) (ProgressDecision, error) {
 	q, args, err := bqb.New(
-		`SELECT percentage, progress_locator, true_percentage, spine_index, char_offset, status, started_at, finished_at, updated_at
-		 FROM reading_progress
+		`SELECT percentage, progress_locator, true_percentage, spine_index, char_offset, status, started_at, finished_at, updated_at,
+		        GREATEST(progress_barrier_at, CASE WHEN status='on_hold' THEN koreader_held_until - interval '24 hours' END,
+		            (SELECT max(created_at) FROM progress_events e WHERE e.user_id=rp.user_id AND e.book_id=rp.book_id
+		             AND accepted AND document_hash='manual')),
+		        device_id IN ('web','hardcover','koreader-history') AND progress_locator='',
+		        device_id <> '' AND device_id <> ?,
+		        EXISTS (SELECT FROM book_hashes h JOIN books b ON b.id=h.book_id
+		                WHERE lower(h.kosync_hash)=lower(?) AND (h.book_id<>rp.book_id
+		                    OR (h.metadata_rev>0 AND h.metadata_rev<>b.metadata_rev)))
+		 FROM reading_progress rp
 		 WHERE user_id = ? AND book_id = ?
 		 FOR UPDATE`,
-		userID, bookID,
+		req.DeviceID, req.Document, userID, bookID,
 	).ToPgsql()
 	if err != nil {
 		return ProgressDecision{}, err
@@ -473,7 +486,8 @@ func applyBookProgress(
 	var ex ExistingProgress
 	err = tx.QueryRow(ctx, q, args...).Scan(
 		&ex.Percentage, &ex.ProgressLocator, &ex.TruePercentage, &ex.SpineIndex, &ex.CharOffset,
-		&ex.Status, &ex.StartedAt, &ex.FinishedAt, &ex.UpdatedAt,
+		&ex.Status, &ex.StartedAt, &ex.FinishedAt, &ex.UpdatedAt, &ex.BarrierAt, &ex.SyntheticFinish,
+		&ex.DifferentDevice, &ex.ConflictingHash,
 	)
 	if err == nil {
 		existing = &ex
@@ -535,7 +549,8 @@ func applyBookProgress(
 			     device = EXCLUDED.device,
 			     device_id = EXCLUDED.device_id,
 			     status = EXCLUDED.status,
-			     started_at = COALESCE(reading_progress.started_at, EXCLUDED.started_at),
+			     started_at = EXCLUDED.started_at,
+			     progress_barrier_at = CASE WHEN ? THEN EXCLUDED.updated_at ELSE reading_progress.progress_barrier_at END,
 			     finished_at = EXCLUDED.finished_at,
 			     updated_at = EXCLUDED.updated_at,
 			     position_json = EXCLUDED.position_json,
@@ -547,6 +562,7 @@ func applyBookProgress(
 			userID, bookID, decision.Percentage, req.Progress, req.Device, req.DeviceID,
 			decision.Status, decision.StartedAt, decision.FinishedAt, decision.Timestamp,
 			nullablePosJSON, spineIndex, charOffset, truePct, chapterTitle, contextSnippet,
+			decision.NewBarrier,
 		).ToPgsql()
 		if err != nil {
 			return ProgressDecision{}, err

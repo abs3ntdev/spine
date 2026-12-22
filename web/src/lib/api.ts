@@ -3,6 +3,7 @@ import type {
   AdminHealthResponse,
   AdminJobsResponse,
   Annotation,
+  AnnotationEdit,
   AuthStatusResponse,
   BookDetail,
   Bookmark,
@@ -19,6 +20,7 @@ import type {
   MissingSeriesBook,
   MissingSeriesResponse,
   ProgressEvent,
+  ProgressStatus,
   ProwlarrRelease,
   ReadingLog,
   ReadingProgress,
@@ -340,7 +342,7 @@ export const api = {
 
   updateProgress: (
     bookId: string,
-    body: { percentage: number; status?: string; force?: boolean },
+    body: { percentage: number; status?: ProgressStatus; force?: boolean },
   ) =>
     request<ReadingProgress>(`/api/v1/books/${encodeURIComponent(bookId)}/progress`, {
       method: 'POST',
@@ -357,7 +359,7 @@ export const api = {
       `/api/v1/books/${encodeURIComponent(bookId)}/annotations`,
     ).then((res) => (Array.isArray(res) ? res : (res.annotations ?? []))),
 
-  updateBookAnnotation: (bookId: string, annId: string, body: { note?: string; color?: string }) =>
+  updateBookAnnotation: (bookId: string, annId: string, body: AnnotationEdit) =>
     request<Annotation>(
       `/api/v1/books/${encodeURIComponent(bookId)}/annotations/${encodeURIComponent(annId)}`,
       {

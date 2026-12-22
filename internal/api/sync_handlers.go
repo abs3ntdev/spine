@@ -67,11 +67,6 @@ func (s *Server) handleListBookAnnotations(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, map[string]any{"annotations": anns})
 }
 
-type updateAnnotationRequest struct {
-	Note  *string `json:"note"`
-	Color *string `json:"color"`
-}
-
 func (s *Server) handleUpdateBookAnnotation(w http.ResponseWriter, r *http.Request) {
 	user := auth.UserFromContext(r.Context())
 	bookID, err := uuid.Parse(chi.URLParam(r, "id"))
@@ -85,7 +80,7 @@ func (s *Server) handleUpdateBookAnnotation(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	var req updateAnnotationRequest
+	var req library.AnnotationEdit
 	if !s.decodeAndValidate(w, r, &req) {
 		return
 	}
@@ -94,8 +89,18 @@ func (s *Server) handleUpdateBookAnnotation(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	updated, err := s.library.UpdateBookAnnotation(r.Context(), user.ID, bookID, annID, req.Note, req.Color)
+	updated, err := s.library.UpdateBookAnnotation(
+		r.Context(),
+		user.ID,
+		bookID,
+		annID,
+		req,
+	)
 	if err != nil {
+		if errors.Is(err, library.ErrAnnotationConflict) {
+			writeError(w, http.StatusConflict, "annotation changed; reload and try again")
+			return
+		}
 		if errors.Is(err, library.ErrAnnotationNotFound) {
 			writeError(w, http.StatusNotFound, "annotation not found")
 			return

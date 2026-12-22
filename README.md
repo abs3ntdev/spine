@@ -126,27 +126,29 @@ Compatible clients can resume interrupted EPUB downloads from OPDS, the KOReader
 2. Enable **Sync Clippings**. Open a book and select **Sync Progress** in the reader menu. On supported firmware this also syncs bookmarks and uploads reading sessions. Rich positions are sent when available.
 3. Under **Settings → Connectivity → OPDS**, add `https://books.example.com/opds/t/<your-token>/picco`. Where available, choose **Filename format → Server Filename** to keep Spine’s Picco aliases (up to 100 bytes before `.epub`). Picco book lists show up to 10 books per page. Use the next/previous arrows to browse.
 
+The CrossPoint mobile companion can use the same server URL and sync credentials for progress and clipping lists, note edits, ratings, reading stats, annual goals and session export. This is not a full replacement for CrossPoint Sync’s external connectors. If another device has edited a note, reload the current revision before saving again.
+
 #### KOReader
 
-- **Bundled [Spine Sync 0.5.1](koplugin/spine.koplugin/README.md)** syncs progress, highlights, bookmarks and reading sessions. Download `spine.koplugin.zip` from **Devices & sync**, unzip it into `koreader/plugins/` and restart KOReader. In **Tools → Spine Sync**, use **Configure Spine account** if needed (server `https://books.example.com`, without `/kosync`), then **Test connection**. The plugin registers the bundled OPDS URL as **Spine**. Use **Add/update Spine OPDS catalog** to refresh it and **Check for plugin update** for over-the-air (OTA) updates from your Spine server.
+- **Bundled [Spine Sync 0.5.2](koplugin/spine.koplugin/README.md)** syncs progress, highlights, bookmarks and reading sessions. Download `spine.koplugin.zip` from **Devices & sync**, unzip it into `koreader/plugins/` and restart KOReader. In **Tools → Spine Sync**, use **Configure Spine account** if needed (server `https://books.example.com`, without `/kosync`), then **Test connection**. The plugin registers the bundled OPDS URL as **Spine**. Use **Add/update Spine OPDS catalog** to refresh it and **Check for plugin update** for over-the-air (OTA) updates from your Spine server.
 - **Native progress sync** needs no extra plugin. Set **Tools → Progress sync → Custom sync server** to `https://books.example.com/kosync`, log in and choose **Binary** matching. Add `https://books.example.com/opds/t/<your-token>` manually in OPDS.
 - **Optional CrossPoint companion for KOReader** is separate from Spine Sync. It can upload clippings, bookmarks, page history and explicit Finished marks to Spine. Highlights without location data are stored as text only.
 
 To avoid double reporting, turn off native progress sync when using Spine Sync and don’t upload the same reading sessions through both plugins.
 
-**Upgrading to Spine Sync 0.5.1:** Update the server first, then the plugin. With auto-sync enabled, mark a book Finished and close it even when offline. The plugin retries on reconnect or resume. If a bulk upload stops with HTTP 401 or 403, check your credentials and permissions, run **Test connection**, then retry manually.
+**Upgrading to Spine Sync 0.5.2:** Update the server first, then the plugin. With auto-sync enabled, mark a book Finished or On hold and close it even when offline. The plugin pauses position sync for either status. To resume, set the book back to Reading in KOReader. The plugin retries on reconnect or resume. If a bulk upload stops with HTTP 401 or 403, check your credentials and permissions, run **Test connection**, then retry manually.
 
-Enable KOReader’s reading statistics to collect page times. In **Tools → Spine Sync**, choose **Upload full reading history** for older sessions, page times and Finished marks, or **Upload saved highlights and bookmarks** for existing annotations. Review the destination account before confirming. Use **Book diagnostics and retry** to check individual books. A confirmed history upload can also mark linked books as Read on Hardcover when your account is connected. KOReader supplies the last summary edit date, which can change when you rate or review a book.
+Enable KOReader’s reading statistics to collect page times. In **Tools → Spine Sync**, choose **Upload full reading history** for older sessions, page times and explicit Finished or On hold marks, or **Upload saved highlights and bookmarks** for existing annotations. Review the destination account before confirming. Use **Book diagnostics and retry** to check individual books. A confirmed history upload can also mark linked books as Read on Hardcover when your account is connected. KOReader supplies the last summary edit date, which can change when you rate or review a book.
 
 #### Reading Log
 
 Select a date in **Reading Log** to compare daily, weekly, monthly and yearly totals. Check streaks, personal records and reading time by device. **Currently reading** estimates time left once you’re past 5% and have at least five minutes of recorded sessions or page timers for that book.
 
-Open a book’s **Sessions** tab in Spine to see timed page visits by day, pages per hour and seconds per page. Visits include rereads. Page timers are not added to the session total.
+Open a book’s **Sessions** tab in Spine to see timed page visits by day, pages per hour and seconds per page. Visits include rereads. Page timers are not added to the session total. When there are no timed visits for a book that day, the Reading Log can estimate pages from CrossPoint session progress and the book’s print page count. Overlapping advances count once.
 
 #### Device dashboard
 
-Open **Settings → Devices & sync → Your readers** and select **Refresh activity** to check last contact, successful syncs, accepted positions and recent rejections. Spine Sync 0.5.1 sends its device ID. Spine groups requests without an ID by client, so one entry can represent several readers.
+Open **Settings → Devices & sync → Your readers** and select **Refresh activity** to check last contact, successful syncs, accepted positions and recent rejections. Spine Sync 0.5.2 sends its device ID. Spine groups requests without an ID by client, so one entry can represent several readers.
 
 Expand **Recent EPUB downloads** to check HTTP status, byte ranges and preparation time for OPDS and KOReader transfers. Bytes and speeds measure server writes, possibly to a proxy, not delivery to your reader. Spine retains up to 32 recent device or client entries and 50 recent transfer records per account. The dashboard shows the latest 20 transfers.
 

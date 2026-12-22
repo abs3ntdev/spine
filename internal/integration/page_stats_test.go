@@ -140,7 +140,7 @@ func TestPageStats(t *testing.T) {
 		doc, alias := strings.Repeat("b", 32), strings.Repeat("c", 32)
 		id := book(t, doc, alias)
 		p := payload(doc, page(0, start, 15), page(0, start, 10), page(1, start+5, 2), page(2, start+20, 15))
-		want := fmt.Sprintf(`{"document":%q,"accepted":4,"finished":false}`, doc)
+		want := fmt.Sprintf(`{"document":%q,"accepted":4,"finished":false,"on_hold":false}`, doc)
 		require.JSONEq(t, want, request(t, "POST", "/kosync"+path, p, 200))
 		require.Equal(t, 30, summary(t, id).PageSeconds)
 		request(t, "POST", path, payload(doc, page(0, start, 25)), 200)
@@ -186,7 +186,7 @@ func TestPageStats(t *testing.T) {
 		id := book(t)
 		p := payload(doc, page(0, start, 3))
 		p["summary"] = complete
-		want := fmt.Sprintf(`{"document":%q,"accepted":1,"finished":false}`, doc)
+		want := fmt.Sprintf(`{"document":%q,"accepted":1,"finished":false,"on_hold":false}`, doc)
 		require.JSONEq(t, want, request(t, "POST", path, p, 200))
 		url := server.URL + "/api/v1/kosync/unlinked/" + strings.ToUpper(doc) + "/link"
 		resp := doJSON(t, web, "POST", url, object{"book_id": id}, nil)
@@ -201,15 +201,74 @@ func TestPageStats(t *testing.T) {
 		}
 		p["pages"] = []object{}
 		for range 2 {
-			want = fmt.Sprintf(`{"document":%q,"accepted":0,"finished":true}`, doc)
+			want = fmt.Sprintf(`{"document":%q,"accepted":0,"finished":true,"on_hold":false}`, doc)
 			require.JSONEq(t, want, request(t, "POST", path, p, 200))
 		}
 		require.Equal(t, int32(1), notifications.Load())
 		_, err = lib.SetManualProgress(ctx, user.ID, id, 0, "unread")
 		require.NoError(t, err)
-		want = fmt.Sprintf(`{"document":%q,"accepted":0,"finished":false}`, doc)
+		want = fmt.Sprintf(`{"document":%q,"accepted":0,"finished":false,"on_hold":false}`, doc)
 		require.JSONEq(t, want, request(t, "POST", path, p, 200))
 		require.Equal(t, int32(1), notifications.Load())
+	})
+
+	t.Run("hold preserves a position and cannot replay after a real turn", func(t *testing.T) {
+		doc := strings.Repeat("2", 32)
+		id := book(t, doc)
+		push := func(pct float64, loc string) {
+			request(t, "PUT", "/syncs/progress", object{"document": doc, "percentage": pct, "progress": loc}, 200)
+		}
+		push(0.42, "/saved")
+		before, err := lib.GetReadingProgress(ctx, user.ID, id)
+		require.NoError(t, err)
+		count := notifications.Load()
+		mark := func(status string, held bool) {
+			t.Helper()
+			p := object{"document": doc, "device_id": "reader", "pages": []object{}, "summary": object{
+				"status": status, "modified": before.UpdatedAt.UTC().Format(time.DateOnly), "utc_offset_minutes": 0,
+			}}
+			want := fmt.Sprintf(`{"document":%q,"accepted":0,"finished":false,"on_hold":%t}`, doc, held)
+			require.JSONEq(t, want, request(t, "POST", path, p, 200))
+		}
+		mark("abandoned", true)
+		push(0.42, "/echo")
+		push(0.21, "/behind")
+		mark("complete", true)
+		mark("on_hold", true)
+		held, err := lib.GetReadingProgress(ctx, user.ID, id)
+		require.NoError(t, err)
+		before.Status = "on_hold"
+		require.Equal(t, before, held)
+		require.Equal(t, count, notifications.Load())
+		push(0.48, "/next")
+		mark("abandoned", false)
+		after, err := lib.GetReadingProgress(ctx, user.ID, id)
+		require.NoError(t, err)
+		require.Equal(t, "reading", after.Status)
+		require.Equal(t, "/next", after.ProgressLocator)
+		require.Equal(t, count+1, notifications.Load())
+		_, err = lib.SetManualProgress(ctx, user.ID, id, 0, "unread")
+		require.NoError(t, err)
+		mark("on_hold", false)
+	})
+
+	t.Run("only strictly later local page activity resumes a summary-only hold", func(t *testing.T) {
+		doc := strings.Repeat("3", 32)
+		id := book(t, doc)
+		count := notifications.Load()
+		p := payload(doc, page(1, start, 2))
+		p["summary"] = object{"status": "on_hold", "modified": "2025-01-01", "utc_offset_minutes": 330}
+		want := fmt.Sprintf(`{"document":%q,"accepted":1,"finished":false,"on_hold":true}`, doc)
+		require.JSONEq(t, want, request(t, "POST", path, p, 200))
+		want = fmt.Sprintf(`{"document":%q,"accepted":1,"finished":false,"on_hold":false}`, doc)
+		require.JSONEq(t, want, request(t, "POST", path, payload(doc, page(2, start+10, 3)), 200))
+		require.JSONEq(t, want, request(t, "POST", path, p, 200))
+		got, err := lib.GetReadingProgress(ctx, user.ID, id)
+		require.NoError(t, err)
+		require.Equal(t, "reading", got.Status)
+		require.Zero(t, got.Percentage)
+		require.Nil(t, got.FinishedAt)
+		require.Equal(t, count, notifications.Load())
 	})
 
 	for _, tc := range []struct {
@@ -260,7 +319,7 @@ func TestPageStats(t *testing.T) {
 			p := object{"document": doc, "device_id": "reader", "pages": []object{}, "summary": object{
 				"status": "complete", "modified": before.UpdatedAt.UTC().Format(time.DateOnly), "utc_offset_minutes": 0,
 			}}
-			want := fmt.Sprintf(`{"document":%q,"accepted":0,"finished":%t}`, doc, tc.finished)
+			want := fmt.Sprintf(`{"document":%q,"accepted":0,"finished":%t,"on_hold":false}`, doc, tc.finished)
 			require.JSONEq(t, want, request(t, "POST", path, p, 200))
 			after, err := lib.GetReadingProgress(ctx, user.ID, id)
 			require.NoError(t, err)

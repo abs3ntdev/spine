@@ -18,6 +18,7 @@ const (
 
 	ProgressStatusUnread   = "unread"
 	ProgressStatusReading  = "reading"
+	ProgressStatusOnHold   = "on_hold"
 	ProgressStatusFinished = "finished"
 
 	DownloadStatusQueued      = "queued"
@@ -138,6 +139,9 @@ type ReadingProgress struct {
 	StartedAt       *time.Time `json:"started_at,omitempty"`
 	FinishedAt      *time.Time `json:"finished_at,omitempty"`
 	UpdatedAt       time.Time  `json:"updated_at"`
+	// Only set on manual write receipts. A pause or status-only resume
+	// isn't a new position for percentage-based integrations.
+	HoldOnly bool `json:"-"`
 }
 
 // Annotation represents a canonical highlight/clipping synced between CrossPoint and KOReader.

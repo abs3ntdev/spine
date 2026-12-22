@@ -15,7 +15,7 @@ import (
 //go:embed analytics.sql
 var activitySQL string
 
-// GetReadingLog uses the viewer's calendar for today and finishes without a device date.
+// GetReadingLog uses the viewer's calendar for today, syncs and finishes without a device date.
 // Device activity retains its recorded local date even after travel.
 func (s *Service) GetReadingLog(
 	ctx context.Context, userID uuid.UUID, year int, now time.Time,
@@ -30,7 +30,7 @@ func (s *Service) GetReadingLog(
 		return nil, err
 	}
 
-	days, lifetime, err := s.readingDays(ctx, userID)
+	days, lifetime, err := s.readingDays(ctx, userID, now.Location())
 	if err != nil {
 		return nil, fmt.Errorf("reading activity: %w", err)
 	}
@@ -60,9 +60,14 @@ type calendarDay struct {
 }
 
 func (s *Service) readingDays(
-	ctx context.Context, userID uuid.UUID,
+	ctx context.Context, userID uuid.UUID, zone *time.Location,
 ) ([]calendarDay, map[uuid.UUID]model.ReadingTotals, error) {
-	rows, err := s.pool.Query(ctx, activitySQL, userID)
+	rows, err := s.pool.Query(
+		ctx,
+		activitySQL,
+		userID,
+		zone.String(),
+	)
 	if err != nil {
 		return nil, nil, err
 	}

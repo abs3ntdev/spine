@@ -118,6 +118,52 @@ func TestMeasuredSessions(t *testing.T) {
 		require.Equal(t, int64(60), get(t, "new", "legacy").Seconds)
 	})
 
+	t.Run("daily metadata cannot discard time or overwrite newer bounds", func(t *testing.T) {
+		start := time.Date(2024, 2, 29, 23, 59, 30, 0, time.UTC).Unix()
+		day := item{"date": "2024-02-29", "start_progress_permille": 0, "end_progress_permille": 1000}
+		next := item{"date": "2024-03-01", "start_progress_permille": 300, "end_progress_permille": 200}
+		items := []item{}
+		for id, raw := range map[string]any{
+			"object": day, "duplicate": []item{day, day},
+			"tooMany":     []item{day, next, {"date": "2024-03-02", "start_progress_permille": 0, "end_progress_permille": 1}},
+			"invalidDate": []item{day, {"date": "2024-02-30", "start_progress_permille": 0, "end_progress_permille": 1}},
+			"missing":     []item{{"date": "2024-02-29", "end_progress_permille": 1}},
+			"negative":    []item{{"date": "2024-02-29", "start_progress_permille": -1, "end_progress_permille": 0}},
+			"large":       []item{{"date": "2024-02-29", "start_progress_permille": 0, "end_progress_permille": 1001}},
+			"fraction":    []item{{"date": "2024-02-29", "start_progress_permille": 1.5, "end_progress_permille": 2}},
+			"exclusive":   []item{next}, "valid": []item{next, day},
+		} {
+			s := session(id, start, 30)
+			s["daily_progress"] = raw
+			items = append(items, s)
+		}
+		legacy := session("midnight", start, 60)
+		legacy["start_progress_permille"], legacy["end_progress_permille"] = 0, 1000
+		items = append(items, legacy)
+		got := put(t, item{"device_id": "metadata", "items": items})
+		require.Empty(t, got.Refused)
+		require.Len(t, got.Accepted, len(items))
+		var seconds int
+		var progress string
+		err := pool.QueryRow(ctx, `SELECT sum(seconds), jsonb_object_agg(session_id,daily_progress)
+			FILTER (WHERE daily_progress IS NOT NULL) FROM reading_sessions WHERE device_id='metadata'`).Scan(&seconds, &progress)
+		require.NoError(t, err)
+		require.Equal(t, 30*len(items)+30, seconds)
+		require.JSONEq(t, `{"valid":[{"date":"2024-02-29","start_progress_permille":0,"end_progress_permille":1000}]}`, progress)
+
+		grown := session("valid", start, 60)
+		grown["daily_progress"] = []item{next}
+		stale := session("valid", start, 30)
+		stale["daily_progress"] = []item{day}
+		got = put(t, item{"device_id": "metadata", "items": []item{grown, stale, session("valid", start, 70)}})
+		require.Equal(t, []string{"valid"}, got.Accepted)
+		err = pool.QueryRow(ctx, `SELECT seconds, daily_progress FROM reading_sessions
+			WHERE device_id='metadata' AND session_id='valid'`).Scan(&seconds, &progress)
+		require.NoError(t, err)
+		require.Equal(t, 70, seconds)
+		require.JSONEq(t, `[{"date":"2024-03-01","start_progress_permille":300,"end_progress_permille":200}]`, progress)
+	})
+
 	t.Run("permanent refusals drain only their IDs", func(t *testing.T) {
 		long := strings.Repeat("a", 63) + "_"
 		badSpan := session("span", now-700000, 604801)
@@ -167,6 +213,14 @@ func TestMeasuredSessions(t *testing.T) {
 		require.Equal(t, got.Until-8400, get(t, "restore", "past").Start)
 		require.Equal(t, []string{"restored", "past"}, got.Accepted)
 		require.Equal(t, []refusal{}, got.Refused)
+
+		// Reinstalling can change session IDs without changing the device ID.
+		reimport := session("reimported", got.Until-8400, 60)
+		reimport["start_progress_permille"], reimport["end_progress_permille"] = 0, 1000
+		ack := put(t, item{"device_id": "restore", "device_time": now + 7200, "items": []item{reimport}})
+		require.Equal(t, []string{"reimported"}, ack.Accepted)
+		require.Empty(t, ack.Refused)
+		require.Equal(t, 1, count(t, "restore"))
 	})
 
 	t.Run("shifted checkpoints grow once within now", func(t *testing.T) {

@@ -1,4 +1,11 @@
-import type { Book, BookFile, Variant } from './types'
+import type { Book, BookFile, ProgressStatus, Variant } from './types'
+
+export const STATUS_OPTIONS: { value: ProgressStatus; label: string }[] = [
+  { value: 'unread', label: 'Unread' },
+  { value: 'reading', label: 'Reading' },
+  { value: 'on_hold', label: 'On hold' },
+  { value: 'finished', label: 'Finished' },
+]
 
 export function coverUrl(bookId: string, rev?: number, updatedAt?: string): string {
   const base = `/api/v1/books/${encodeURIComponent(bookId)}/cover`

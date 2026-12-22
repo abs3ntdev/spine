@@ -347,6 +347,49 @@ func TestEvaluateProgressWithTimestamp(t *testing.T) {
 		require.Equal(t, existing.UpdatedAt, late.Timestamp)
 	})
 
+	t.Run("a small rewind or a relayout is not a reread", func(t *testing.T) {
+		ex := &ExistingProgress{Status: "finished", Percentage: 0.94, FinishedAt: &t0, UpdatedAt: t0, ProgressLocator: locA}
+		for _, pct := range []float64{0.89, 0.86} {
+			d := EvaluateProgressWithTimestamp(ex, pct, locB, nil, false, 0, t1)
+			require.Equal(t, "finished", d.Status)
+			require.Equal(t, &t0, d.FinishedAt)
+			require.False(t, d.TriggerHardcover)
+		}
+		d := EvaluateProgressWithTimestamp(ex, 0.22, locA, nil, false, 0, t1)
+		require.Equal(t, "finished", d.Status)
+		require.False(t, d.TriggerHardcover)
+		ex.DifferentDevice = true
+		d = EvaluateProgressWithTimestamp(ex, 0.22, locB, nil, false, 0, t1)
+		require.Equal(t, "finished", d.Status)
+		require.False(t, d.TriggerHardcover)
+		d = EvaluateProgressWithTimestamp(ex, 0.22, locB, nil, false, t1.Unix(), t1)
+		require.Equal(t, "reading", d.Status)
+		require.Equal(t, &t1, d.StartedAt)
+	})
+
+	t.Run("offline comparison uses matching measures, not inflated device percentages", func(t *testing.T) {
+		ex := &ExistingProgress{Status: "reading", Percentage: 0.42, UpdatedAt: t0, ProgressLocator: locA}
+		push := func(pct float64, canon *epub.CanonicalPosition) ProgressDecision {
+			return EvaluateProgressWithTimestamp(ex, pct, locB, canon, false, t0.Unix()-120, t1)
+		}
+		require.True(t, push(0.51, nil).Accepted)
+		ex.ConflictingHash = true
+		require.False(t, push(0.51, nil).Accepted)
+		ex.ConflictingHash = false
+		start := t0.Add(-time.Minute)
+		ex.StartedAt = &start
+		require.False(t, push(0.51, nil).Accepted)
+		start = t0.Add(-time.Hour)
+		canonical := 0.6
+		ex.TruePercentage = &canonical
+		require.False(t, push(0.8, nil).Accepted)
+		require.False(t, push(0.8, &epub.CanonicalPosition{TruePercentage: 0.59}).Accepted)
+		d := push(0.36, &epub.CanonicalPosition{TruePercentage: 0.74})
+		require.True(t, d.Accepted)
+		require.Equal(t, t1, d.Timestamp)
+		require.Equal(t, RejectReasonZeroRegression, push(0, &epub.CanonicalPosition{TruePercentage: 0.74}).RejectReason)
+	})
+
 	t.Run("stale client timestamp beyond grace window is rejected", func(t *testing.T) {
 		existing := &ExistingProgress{
 			Percentage:      0.42,

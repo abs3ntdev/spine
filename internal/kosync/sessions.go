@@ -126,10 +126,10 @@ func (b *IncomingSessionBatch) loadHistory(
 
 	rows, err := tx.Query(
 		ctx,
-		`SELECT device_id, session_id, document_hash, started_at, ended_at, seconds
+		`SELECT device_id, session_id, document_hash, started_at, ended_at, seconds, daily_progress
 		FROM reading_sessions WHERE user_id=$1 AND (
 		    (device_id=$2 AND session_id=ANY($3)) OR
-		    (device_id<>$2 AND document_hash=ANY($4) AND started_at=ANY($5))
+		    (document_hash=ANY($4) AND started_at=ANY($5))
 		) FOR UPDATE`,
 		userID,
 		b.DeviceID,
@@ -154,15 +154,17 @@ func (b *IncomingSessionBatch) loadHistory(
 			&start,
 			&end,
 			&s.Seconds,
+			&s.DailyProgress,
 		); err != nil {
 			return nil, err
 		}
 		s.StartedAt, s.EndedAt = start.Unix(), end.Unix()
 		if device == b.DeviceID {
 			held[s.SessionID] = s
-		} else {
-			restored[s.measurement()] = true
 		}
+		// Even this device may restore a session under a new ID. classify
+		// checks the original ID first so its checkpoints can still grow.
+		restored[s.measurement()] = true
 	}
 	return &sessionHistory{books: books, held: held, restored: restored}, rows.Err()
 }
@@ -199,12 +201,14 @@ func (b *IncomingSessionBatch) store(
 		_, err := tx.Exec(
 			ctx,
 			`INSERT INTO reading_sessions AS r (
-			user_id, device_id, session_id, document_hash, book_id, started_at, ended_at, seconds, utc_offset_minutes
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+			user_id, device_id, session_id, document_hash, book_id, started_at, ended_at, seconds,
+			utc_offset_minutes, daily_progress
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
 		ON CONFLICT (user_id, device_id, session_id) DO UPDATE
 		SET started_at=EXCLUDED.started_at, ended_at=EXCLUDED.ended_at, seconds=EXCLUDED.seconds,
-		    book_id=COALESCE(r.book_id, EXCLUDED.book_id)
+		    book_id=COALESCE(r.book_id, EXCLUDED.book_id), daily_progress=EXCLUDED.daily_progress
 		WHERE r.seconds < EXCLUDED.seconds OR r.ended_at <> EXCLUDED.ended_at
+		   OR (r.daily_progress IS NULL AND EXCLUDED.daily_progress IS NOT NULL)
 		   OR (r.book_id IS NULL AND EXCLUDED.book_id IS NOT NULL)`,
 			userID,
 			b.DeviceID,
@@ -215,6 +219,7 @@ func (b *IncomingSessionBatch) store(
 			time.Unix(s.EndedAt, 0),
 			s.Seconds,
 			s.UTCOffsetMinutes,
+			s.DailyProgress,
 		)
 		if err != nil {
 			return err
@@ -275,6 +280,13 @@ func sessionClockLead(latest int64, deviceTime *int64, now int64) int64 {
 // Anchor elapsed time to the first checkpoint, not the latest clock correction.
 // If active reading won't fit before now, move the start back just enough.
 func (old IncomingSession) grow(s IncomingSession, now int64) IncomingSession {
+	// A retry can supply missing bounds, but only a longer checkpoint can
+	// replace them. Missing or invalid bounds never erase a previous sample.
+	fill := s.Seconds == old.Seconds && len(old.DailyProgress) == 0
+	if len(s.DailyProgress) > 0 && (fill || s.Seconds > old.Seconds) {
+		old.DailyProgress = s.DailyProgress
+	}
+
 	// With different clock corrections only additional active time proves
 	// growth. Replaying a capped checkpoint must not extend its idle gaps.
 	if s.StartedAt == old.StartedAt || s.Seconds > old.Seconds {

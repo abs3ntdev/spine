@@ -208,11 +208,7 @@ export function ReadingCalendar({ log }: { log: ReadingLog }) {
                   time
                 </th>
                 <th className="font-normal">Starts</th>
-                <th className="font-normal">
-                  Page
-                  <br />
-                  visits
-                </th>
+                <th className="font-normal">Pages</th>
                 <th className="font-normal">
                   Page
                   <br />
@@ -228,7 +224,8 @@ export function ReadingCalendar({ log }: { log: ReadingLog }) {
             </tbody>
           </table>
           <p className="text-xs text-fg-muted">
-            Weeks start Monday. Page timers can overlap sessions, so the times are shown separately.
+            Weeks start Monday. Pages count timed visits. On days without page timers for a book,
+            daily session progress may add an estimate of print pages. Page time can overlap session time.
           </p>
           <div className="space-y-3 border-t border-border pt-3 text-sm">
             {!active && !finished.length && (

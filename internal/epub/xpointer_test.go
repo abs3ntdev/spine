@@ -384,6 +384,56 @@ func TestResolveXPointerPosition(t *testing.T) {
 	})
 }
 
+func TestCrossPointParagraphStart(t *testing.T) {
+	const chapter = `<html xmlns="http://www.w3.org/1999/xhtml"><body>` +
+		`<p><em>First</em> second</p><p><span><b>Only</b></span></p>` +
+		"<p>\n<em>Next</em><a id=\"empty\"/> tail</p></body></html>"
+	file := filepath.Join(t.TempDir(), "inline.epub")
+	buildSyntheticEPUB(t, file, syntheticEPUBSpec{
+		chapters: map[string][]byte{"inline.xhtml": []byte(chapter)},
+	})
+	book, err := OpenBookDOM(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const base = "/body/DocFragment[1]/body/"
+	for _, tc := range []struct {
+		path string
+		want int
+	}{
+		{path: "p[1].0", want: 0},
+		{path: "p[1]/text()[1].0", want: 5},
+		{path: "p[1].2", want: 7},
+		{path: "p[2].0", want: 12},
+		// The newline is indexed as text()[1], but isn't the paragraph anchor.
+		{path: "p[3].0", want: 17},
+		{path: "p[3]/text()[2].0", want: 21},
+	} {
+		pos := ResolveXPointerPosition(book, base+tc.path)
+		if pos == nil || pos.CharOffset != tc.want {
+			t.Errorf("%s: got %+v, want offset %d", tc.path, pos, tc.want)
+			continue
+		}
+		if back := ResolveXPointerPosition(book, pos.XPath); back == nil || back.CharOffset != tc.want {
+			t.Errorf("%s: canonical path %s resolved to %+v", tc.path, pos.XPath, back)
+		}
+	}
+	if pos := ResolveXPointerPosition(book, base+"p[2]/text()[1].0"); pos != nil {
+		t.Errorf("explicit missing direct text resolved to %+v", pos)
+	}
+
+	clip := XPointersToOffsets(
+		book,
+		base+"p[1].0",
+		base+"p[1]/text()[1].0",
+		"",
+	)
+	if clip == nil || clip.Text != "First" || clip.Para == nil || *clip.Para != 0 {
+		t.Errorf("expected first inline word in clipping block 0, got %+v", clip)
+	}
+}
+
 func TestSynthesizeXPointerFromCrossPoint(t *testing.T) {
 	richChapter := `<?xml version="1.0" encoding="utf-8"?>
 <html xmlns="http://www.w3.org/1999/xhtml">
@@ -398,6 +448,7 @@ func TestSynthesizeXPointerFromCrossPoint(t *testing.T) {
   <div>Leaf div block content here.</div>
   <blockquote>Quoted wisdom from afar.</blockquote>
   <ul><li>List item alpha.</li><li>List item beta.</li></ul>
+  <section><p><em>Third</em> paragraph.</p></section>
 </body>
 </html>`
 	opf := `<?xml version="1.0"?><package version="3.0" unique-identifier="uid" xmlns="http://www.idpf.org/2007/opf">
@@ -451,17 +502,16 @@ func TestSynthesizeXPointerFromCrossPoint(t *testing.T) {
 		}
 	})
 
-	t.Run("priority 2: para index across h1, p, leaf div, blockquote, li", func(t *testing.T) {
-		// Blocks: 0=h1, 1=p[1], 2=p[2], 3=div[2] (leaf div), 4=blockquote, 5=li[1], 6=li[2]
+	t.Run("priority 2: one-based p count, legacy zero selects first block", func(t *testing.T) {
 		cases := []struct {
 			para      int
+			wantBlock int
 			wantXPath string
 		}{
-			{0, "/body/DocFragment[1]/body/h1/text().0"},
-			{1, "/body/DocFragment[1]/body/div[1]/p[1]/text().0"},
-			{3, "/body/DocFragment[1]/body/div[2]/text().0"},
-			{4, "/body/DocFragment[1]/body/blockquote/text().0"},
-			{6, "/body/DocFragment[1]/body/ul/li[2]/text().0"},
+			{para: 0, wantBlock: 0, wantXPath: "/body/DocFragment[1]/body/h1/text().0"},
+			{para: 1, wantBlock: 1, wantXPath: "/body/DocFragment[1]/body/div[1]/p[1]/text().0"},
+			{para: 2, wantBlock: 2, wantXPath: "/body/DocFragment[1]/body/div[1]/p[2]/text().0"},
+			{para: 3, wantBlock: 7, wantXPath: "/body/DocFragment[1]/body/section/p/em/text().0"},
 		}
 		for _, tc := range cases {
 			pos := SynthesizeXPointerFromCrossPoint(book, 0, "", intPtr(tc.para), 0, 0)
@@ -471,8 +521,8 @@ func TestSynthesizeXPointerFromCrossPoint(t *testing.T) {
 			if pos.XPath != tc.wantXPath {
 				t.Errorf("para=%d: XPath = %q, want %q", tc.para, pos.XPath, tc.wantXPath)
 			}
-			if pos.Para == nil || *pos.Para != tc.para {
-				t.Errorf("para=%d: Para = %v, want %d", tc.para, pos.Para, tc.para)
+			if pos.Para == nil || *pos.Para != tc.wantBlock {
+				t.Errorf("para=%d: wrong canonical block, want %d", tc.para, tc.wantBlock)
 			}
 			resolved := ResolveXPointerPosition(book, pos.XPath)
 			if resolved == nil || resolved.CharOffset != pos.CharOffset {
@@ -482,7 +532,8 @@ func TestSynthesizeXPointerFromCrossPoint(t *testing.T) {
 	})
 
 	t.Run("priority 3: page/pages interpolation", func(t *testing.T) {
-		pos := SynthesizeXPointerFromCrossPoint(book, 0, "", nil, 5, 10)
+		// No fourth p, even though the chapter has more than four blocks.
+		pos := SynthesizeXPointerFromCrossPoint(book, 0, "", intPtr(4), 5, 10)
 		if pos == nil {
 			t.Fatal("expected CanonicalPosition, got nil")
 		}

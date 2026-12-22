@@ -26,16 +26,26 @@ const annotationSelectCols = `
 	ko_key, ko_datetime, ko_datetime_updated, pos0, pos1, drawer, color, note,
 	pageno, unanchored, created_at, updated_at`
 
-func scanAnnotation(row pgx.Row) (model.Annotation, error) {
+func scanAnnotation(row pgx.Row, extra ...any) (model.Annotation, error) {
 	var a model.Annotation
-	err := row.Scan(
+	fields := []any{
 		&a.ID, &a.UserID, &a.BookID, &a.DocumentHash, &a.ClippingID, &a.Revision, &a.Version, &a.Deleted,
 		&a.Spine, &a.StartPage, &a.EndPage, &a.Pages, &a.StartWord, &a.EndWord, &a.Words, &a.Para,
 		&a.Chapter, &a.Text, &a.CreatedAtUnix, &a.LayoutSignature, &a.StartOffset, &a.EndOffset,
 		&a.KOKey, &a.KODatetime, &a.KODatetimeUpdated, &a.Pos0, &a.Pos1, &a.Drawer, &a.Color, &a.Note,
 		&a.PageNo, &a.Unanchored, &a.CreatedAt, &a.UpdatedAt,
-	)
+	}
+	err := row.Scan(append(fields, extra...)...)
 	return a, err
+}
+
+// A device may echo the wire representation of a longer annotation. Match
+// only exact UTF-8 truncations at known limits, not arbitrary shorter edits.
+func preserveFullValue(saved, incoming string, limit int) string {
+	if len(saved) > limit && incoming == TruncateUTF8(saved, limit) {
+		return saved
+	}
+	return incoming
 }
 
 func (h *Handler) handleGetClippings(w http.ResponseWriter, r *http.Request) {
@@ -148,7 +158,7 @@ func (h *Handler) handleGetClippings(w http.ResponseWriter, r *http.Request) {
 				a.Chapter = TruncateUTF8(offsets.Chapter, ChapterMax)
 			}
 			if a.Text == "" && offsets.Text != "" {
-				a.Text = TruncateUTF8(offsets.Text, TextMaxBytes)
+				a.Text = offsets.Text
 			}
 			a.Unanchored = false
 
@@ -160,8 +170,8 @@ func (h *Handler) handleGetClippings(w http.ResponseWriter, r *http.Request) {
 				     text = CASE WHEN text = '' THEN ? ELSE text END,
 				     unanchored = FALSE,
 				     updated_at = NOW()
-				 WHERE id = ?`,
-				a.Spine, a.StartOffset, a.EndOffset, a.Para, a.Chapter, a.Text, a.ID,
+				 WHERE id = ? AND revision = ? AND NOT deleted`,
+				a.Spine, a.StartOffset, a.EndOffset, a.Para, a.Chapter, a.Text, a.ID, a.Revision,
 			).ToPgsql()
 			if qErr == nil {
 				if _, execErr := h.pool.Exec(ctx, updQ, updArgs...); execErr != nil {
@@ -178,9 +188,10 @@ func (h *Handler) handleGetClippings(w http.ResponseWriter, r *http.Request) {
 
 	items := make([]map[string]any, 0, len(anns))
 	for _, a := range anns {
+		a.Text = TruncateUTF8(a.Text, TextMaxBytes)
 		item := EncodeClipping(a)
 		if !reader && !a.Deleted {
-			item["note"], item["color"] = a.Note, a.Color
+			item["note"], item["color"] = TruncateUTF8(a.Note, TextMaxBytes), a.Color
 		}
 		items = append(items, item)
 	}
@@ -311,6 +322,9 @@ func (h *Handler) handlePutClippings(w http.ResponseWriter, r *http.Request) {
 		if existing != nil && existing.Deleted {
 			continue
 		}
+		if existing != nil {
+			item.Text = preserveFullValue(existing.Text, item.Text, TextMaxBytes)
+		}
 
 		createdAtUnix := item.CreatedAt
 		if createdAtUnix == 0 && existing != nil && existing.CreatedAtUnix > 0 {
@@ -351,10 +365,10 @@ func (h *Handler) handlePutClippings(w http.ResponseWriter, r *http.Request) {
 			unanchored = existing.Unanchored
 			note, color = existing.Note, existing.Color
 		}
-		if item.Note != nil {
-			note = *item.Note
+		if item.Note != nil && (existing == nil || !existing.noteOverride) {
+			note = preserveFullValue(note, *item.Note, TextMaxBytes)
 		}
-		if item.Color != nil {
+		if item.Color != nil && (existing == nil || !existing.colorOverride) {
 			color = *item.Color
 		}
 
@@ -466,8 +480,8 @@ func (h *Handler) handlePutClippings(w http.ResponseWriter, r *http.Request) {
 					pos0 = EXCLUDED.pos0,
 					pos1 = EXCLUDED.pos1,
 					unanchored = EXCLUDED.unanchored,
-					note = EXCLUDED.note,
-					color = EXCLUDED.color,
+					note = CASE WHEN annotations.web_note_override THEN annotations.note ELSE EXCLUDED.note END,
+					color = CASE WHEN annotations.web_color_override THEN annotations.color ELSE EXCLUDED.color END,
 					version = annotations.version + 1,
 					revision = nextval('sync_revision_seq'),
 					updated_at = NOW()
@@ -503,36 +517,33 @@ func (h *Handler) handlePutClippings(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+type storedClipping struct {
+	model.Annotation
+	noteOverride  bool
+	colorOverride bool
+}
+
 func findExistingAnnotationTx(
 	ctx context.Context,
 	tx pgx.Tx,
 	userID uuid.UUID,
 	bookID *uuid.UUID,
 	docLower, clippingID string,
-) (*model.Annotation, error) {
-	var q *bqb.Query
+) (*storedClipping, error) {
+	q := bqb.New(`SELECT `+annotationSelectCols+`, web_note_override, web_color_override
+		FROM annotations WHERE user_id = ? AND clipping_id = ?`, userID, clippingID)
 	if bookID != nil {
-		q = bqb.New(
-			`SELECT `+annotationSelectCols+`
-			 FROM annotations
-			 WHERE user_id = ? AND book_id = ? AND clipping_id = ?
-			 LIMIT 1`,
-			userID, *bookID, clippingID,
-		)
+		q.Space(`AND book_id = ?`, *bookID)
 	} else {
-		q = bqb.New(
-			`SELECT `+annotationSelectCols+`
-			 FROM annotations
-			 WHERE user_id = ? AND LOWER(document_hash) = ? AND clipping_id = ?
-			 LIMIT 1`,
-			userID, docLower, clippingID,
-		)
+		q.Space(`AND LOWER(document_hash) = ?`, docLower)
 	}
+	q.Space(`ORDER BY deleted DESC, revision DESC LIMIT 1`)
 	sqlStr, args, err := q.ToPgsql()
 	if err != nil {
 		return nil, err
 	}
-	a, err := scanAnnotation(tx.QueryRow(ctx, sqlStr, args...))
+	var a storedClipping
+	a.Annotation, err = scanAnnotation(tx.QueryRow(ctx, sqlStr, args...), &a.noteOverride, &a.colorOverride)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}

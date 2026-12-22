@@ -724,7 +724,14 @@ type IncomingSession struct {
 	EndedAt          int64
 	Seconds          int
 	UTCOffsetMinutes int
+	DailyProgress    []DailySessionProgress
 	invalid          bool
+}
+
+type DailySessionProgress struct {
+	Date                  string `json:"date"`
+	StartProgressPermille int    `json:"start_progress_permille"`
+	EndProgressPermille   int    `json:"end_progress_permille"`
 }
 
 var sessionIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
@@ -801,7 +808,56 @@ func decodeSession(m map[string]any) IncomingSession {
 	return IncomingSession{
 		SessionID: id, Document: strings.ToLower(doc), StartedAt: start, EndedAt: end,
 		Seconds: int(seconds), UTCOffsetMinutes: int(offset),
+		DailyProgress: decodeDailyProgress(m, start+offset*60, end+offset*60),
 	}
+}
+
+// Use the reader's clock before batch correction. A midnight end belongs to
+// the previous day. Malformed optional metadata never invalidates the session.
+func decodeDailyProgress(m map[string]any, localStart, localEnd int64) []DailySessionProgress {
+	raw := m["daily_progress"]
+	if raw == nil && m["start_progress_permille"] == nil {
+		return nil
+	}
+	first := time.Unix(localStart, 0).UTC().Format(time.DateOnly)
+	last := time.Unix(localEnd-1, 0).UTC().Format(time.DateOnly)
+	if raw == nil && first == last {
+		raw = []any{map[string]any{
+			"date":                    first,
+			"start_progress_permille": m["start_progress_permille"],
+			"end_progress_permille":   m["end_progress_permille"],
+		}}
+	}
+	rows, ok := raw.([]any)
+	if !ok || len(rows) > 2 {
+		return nil
+	}
+	var previous string
+	var days []DailySessionProgress
+	for _, row := range rows {
+		day, _ := row.(map[string]any)
+		date, _ := day["date"].(string)
+		if date == previous || !strings.HasPrefix(date, "20") {
+			return nil
+		}
+		if _, err := time.Parse(time.DateOnly, date); err != nil {
+			return nil
+		}
+		previous = date
+		start, startOK := asStrictUint(day["start_progress_permille"], 1000)
+		end, endOK := asStrictUint(day["end_progress_permille"], 1000)
+		if !startOK || !endOK {
+			return nil
+		}
+		if first <= date && date <= last {
+			days = append(days, DailySessionProgress{
+				Date:                  date,
+				StartProgressPermille: int(start),
+				EndProgressPermille:   int(end),
+			})
+		}
+	}
+	return days
 }
 
 // --- JSON number helpers ---

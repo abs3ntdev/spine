@@ -19,10 +19,8 @@ export function describeReading(totals?: ReadingTotals) {
     const starts = totals.sessions === 1 ? '1 session started' : `${totals.sessions} sessions started`
     parts.push(`${formatDuration(totals.seconds)} in sessions (${starts})`)
   }
-  if (totals.pages || totals.page_seconds) {
-    const visits = totals.pages === 1 ? '1 page visit' : `${totals.pages.toLocaleString()} page visits`
-    parts.push(`${visits} (${formatDuration(totals.page_seconds)} on page timers)`)
-  }
+  if (totals.pages) parts.push(totals.pages === 1 ? '1 page' : `${totals.pages.toLocaleString()} pages`)
+  if (totals.page_seconds) parts.push(`${formatDuration(totals.page_seconds)} on page timers`)
   return parts.join(' · ')
 }
 
@@ -54,7 +52,7 @@ export function ReadingInsights({ log }: { log: ReadingLog }) {
               </dd>
             </div>
             <div className="flex justify-between gap-3 py-2">
-              <dt>Most page visits</dt>
+              <dt>Most pages in a day</dt>
               <dd className="text-right">
                 {records.most_pages_day
                   ? `${records.most_pages} · ${calendarDate(records.most_pages_day)}`
