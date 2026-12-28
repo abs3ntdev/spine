@@ -47,6 +47,11 @@ type activityBook struct {
 	title        string
 }
 
+type activityBookResponse struct {
+	activityBook
+	Title string `json:"title"`
+}
+
 type activityEntry struct {
 	Document string  `json:"document"`
 	Started  bool    `json:"started,omitempty"`
@@ -65,11 +70,11 @@ type activityDate struct {
 }
 
 type activityResult struct {
-	Pages   int             `json:"pages_total"`
-	Books   []activityBook  `json:"books"`
-	Dates   []string        `json:"reading_days"`
-	Days    []*activityDate `json:"days"`
-	Pending int             `json:"page_counts_pending"`
+	Pages   int                    `json:"pages_total"`
+	Books   []activityBookResponse `json:"books"`
+	Dates   []string               `json:"reading_days"`
+	Days    []*activityDate        `json:"days"`
+	Pending int                    `json:"page_counts_pending"`
 }
 
 // Spine's reading log allocates overlapping measured advances. The companion
@@ -104,7 +109,7 @@ const activityBooksSQL = companionDocuments + `, events AS (
         jsonb_agg(jsonb_build_object('at',floor(extract(epoch FROM at)), 'pos',pos, 'day',
             to_char(day,'YYYY-MM-DD'), 'initial',initial) ORDER BY at, id NULLS FIRST) FILTER (WHERE at IS NOT NULL) AS points
     FROM resolved s LEFT JOIN catalog c ON c.book_id=book
-    LEFT JOIN sideloads u ON book IS NULL AND lower(u.document_hash)=lower(s.document_hash)
+    LEFT JOIN sideload_positions u ON book IS NULL AND lower(u.document_hash)=lower(s.document_hash)
     GROUP BY book, doc
 )
 SELECT g.book, doc, coalesce(nullif(b.title,''),u.title_hint,''), nullif(b.page_count,0),
@@ -114,7 +119,7 @@ SELECT g.book, doc, coalesce(nullif(b.title,''),u.title_hint,''), nullif(b.page_
     CASE WHEN rp.finished_at=rp.koreader_finished_at THEN rp.koreader_finished_on END
 FROM grouped g LEFT JOIN books b ON b.id=g.book
 LEFT JOIN reading_progress rp ON rp.user_id=$1 AND rp.book_id=g.book
-LEFT JOIN sideloads u ON g.book IS NULL AND lower(u.document_hash)=lower(g.doc)
+LEFT JOIN sideloads u ON lower(u.document_hash)=lower(g.doc)
 WHERE points IS NOT NULL OR start_day>0 OR finish_day>0 OR rp.status='finished'
 ORDER BY doc`
 
@@ -245,7 +250,7 @@ func (b *bookHistory) timeline(tz viewerOffset) map[string]*activityEntry {
 }
 
 func (h *Handler) activity(ctx context.Context, user uuid.UUID, tz viewerOffset) (activityResult, error) {
-	out := activityResult{Books: []activityBook{}, Days: []*activityDate{}}
+	out := activityResult{Books: []activityBookResponse{}, Days: []*activityDate{}}
 	books, err := h.histories(ctx, user)
 	if err != nil {
 		return out, err
@@ -273,7 +278,7 @@ func (h *Handler) activity(ctx context.Context, user uuid.UUID, tz viewerOffset)
 	timeline := map[string]*activityDate{}
 	for _, b := range books {
 		entries := b.timeline(tz)
-		out.Books = append(out.Books, b.activityBook)
+		out.Books = append(out.Books, activityBookResponse{activityBook: b.activityBook, Title: b.title})
 		if b.Pages != nil {
 			out.Pages += *b.Pages
 		}
@@ -296,7 +301,7 @@ func (h *Handler) activity(ctx context.Context, user uuid.UUID, tz viewerOffset)
 			d.Books = append(d.Books, *e)
 		}
 	}
-	slices.SortStableFunc(out.Books, func(a, b activityBook) int { return cmp.Compare(b.Last, a.Last) })
+	slices.SortStableFunc(out.Books, func(a, b activityBookResponse) int { return cmp.Compare(b.Last, a.Last) })
 	out.Dates = slices.AppendSeq(make([]string, 0, len(read)), maps.Keys(read))
 	slices.Sort(out.Dates)
 	for _, date := range out.Dates {

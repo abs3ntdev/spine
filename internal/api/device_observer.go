@@ -21,7 +21,14 @@ import (
 var readerAgent = regexp.MustCompile(`(?i)^(SpineSync-KOReader/|CrossPoint-ESP32-|CrossPoint/|KOReader/)v?` +
 	`([0-9]{1,4}\.[0-9]{1,3}(?:\.[0-9]{1,4})?(?:-(?:slim|rc|dev|nightly|beta)[0-9]{0,4})?)(?:[+\s]|-dev-|$)`)
 
+// CrossInk v2.1.0 identifies itself on OPDS. Discard hardware suffixes and never infer it from the shared FreeInk UA.
+var crossInkAgent = regexp.MustCompile(`^CrossInk-ESP32-([0-9]{1,4}\.[0-9]{1,3}\.[0-9]{1,4})` +
+	`(?:-(?:sticky|x4-pro|x4-classic|picco|eego_a4))?(?:\s|$)`)
+
 func readerSoftware(ua string) (client, version string) {
+	if ink := crossInkAgent.FindStringSubmatch(ua); ink != nil {
+		return "CrossInk", strings.Clone(ink[1])
+	}
 	match := readerAgent.FindStringSubmatch(ua)
 	if match == nil {
 		return "", ""

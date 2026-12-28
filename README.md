@@ -110,9 +110,9 @@ SPINE_QBITTORRENT_PATH_MAPS=/data/torrents/books=/downloads/books,/data/torrents
 
 If Spine and qBittorrent mount the exact same path (e.g., `/mnt/user/downloads:/downloads` in both containers), you can leave `SPINE_QBITTORRENT_PATH_MAPS` empty.
 
-### 5. Connecting KOReader & CrossPoint (Kobo / BOOX Picco)
+### 5. Connecting KOReader, CrossPoint & CrossInk (Kobo / BOOX Picco)
 
-In Spine, open **Settings → Devices & sync**. Copy your personal catalog URLs and **Sync Username**, and set a **Device sync password (KOSync)**. Use these credentials on each reader. Keep the tokenized catalog URLs private.
+Use a separate Spine account for each person. In **Settings → Devices & sync**, copy your personal catalog URLs and **Sync Username**, and set a **Device sync password (KOSync)**. Use these credentials on all your readers. Keep the tokenized catalog URLs private.
 
 #### OPDS browsing and downloads
 
@@ -127,6 +127,12 @@ Compatible clients can resume interrupted EPUB downloads from OPDS, the KOReader
 3. Under **Settings → Connectivity → OPDS**, add `https://books.example.com/opds/t/<your-token>/picco`. Where available, choose **Filename format → Server Filename** to keep Spine’s Picco aliases (up to 100 bytes before `.epub`). Picco book lists show up to 10 books per page. Use the next/previous arrows to browse.
 
 The CrossPoint mobile companion can use the same server URL and sync credentials for progress and clipping lists, note edits, ratings, reading stats, annual goals and session export. This is not a full replacement for CrossPoint Sync’s external connectors. If another device has edited a note, reload the current revision before saving again.
+
+#### [CrossInk v2.1.0](https://github.com/uxjulia/CrossInk/blob/v2.1.0/docs/reading-stats-sync.md)
+
+1. Open **Settings → System → Sync Server**. Enter the same base URL as stock CrossPoint (`https://books.example.com`). Set **Server Type** to **CrossPoint** and **Document Matching** to **Binary**.
+2. Enter your Spine sync username and device sync password. Select **Authenticate**, not **Sign Up**. Under **What to Sync**, enable **Reading Stats** (off by default) and optionally **Clippings**.
+3. Open **File Transfer → Sync Server**. **Sync Reading Stats** uploads stats without moving your reading position. **Sync Books** syncs the full library, including progress, then syncs changes incrementally. It does not download EPUBs. **Nearby Device** syncs directly between readers, not with Spine.
 
 #### KOReader
 

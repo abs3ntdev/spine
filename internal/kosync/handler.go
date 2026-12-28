@@ -89,6 +89,7 @@ func (h *Handler) MountAPIV1(r chi.Router) {
 		r.Use(h.requireKOSyncAuth)
 		r.Get("/progress", h.handleCompanionProgress)
 		r.Get("/clippings", h.handleCompanionClippings)
+		r.Put("/documents", h.handlePutDocuments)
 		r.Put("/documents/{document}/rating", h.handleCompanionRating)
 		r.Put("/progress/batch", h.handlePutProgressBatch)
 		r.Get("/progress/changes", h.handleGetProgressChanges)

@@ -21,21 +21,27 @@ const companionDocuments = `WITH catalog AS (
     SELECT book_id, array_agg(kosync_hash ORDER BY
         (variant='standard' AND kind='partial_md5') DESC, metadata_rev DESC, created_at DESC, kosync_hash) AS hashes
     FROM book_hashes GROUP BY book_id
-), sideloads AS (
+), sideload_positions AS (
     SELECT DISTINCT ON (lower(document_hash)) * FROM unlinked_kosync_progress
     WHERE user_id=$1 ORDER BY lower(document_hash), updated_at DESC, document_hash
+), sideloads AS (
+    SELECT coalesce(p.document_hash,h.document_hash) AS document_hash,
+           coalesce(nullif(p.title_hint,''),h.title,h.filename) AS title_hint,
+           coalesce(nullif(p.authors_hint,''),h.authors) AS authors_hint, h.filename
+    FROM sideload_positions p FULL JOIN (SELECT * FROM document_hints WHERE user_id=$1) h
+        ON h.document_hash=lower(p.document_hash)
 ) `
 
 // Collapse aliases and history before applying the cursor. A stats completion
 // affects status but must not replace a real position or its Last Sync time.
 const companionProgressSQL = companionDocuments + `, positions AS (
     SELECT book_id, NULL::text AS hash, percentage, progress_locator, device, device_id, position_json,
-           updated_at, status, NULL::text AS title_hint, NULL::text AS authors_hint
+           updated_at, status
     FROM reading_progress WHERE user_id=$1
     UNION ALL
     SELECT h.book_id, u.document_hash, u.percentage, u.progress_locator, u.device, u.device_id, u.position_json,
-           u.updated_at, NULL, u.title_hint, u.authors_hint
-    FROM sideloads u LEFT JOIN book_hashes h ON lower(h.kosync_hash)=lower(u.document_hash)
+           u.updated_at, NULL
+    FROM sideload_positions u LEFT JOIN book_hashes h ON lower(h.kosync_hash)=lower(u.document_hash)
 ), activity AS (
     SELECT book_id, document_hash,
            coalesce(max(updated_at) FILTER (WHERE stats->>'completed'='1'), max(updated_at)) AS at,
@@ -56,13 +62,13 @@ const companionProgressSQL = companionDocuments + `, positions AS (
     FROM positions p
     UNION ALL
     SELECT coalesce(a.book_id,h.book_id), lower(a.document_hash), NULL, NULL, NULL, NULL, NULL,
-           a.at, NULL, NULL, NULL, true, a.completed
+           a.at, NULL, true, a.completed
     FROM activity a LEFT JOIN book_hashes h ON a.book_id IS NULL AND lower(h.kosync_hash)=lower(a.document_hash)
     WHERE a.completed OR coalesce(a.book_id,h.book_id) IS NOT NULL
 ), resolved AS (
     SELECT p.*, c.hashes, coalesce(c.hashes[1],u.document_hash,p.hash) AS document
     FROM candidates p LEFT JOIN catalog c USING (book_id)
-    LEFT JOIN sideloads u ON p.book_id IS NULL AND lower(u.document_hash)=lower(p.hash)
+    LEFT JOIN sideload_positions u ON p.book_id IS NULL AND lower(u.document_hash)=lower(p.hash)
     WHERE p.book_id IS NULL OR c.hashes IS NOT NULL
 ), latest AS (
     SELECT DISTINCT ON (document) *, bool_or(completed) OVER (PARTITION BY document) AS finished,
@@ -73,8 +79,9 @@ const companionProgressSQL = companionDocuments + `, positions AS (
     ORDER BY timestamp DESC, document DESC LIMIT $5
 )
 SELECT document, coalesce(hashes[2:], '{}') AS aliases, history_only, timestamp,
-       coalesce(nullif(b.title,''),nullif(title_hint,'')) AS title,
-       coalesce(nullif(b.authors_text,''),nullif(authors_hint,'')) AS author, f.file_name AS filename,
+       coalesce(nullif(b.title,''),u.title_hint) AS title,
+       coalesce(nullif(b.authors_text,''),u.authors_hint) AS author,
+       coalesce(nullif(f.file_name,''),u.filename) AS filename,
        b.page_count, b.isbn13 AS isbn, b.series_name AS series, b.series_index AS series_position,
        b.published_year AS release_year, NULL AS language, NULL AS cover_url, NULL AS hardcover_slug,
        '{}'::text[] AS moods, '{}'::text[] AS genres, '{}'::text[] AS content_warnings, NULL AS rating,
@@ -93,6 +100,7 @@ SELECT document, coalesce(hashes[2:], '{}') AS aliases, history_only, timestamp,
        position_json->'page' AS page, position_json->'pages' AS pages
 FROM page p LEFT JOIN books b ON b.id=p.book_id
 LEFT JOIN book_files f ON f.book_id=p.book_id AND f.variant='standard'
+LEFT JOIN sideloads u ON lower(u.document_hash)=lower(p.document)
 ORDER BY timestamp DESC, document DESC`
 
 func (h *Handler) handleCompanionProgress(w http.ResponseWriter, r *http.Request) {
@@ -148,7 +156,7 @@ const companionClippingsSQL = companionDocuments + `, clips AS (
            a.clipping_id, a.revision, a.deleted, a.spine, a.para, a.start_offset, a.chapter,
            a.text, nullif(a.note,'') AS note, a.created_at_unix AS created_at
     FROM annotations a LEFT JOIN catalog c USING (book_id)
-    LEFT JOIN sideloads u ON a.book_id IS NULL AND lower(u.document_hash)=lower(a.document_hash)
+    LEFT JOIN sideload_positions u ON a.book_id IS NULL AND lower(u.document_hash)=lower(a.document_hash)
     WHERE a.user_id=$1
 ), latest AS (
     SELECT DISTINCT ON (document,clipping_id) * FROM clips
@@ -199,7 +207,7 @@ func (h *Handler) handleCompanionRating(w http.ResponseWriter, r *http.Request) 
 		ctx,
 		companionDocuments+`, target AS (
 		    SELECT coalesce((SELECT hashes[1] FROM catalog WHERE book_id=$2),
-		        (SELECT document_hash FROM sideloads WHERE lower(document_hash)=lower($3)), $3) AS document
+		        (SELECT document_hash FROM sideload_positions WHERE lower(document_hash)=lower($3)), $3) AS document
 		)
 		INSERT INTO document_ratings (user_id,document_hash,rating)
 		SELECT $1,lower(document),$4 FROM target

@@ -464,10 +464,27 @@ export function SettingsPage({ user }: SettingsPageProps) {
                 <li>Enable Sync Clippings, then open a book and choose Sync Progress.</li>
                 <li>To browse books, add the Picco catalog under Settings → Connectivity → OPDS.</li>
               </ol>
+              <h3 className="text-base font-semibold text-fg">CrossInk v2.1.0</h3>
+              <ol className="list-decimal space-y-2 pl-5 marker:text-primary">
+                <li>
+                  Open Settings → System → Sync Server. Use the same CrossPoint server URL below.
+                  Set Server Type to CrossPoint and Document Matching to Binary.
+                </li>
+                <li>
+                  Enter your sync username and device sync password. Select Authenticate, not Sign Up.
+                  Under What to Sync, enable Reading Stats (off by default) and optionally Clippings.
+                </li>
+                <li>
+                  In File Transfer → Sync Server, <strong>Sync Reading Stats</strong> uploads stats
+                  without moving your position. <strong>Sync Books</strong> syncs the full library,
+                  including progress, then only changes. It doesn’t download EPUBs. Nearby Device
+                  syncs directly between readers, not with Spine.
+                </li>
+              </ol>
             </div>
 
             <div className="space-y-3">
-              <h4 className="font-semibold text-fg">CrossPoint settings</h4>
+              <h4 className="font-semibold text-fg">CrossPoint and CrossInk settings</h4>
               <CopyField
                 label="CrossPoint sync server URL"
                 value={me?.crosspoint_url || me?.kosync_url || ''}
@@ -499,7 +516,8 @@ export function SettingsPage({ user }: SettingsPageProps) {
               <label htmlFor="sync-password">Device sync password (KOSync)</label>
             </h3>
             <p className="text-sm text-fg-muted">
-              Use this password for KOReader and CrossPoint. It’s separate from your Spine login.
+              Use this password for KOReader, CrossPoint and CrossInk. It’s separate from your Spine
+              login. Each person should use a separate Spine account.
             </p>
           </div>
           <div className="flex flex-col sm:flex-row gap-2.5">
@@ -609,7 +627,7 @@ export function SettingsPage({ user }: SettingsPageProps) {
       {/* 2B. RECENT DEVICE SYNCS */}
       <SettingsSection
         title="Recent device syncs"
-        description="Reading progress from KOReader, CrossPoint and the web."
+        description="Reading progress from KOReader, CrossPoint, CrossInk and the web."
         count={syncEvents.length || undefined}
         action={
           <button

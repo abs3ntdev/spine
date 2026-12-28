@@ -96,6 +96,11 @@ func TestDeviceActivity(t *testing.T) {
 		resp := serve(request("PUT", "/api/v1/koreader/syncs/progress", body), 200)
 		require.Contains(t, resp.Body.String(), fmt.Sprintf(`"accepted":%t`, pct != "0"))
 	}
+	// CrossInk identifies its firmware on OPDS, not on shared FreeInk sync requests.
+	catalog := httptest.NewRequest("GET", "/opds/t/"+alice.OPDSToken+"/picco/", nil)
+	catalog.Header.Set("User-Agent", "CrossInk-ESP32-2.1.0-picco (private-comment)")
+	serve(catalog, 200)
+
 	// Exercise the real HTTP/1 ReaderFrom path with token authentication.
 	ts := httptest.NewServer(router)
 	defer ts.Close()
@@ -120,6 +125,12 @@ func TestDeviceActivity(t *testing.T) {
 	cut := interruptedResponse{ResponseRecorder: httptest.NewRecorder(), cancel: cancel}
 	router.ServeHTTP(cut, request("GET", ko, "").WithContext(cancelCtx))
 	require.Equal(t, data[:13], cut.Body.Bytes())
+
+	syncAuth := request("GET", "/users/auth", "")
+	syncAuth.Header.Set("x-auth-user", bob.Username)
+	syncAuth.Header.Del("X-Spine-Device-ID")
+	syncAuth.Header.Set("User-Agent", "FreeInk-ESP32")
+	serve(syncAuth, 200)
 
 	// Cookie and device headers must not override the OPDS principal.
 	basic := request("GET", "/opds"+path, "")
@@ -154,7 +165,7 @@ func TestDeviceActivity(t *testing.T) {
 	}
 	aliceView := activity(aliceCookie)
 	require.Equal(t, koplugin.PluginVersion(), aliceView.Plugin)
-	require.Len(t, aliceView.Devices, 2)
+	require.Len(t, aliceView.Devices, 3)
 	reader, firmware := aliceView.Devices[0], aliceView.Devices[1]
 	require.Equal(t, "Kobo Libra 2", reader["name"])
 	require.Equal(t, true, reader["update_available"])
@@ -169,6 +180,10 @@ func TestDeviceActivity(t *testing.T) {
 	require.Equal(t, "2.0.0", firmware["version"])
 	require.True(t, firmware["unidentified"].(bool))
 	require.Nil(t, firmware["last_sync"])
+	ink := aliceView.Devices[2]
+	require.Equal(t, "CrossInk", ink["client"])
+	require.Equal(t, "2.1.0", ink["version"])
+	require.Equal(t, true, ink["unidentified"])
 	require.Len(t, aliceView.Downloads, 3)
 	interrupted, full, resumed := aliceView.Downloads[0], aliceView.Downloads[1], aliceView.Downloads[2]
 	require.Equal(t, true, interrupted["interrupted"])
@@ -187,7 +202,9 @@ func TestDeviceActivity(t *testing.T) {
 	require.Positive(t, resumed["preparation_us"])
 	require.GreaterOrEqual(t, resumed["duration_us"], resumed["preparation_us"])
 	bobView := activity(bobCookie)
-	require.Len(t, bobView.Devices, 1)
+	require.Len(t, bobView.Devices, 2)
+	require.Equal(t, "KOSync", bobView.Devices[1]["client"])
+	require.Empty(t, bobView.Devices[1]["version"])
 	require.Nil(t, bobView.Devices[0]["position"])
 	require.Empty(t, bobView.Devices[0]["version"])
 	require.NotEqual(t, reader["key"], bobView.Devices[0]["key"])
@@ -199,7 +216,8 @@ func TestDeviceActivity(t *testing.T) {
 		(SELECT json_agg(t)::text FROM epub_transfers t)`).Scan(&stored)
 	require.NoError(t, err)
 	for _, secret := range []string{alice.OPDSToken, password, auth.MD5Hex(password), "query-private", "PrivateAgent",
-		deviceID, "sensitive-comment", "CrossPoint-ESP32", "127.0.0.1", "/opds/t/" + alice.OPDSToken} {
+		deviceID, "sensitive-comment", "private-comment", "CrossPoint-ESP32", "CrossInk-ESP32", "FreeInk-ESP32",
+		"127.0.0.1", "/opds/t/" + alice.OPDSToken} {
 		require.NotContains(t, stored+logs.String(), secret)
 	}
 

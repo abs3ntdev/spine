@@ -17,6 +17,7 @@ import (
 
 func (h *Handler) mountCompanionStats(r chi.Router) {
 	r.Get("/stats/summary", h.companionSummary)
+	r.Get("/stats/streak", h.companionStreak)
 	r.Get("/stats/activity", h.companionActivity)
 	r.Get("/stats/books/{document}", h.companionBookStats)
 	r.Get("/stats/sessions/export", h.exportSessions)
@@ -133,7 +134,12 @@ func (d deviceStats) get(k statsKey) *statsAggregate {
 	return d[k]
 }
 
-func (h *Handler) snapshots(ctx context.Context, user uuid.UUID, document string) (deviceStats, error) {
+func (h *Handler) snapshots(
+	ctx context.Context,
+	user uuid.UUID,
+	document string,
+	calendar streakDays,
+) (deviceStats, error) {
 	rows, err := h.pool.Query(
 		ctx,
 		statsScope+`SELECT device_id, document_hash, stats, updated_at
@@ -159,6 +165,11 @@ func (h *Handler) snapshots(ctx context.Context, user uuid.UUID, document string
 		if document == "" {
 			if s.AnchorDay == 0 {
 				s.History = nil
+			}
+			// A later counter on the same device can push older runs out
+			// of the merged summary window. Keep them for the record.
+			if calendar != nil {
+				calendar.addHistory(&s)
 			}
 			s.mergeHistory(a.latest)
 			s.Streak = max(s.Streak, a.latest.Streak)
@@ -240,7 +251,12 @@ type statsExclusions struct {
 func (h *Handler) companionSummary(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	user := auth.UserFromContext(ctx)
-	devices, err := h.snapshots(ctx, user.ID, "")
+	devices, err := h.snapshots(
+		ctx,
+		user.ID,
+		"",
+		nil,
+	)
 	if err != nil {
 		h.companionError(w, err)
 		return
@@ -356,7 +372,12 @@ func (h *Handler) companionBookStats(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	user := auth.UserFromContext(ctx)
-	devices, err := h.snapshots(ctx, user.ID, document)
+	devices, err := h.snapshots(
+		ctx,
+		user.ID,
+		document,
+		nil,
+	)
 	if err != nil {
 		h.companionError(w, err)
 		return
