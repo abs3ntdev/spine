@@ -200,10 +200,13 @@ type Bookmark struct {
 	Name         string     `json:"name"`
 	VO           *int64     `json:"vo,omitempty"`
 	Title        string     `json:"title"`
-	KOKey        *string    `json:"ko_key,omitempty"`
-	KODatetime   *string    `json:"ko_datetime,omitempty"`
-	CreatedAt    time.Time  `json:"created_at"`
-	UpdatedAt    time.Time  `json:"updated_at"`
+
+	KOKey             *string `json:"ko_key,omitempty"`
+	KODatetime        *string `json:"ko_datetime,omitempty"`
+	KODatetimeUpdated *string `json:"ko_datetime_updated,omitempty"`
+
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // ReadingSession represents a single reading session logged by CrossPoint or another reader.

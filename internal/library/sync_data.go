@@ -237,7 +237,7 @@ func (s *Service) ListBookBookmarks(ctx context.Context, userID, bookID uuid.UUI
 	q, args, err := bqb.New(
 		`SELECT id, user_id, book_id, document_hash, bookmark_id, revision, deleted,
 		        xpath, percentage, summary, si, pc, pp, name, vo, title,
-		        ko_key, ko_datetime, created_at, updated_at
+		        ko_key, ko_datetime, ko_datetime_updated, created_at, updated_at
 		 FROM bookmarks
 		 WHERE user_id = ? AND book_id = ? AND deleted = FALSE
 		 ORDER BY si ASC, percentage ASC, created_at ASC`,
@@ -259,7 +259,7 @@ func (s *Service) ListBookBookmarks(ctx context.Context, userID, bookID uuid.UUI
 		if err := rows.Scan(
 			&b.ID, &b.UserID, &b.BookID, &b.DocumentHash, &b.BookmarkID, &b.Revision, &b.Deleted,
 			&b.XPath, &b.Percentage, &b.Summary, &b.SI, &b.PC, &b.PP, &b.Name, &b.VO, &b.Title,
-			&b.KOKey, &b.KODatetime, &b.CreatedAt, &b.UpdatedAt,
+			&b.KOKey, &b.KODatetime, &b.KODatetimeUpdated, &b.CreatedAt, &b.UpdatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan book bookmark: %w", err)
 		}

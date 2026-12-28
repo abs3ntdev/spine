@@ -41,11 +41,14 @@ func TestAnnotationCompatibility(t *testing.T) {
 	headers := map[string]string{"x-auth-user": "reader", "x-auth-key": auth.MD5Hex("reader-pass")}
 	type item = map[string]any
 	type response struct {
-		Accepted    int
-		Cursor      int64
-		More        bool
-		Items       []item
-		Bookmarks   struct{ Upsert []item }
+		Accepted  int
+		Cursor    int64
+		More      bool
+		Items     []item
+		Bookmarks struct {
+			Upsert []item
+			Delete []string
+		}
 		Annotations struct{ Upsert []item }
 	}
 	request := func(t *testing.T, method, path string, body item) response {
@@ -303,6 +306,76 @@ func TestAnnotationCompatibility(t *testing.T) {
 		require.NotContains(t, cleared.Items[0], "vo")
 	})
 
+	t.Run("KOReader bookmark edits survive stale replay", func(t *testing.T) {
+		const path = "koreader/sync/dogear"
+		const created = "2026-04-02 08:30:15"
+		const edited = "2026-04-02 09:00:00"
+		bookURL := strings.TrimSuffix(link(t, "dogear"), "/annotations")
+		sync := func(device string, bm item) item {
+			t.Helper()
+			out := request(t, "POST", path, item{"device_id": device, "bookmarks": []item{bm}})
+			require.Len(t, out.Bookmarks.Upsert, 1)
+			return out.Bookmarks.Upsert[0]
+		}
+		key := kosync.KOKey("2026-04-02 08:00:00", xpath) // Distinct from the creation-time fallback.
+		first := item{
+			"key": key, "datetime": created, "pos": xpath, "note": "Original", "datetime_updated": "2026-04-02 08:45:00",
+		}
+		stale := sync("two", first)
+		require.Equal(t, key, stale["key"])
+		latest := item{"key": key, "datetime": created, "pos": xpath, "note": "Revised", "datetime_updated": edited}
+		sync("one", latest)
+		page := get(t, "bookmarks/dogear", 0)
+		require.Len(t, page.Items, 1)
+		require.NotContains(t, page.Items[0], "datetime_updated")
+		require.NotContains(t, page.Items[0], "ko_datetime_updated")
+
+		// A stale sender needs the winning note in this response, not just on its next pull.
+		require.Equal(t, latest, sync("two", stale))
+		require.Equal(t, first["datetime_updated"], stale["datetime_updated"])
+		stale["datetime_updated"] = edited
+		require.Equal(t, latest, sync("two", stale))
+		delete(stale, "datetime_updated")
+		require.Equal(t, latest, sync("legacy", stale))
+		require.Empty(t, get(t, "bookmarks/dogear", page.Cursor).Items)
+
+		// A timestamp-only edit matched by position must keep the creation key and time.
+		latest["datetime_updated"] = "2026-04-02 10:00:00"
+		out := request(t, "POST", path, item{
+			"known_bookmark_keys": []string{key},
+			"bookmarks": []item{{
+				"datetime": edited, "pos": xpath, "note": "Revised", "datetime_updated": latest["datetime_updated"],
+			}},
+		})
+		require.Equal(t, []item{latest}, out.Bookmarks.Upsert)
+		stale["datetime_updated"] = "2026-04-02 09:30:00"
+		require.Equal(t, latest, sync("two", stale))
+
+		// A stale position match must not delete the bookmark through its old fallback key.
+		stale["datetime"], stale["key"] = edited, kosync.KOKey(edited, xpath)
+		out = request(t, "POST", path, item{
+			"device_id": "two", "bookmarks": []item{stale},
+			"known_bookmark_keys": []string{kosync.KOKey(created, xpath)},
+		})
+		require.Empty(t, out.Bookmarks.Delete)
+		require.Equal(t, []item{latest}, out.Bookmarks.Upsert)
+
+		res := doReq(t, web, "GET", bookURL+"/bookmarks", nil, nil)
+		defer res.Body.Close()
+		assertStatus(t, res, 200)
+		var listed struct{ Bookmarks []item }
+		decodeJSON(t, res.Body, &listed)
+		require.Len(t, listed.Bookmarks, 1)
+		require.Subset(t, listed.Bookmarks[0], item{
+			"ko_key": key, "ko_datetime": created, "ko_datetime_updated": latest["datetime_updated"],
+		})
+
+		request(t, "POST", path, item{"known_bookmark_keys": []string{key}})
+		replay := request(t, "POST", path, item{"bookmarks": []item{latest}})
+		require.Empty(t, replay.Bookmarks.Upsert)
+		require.Equal(t, []string{key}, replay.Bookmarks.Delete)
+	})
+
 	t.Run("native KOReader note is longer than firmware label", func(t *testing.T) {
 		const doc = "23456789abcdef0123456789abcdef01"
 		title := strings.Repeat("An important paragraph. ", 7) + "Keep this ending."
@@ -313,6 +386,7 @@ func TestAnnotationCompatibility(t *testing.T) {
 		sync := request(t, "POST", "koreader/sync/"+doc, item{})
 		require.Len(t, sync.Bookmarks.Upsert, 1)
 		require.Equal(t, title, sync.Bookmarks.Upsert[0]["note"])
+		require.NotContains(t, sync.Bookmarks.Upsert[0], "datetime_updated")
 	})
 
 	t.Run("companion shortcut metadata edits and retries", func(t *testing.T) {

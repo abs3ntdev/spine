@@ -22,14 +22,14 @@ import (
 const bookmarkSelectCols = `
 	id, user_id, book_id, document_hash, bookmark_id, revision, deleted,
 	xpath, percentage, summary, si, pc, pp, name, vo, title,
-	ko_key, ko_datetime, created_at, updated_at`
+	ko_key, ko_datetime, ko_datetime_updated, created_at, updated_at`
 
 func scanBookmark(row pgx.Row) (model.Bookmark, error) {
 	var b model.Bookmark
 	err := row.Scan(
 		&b.ID, &b.UserID, &b.BookID, &b.DocumentHash, &b.BookmarkID, &b.Revision, &b.Deleted,
 		&b.XPath, &b.Percentage, &b.Summary, &b.SI, &b.PC, &b.PP, &b.Name, &b.VO, &b.Title,
-		&b.KOKey, &b.KODatetime, &b.CreatedAt, &b.UpdatedAt,
+		&b.KOKey, &b.KODatetime, &b.KODatetimeUpdated, &b.CreatedAt, &b.UpdatedAt,
 	)
 	return b, err
 }

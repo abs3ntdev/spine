@@ -40,6 +40,7 @@ mods.luasettings, mods.docsettings = { open = open }, { open = open }
 mods['ui/widget/container/widgetcontainer'] = { extend = second }
 mods['ui/widget/infomessage'], mods['ui/widget/multiinputdialog'] = { new = second }, {}
 local shown, tasks
+mods['ui/event'] = { new = function(_, name, value) return { name = name, value = value } end }
 mods['ui/widget/confirmbox'], mods['ui/widget/menu'] = { new = second }, { new = second }
 mods['ui/uimanager'] = { show = function(_, widget) shown = widget end, close = noop,
     scheduleIn = function(_, _, task) table.insert(tasks, task) end,
@@ -77,6 +78,9 @@ local request
 mods['ssl.https'] = { request = function(req) request = req; return 1, 200 end }
 mods.ltn12 = { sink = { table = noop, file = noop } }
 mods.json = {}
+local net, device = {}, {}
+mods['ui/network/manager'], mods.device = net, device
+mods.socket = { sleep = function() error('blocking wait') end }
 local Spine = dofile('spine.koplugin/main.lua')
 local function reader(closed, file)
     file = file or path
@@ -97,6 +101,8 @@ end
 
 local n, failures = 0, 0
 local function test(name, fn)
+    for k in pairs(net) do net[k] = nil end
+    for k in pairs(device) do device[k] = nil end
     shown, tasks = nil, {}
     now, rows, history, fail_sidecar = 1700000000, {}, { { file = path } }, nil
     mods.readhistory = { hist = history }
@@ -198,6 +204,54 @@ local function noDeletes(p)
     assert(#(p.known_annotation_keys or {}) == 0 and #(p.known_bookmark_keys or {}) == 0, 'unsafe deletion baseline')
 end
 
+test('bookmark edits keep creation identity, accept the server winner and survive legacy echoes', function()
+    local created, edited, winner = ann.datetime, '2026-01-02 03:04:05', '2026-01-03 04:05:06'
+    disk[path].annotations = { { page = bm.pos, datetime = created, note = 'local', datetime_updated = edited } }
+    local s, key = reader(), nil
+    s.httpRequest = function(_, _, _, p)
+        local b = p.bookmarks[1]
+        assert(b.datetime == created and b.datetime_updated == edited, 'missing bookmark edit time')
+        key = b.key
+        return 200, { matched = true, bookmarks = { upsert = {
+            { key = key, datetime = created, datetime_updated = winner, pos = bm.pos, note = 'winner' },
+            { key = 'legacy', datetime = created, pos = '/other', note = 'legacy' },
+        } } }
+    end
+    local ok, receipt = s:syncCurrentDocument()
+    assert(ok and receipt.uploaded_bookmarks == 1, 'counted a remote bookmark as uploaded')
+    local list = disk[path].annotations
+    assert(#list == 2 and list[1].note == 'winner' and list[1].datetime_updated == winner)
+    s = reader()
+    s.httpRequest = function(_, _, _, p)
+        local b = p.bookmarks[1]
+        assert(b.key == key and b.datetime == created and b.datetime_updated == winner)
+        assert(not p.bookmarks[2].datetime_updated)
+        return 200, { matched = true, bookmarks = { upsert = { { key = key, pos = bm.pos, note = 'legacy edit' } } } }
+    end
+    assert(s:syncCurrentDocument())
+    local b = disk[path].annotations[1]
+    assert(b.datetime == created and b.datetime_updated == winner and b.note == 'legacy edit')
+end)
+
+test('same-position server winner replaces stale identity and a cleared note stays cleared', function()
+    local s = reader()
+    s.httpRequest = snapshot
+    assert(s:syncCurrentDocument())
+    local edited = '2026-02-01 00:00:00'
+    s.httpRequest = function()
+        return 200, { matched = true, bookmarks = { upsert = {
+            { key = 'winner', pos = bm.pos, datetime = ann.datetime, datetime_updated = edited, note = '' },
+        } } }
+    end
+    assert(s:syncCurrentDocument())
+    s.httpRequest = function(_, _, _, p)
+        assert(#p.bookmarks == 1 and p.bookmarks[1].key == 'winner', 'duplicated position winner')
+        assert(p.bookmarks[1].datetime_updated == edited and p.bookmarks[1].note == '', 'resent stale note')
+        return 200, { matched = true }
+    end
+    assert(s:syncCurrentDocument())
+end)
+
 test('moved highlight and bookmark get local pages and order before dogear refresh', function()
     disk[path].annotations = { { _spine_key = 'ann', page = '/old', pos0 = '/old', pos1 = '/end', drawer = 'lighten' } }
     local s, ds = reader()
@@ -209,14 +263,24 @@ test('moved highlight and bookmark get local pages and order before dogear refre
         if sort then table.sort(self.annotations, function(a, b) return a.pageno < b.pageno end) end
     end
     s.ui.bookmark = { setDogearVisibility = function() dogear = copy(s.ui.annotation.annotations) end }
+    local counts, calls = {}, 0
+    s.ui.statistics = { data = counts, isEnabled = function() return true end }
+    s.ui.annotation.getNumberOfHighlightsAndNotes = function(self)
+        calls = calls + 1
+        assert(self == s.ui.annotation and self.annotations[1].pageno == 3 and #disk[path].annotations == 2)
+        return 1, 0
+    end
     s.httpRequest = snapshot
     ds.fail = 'false'
     assert(not s:syncCurrentDocument())
-    assert(not dogear and s.ui.annotation.annotations[1].page == '/old')
+    assert(not dogear and s.ui.annotation.annotations[1].page == '/old' and calls == 0)
     ds.fail = nil
     assert(s:syncCurrentDocument())
     assert(dogear and dogear[1].pageno == 3 and dogear[2].pageno == 9, 'dogear saw stale pages or order')
     assert(disk[path].annotations[2].page == ann.pos0 and not disk[path].annotations_externally_modified)
+    assert(calls == 1 and counts.highlights == 1 and counts.notes == 0, 'live counts not refreshed')
+    s.ui.statistics.isEnabled = function() return false end
+    assert(s:syncCurrentDocument() and calls == 1)
 end)
 
 test('redownload restores instead of deleting; subsequent intentional removals sync', function()
@@ -261,8 +325,8 @@ for _, mode in ipairs({'false', 'throw', 'nil'}) do
     end)
 end
 
-local function turn()
-    local s, ds = reader()
+local function turn(file)
+    local s, ds = reader(false, file)
     s:onReaderReady()
     ds:saveSetting('last_xpointer', '/body/6')
     ds:saveSetting('percent_finished', 0.6)
@@ -512,12 +576,287 @@ local function online(closed)
     s.isOnline = function() return true end
     return s
 end
+
+local function wifiReader()
+    device.hasSeamlessWifiToggle = function() return true end
+    device.isAndroid = function() return false end
+    local calls = { checks = 0, dns = 0, prompts = 0, pushes = 0, pulls = 0, enables = 0, disables = 0 }
+    net.isConnected = function() calls.checks = calls.checks+1; return calls.connected == true end
+    net.isWifiOn = function() return calls.on == true end
+    net.isOnline = function() calls.dns = calls.dns+1; return false end
+    net.runWhenConnected = function(_, cb) calls.prompts = calls.prompts+1; calls.manual = cb end
+    net.enableWifi = function(_, cb, interactive)
+        calls.enables = calls.enables+1
+        calls.callback, calls.interactive = cb, interactive
+        if calls.immediate then calls.connected, calls.on = true, true; cb() end
+        return calls.accepted
+    end
+    net.disableWifi = function(_, cb, interactive)
+        calls.disables = calls.disables+1
+        calls.silent = cb == nil and interactive == false
+    end
+    local s = reader(true)
+    s.isOnline = nil -- use the plugin's real connectivity check
+    s.settings:saveSetting('auto_sync_shelf', false)
+    s.isPassiveUpdateCheckDue = function() return false end
+    s.pushActiveAndSessions = function() calls.pushes = calls.pushes+1 end
+    s.pullActiveAndSweep = function() calls.pulls = calls.pulls+1 end
+    return s, calls
+end
+
+test('LAN sync requires no Internet probe and legacy manual callbacks expire on account switch', function()
+    local s, c = wifiReader()
+    local requests = 0
+    s.httpRequest = function() requests = requests+1; return 200, {authorized='OK'} end
+    c.connected = true
+    s:testConnection(); s:onSuspend()
+    assert(requests == 1 and c.pushes == 1 and c.dns == 0 and c.enables+c.disables == 0)
+    s:onResume(); drain()
+    c.connected = false
+    s:testConnection()
+    assert(c.manual and c.dns == 0)
+    c.connected = true
+    c.manual(); c.manual()
+    assert(requests == 2)
+    net.isConnected, net.runWhenConnected = nil, nil
+    local legacy
+    net.runWhenOnline = function(_, cb) legacy = cb end
+    s:testConnection()
+    assert(legacy and c.dns > 0)
+    s.settings:saveSetting('username', 'bob'); s:activateAccount()
+    net.isOnline = function() return true end
+    legacy()
+    assert(requests == 2, 'old request ran under a new account')
+end)
+
+test('offline resume waits passively for association, coalesces network events and stops retrying', function()
+    local s, c = wifiReader()
+    s:onResume()
+    assert(tasks[1] and c.pulls == 0, 'offline resume discarded')
+    table.remove(tasks, 1)()
+    c.connected = true
+    drain()
+    assert(c.pulls == 1, 'missed late association without a network event')
+    s:onResume(); s:onNetworkConnected(); drain()
+    assert(c.pulls == 2)
+    c.connected, c.checks = false, 0
+    s:onResume(); drain()
+    assert(c.checks > 0 and c.checks <= 8 and c.pulls == 2)
+    s:onResume()
+    local stale = assert(tasks[1])
+    s:onSuspend()
+    c.connected = true
+    stale(); drain()
+    assert(c.pulls == 2, 'cancelled wake task survived suspend')
+    assert(c.dns+c.prompts+c.enables+c.disables == 0 and not shown)
+end)
+
+test('sleep Wi-Fi option requires a non-Android seamless device, explicit opt-in and an idle off radio', function()
+    local s, c = wifiReader()
+    local label = 'Enable Wi-Fi to sync before sleep'
+    s:onSuspend()
+    assert(c.enables == 0)
+    action(s, label)
+    for _, reason in ipairs({'android', 'unsupported', 'on', 'pending_connection', 'pending_connectivity_check'}) do
+        device.isAndroid = function() return reason == 'android' end
+        device.hasSeamlessWifiToggle = function() return reason ~= 'unsupported' end
+        if reason == 'android' or reason == 'unsupported' then
+            for _, item in ipairs(s:buildMenuItems()) do assert(item.text ~= label, reason) end
+        end
+        c.on, net[reason] = reason == 'on', true
+        s:onSuspend()
+        net[reason] = nil
+        assert(c.enables+c.disables+c.pushes == 0, reason)
+    end
+end)
+
+for _, mode in ipairs({'async', 'sync', 'busy', 'failure', 'sync failure'}) do
+    test('suspend waits for both acceptance and connection: '..mode, function()
+        disk[config_path].enable_wifi_on_sleep = true
+        local s, c = wifiReader()
+        c.immediate = mode == 'sync' or mode == 'sync failure'
+        if mode ~= 'busy' then c.accepted = mode == 'async' or mode == 'sync' end
+        s:onSuspend()
+        assert(c.enables == 1 and c.callback and c.interactive == false and c.checks <= 2)
+        if not c.immediate then assert(c.pushes+c.disables == 0) end
+        c.on, c.connected = true, true
+        s:onNetworkConnected(); c.callback(); c.callback(); s:onNetworkConnected(); drain()
+        local count = c.accepted and 1 or 0
+        assert(c.pushes == count and c.disables == count and (count == 0 or c.silent))
+        assert(c.pulls == 0 and c.dns == 0)
+    end)
+end
+
+for _, cancel in ipairs({'onResume', 'onCloseDocument', 'onSuspend', 'account'}) do
+    test('stale Wi-Fi callbacks cannot sync or disable after '..cancel, function()
+        disk[config_path].enable_wifi_on_sleep = true
+        local s, c = wifiReader()
+        c.accepted = true
+        s:testConnection()
+        s:onSuspend()
+        local late = assert(c.callback)
+        if cancel == 'account' then
+            s.settings:saveSetting('username', 'bob'); s:activateAccount()
+        else
+            s[cancel](s)
+        end
+        c.connected, c.on = true, true
+        local requests = 0
+        s.httpRequest = function() requests = requests+1; return 200 end
+        late(); c.manual()
+        assert(requests+c.pushes+c.disables == 0)
+    end)
+end
+
 local function receipt(p)
     local status = p.summary and p.summary.status
     return 200, { document = p.document, accepted = #p.pages, finished = status == 'complete', on_hold = status == 'abandoned' }
 end
 local full, notes = 'Upload full reading history', 'Upload saved highlights and bookmarks'
 local finished = { status = 'complete', modified = '2020-02-29' }
+
+local function sweepRequests(s, revision, reply)
+    local posts = {}
+    s.httpRequest = function(_, _, url, p)
+        if url:match('/batch$') then
+            return 200, { books = { [hash] = { latest_revision = revision, timestamp = now,
+                progress = '/remote', percentage = .9 } } }
+        end
+        assert(url:match('/sync/'..hash..'$'), url)
+        posts[#posts+1] = p
+        return 200, reply or { matched = true }
+    end
+    return posts
+end
+
+test('closed edits retry failed persistence, refresh native counts and settle at unchanged revision', function()
+    disk[path].doc_props = { title = 'Title', authors = 'Author' }
+    disk[path].partial_md5_checksum = hash
+    local s = reader(true)
+    local _, reply = snapshot()
+    local posts = sweepRequests(s, 7, reply)
+    local module = 'apps/reader/modules/readerannotation'
+    local updates, counts = {}, 0
+    mods[module] = { getNumberOfHighlightsAndNotes = function(self, list)
+        counts = counts + 1
+        assert(self == mods[module] and #disk[path].annotations == #list)
+        if #list == 2 then return 1, 1 end
+        return 0, 0
+    end }
+    s.ui = { bookinfo = { extendProps = function(props, file)
+        assert(file == path and props.title == 'Title')
+        props.title = 'Extended'
+    end }, statistics = { updateBookAnnotationsNumber = function(_, props, digest, h, n)
+        updates[#updates+1] = { props = props, digest = digest, h = h, n = n }
+    end } }
+    assert(s:syncInProgressBooks())
+    local list = disk[path].annotations
+    list[1], list[2] = list[2], list[1]
+    list[1].display_only = 'ignored'
+    assert(s:syncInProgressBooks() and #posts == 1, 'replayed remote merge or local reorder')
+    list[2].color = 'blue'
+    reply.annotations, reply.bookmarks = { delete = { 'ann' } }, nil
+    fail_sidecar = 'false'
+    assert(s:syncInProgressBooks() and #posts == 2, 'missed metadata-only edit')
+    assert(#disk[path].annotations == 2 and counts == 1 and #updates == 1 and updates[1].n == 1)
+    fail_sidecar = nil
+    assert(s:syncInProgressBooks() and #posts == 3 and posts[3].annotations[1].color == 'blue')
+    assert(#disk[path].annotations == 1 and #updates == 2 and updates[2].h == 0 and updates[2].n == 0)
+    assert(updates[2].digest == hash and updates[2].props.title == 'Extended' and disk[path].doc_props.title == 'Title')
+    assert(s:syncInProgressBooks() and #posts == 3)
+    disk[path].annotations = {}
+    assert(s:syncInProgressBooks() and #posts == 4 and posts[4].known_bookmark_keys[1] == 'bm')
+    assert(not posts[4].bookmarks and #updates == 2)
+    assert(s:syncInProgressBooks() and #posts == 4)
+    mods[module] = nil
+end)
+
+test('legacy key baseline reconciles once; failed or unrelated receipts cannot acknowledge local notes', function()
+    local s = reader(true)
+    disk[path].spine_sync = { scope = s.scope, document = hash, revision = 4,
+        bookmark_keys = { 'bm' }, annotation_keys = {} }
+    disk[path].annotations = { { _spine_key = 'bm', page = bm.pos, note = 'offline' } }
+    local reply = { matched = true, document = other }
+    local posts = sweepRequests(s, 4, reply)
+    assert(s:syncInProgressBooks() and #posts == 1, 'missed pre-upgrade note')
+    reply.document, reply.matched = hash, false
+    assert(s:syncInProgressBooks() and #posts == 2)
+    reply.matched = true
+    assert(s:syncInProgressBooks() and #posts == 3 and posts[3].bookmarks[1].note == 'offline')
+    assert(s:syncInProgressBooks() and #posts == 3)
+    disk[path].annotations[1].datetime_updated = '2026-02-01 01:02:03'
+    assert(s:syncInProgressBooks() and #posts == 4, 'missed timestamp-only edit')
+    disk[path].annotations[1].note = 'changed'
+    assert(s:syncInProgressBooks() and #posts == 5, 'missed same-key edit')
+end)
+
+test('absent or damaged annotations cannot delete; replacement, checksum and ownership block uploads', function()
+    local s = reader(true)
+    s.httpRequest = snapshot
+    assert(s:syncClosedBookAnnotations(path, hash))
+    local original = copy(disk[path])
+    local attempted = sweepRequests(s, 10)
+    mods.docsettings.open = function() return { readSetting = function() error('cannot read sidecar') end } end
+    local ok, result = pcall(s.syncInProgressBooks, s)
+    mods.docsettings.open = open
+    assert(ok and result and #attempted == 0, 'unreadable sidecar interrupted sweep')
+    for _, bad in ipairs({ false, 'broken', { {} }, { [2] = { page = bm.pos } } }) do
+        disk[path] = copy(original)
+        disk[path].annotations = bad or nil
+        local posts = sweepRequests(s, 10)
+        assert(s:syncInProgressBooks())
+        for _, p in ipairs(posts) do noDeletes(p) end
+    end
+    for _, bad in ipairs({ 'checksum', 'account', 'document', 'replacement' }) do
+        disk[path] = copy(original)
+        disk[path].annotations = {}
+        if bad == 'checksum' then disk[path].partial_md5_checksum = other
+        elseif bad == 'account' then disk[path].spine_sync.scope = 'bob'
+        elseif bad == 'document' then disk[path].spine_sync.document = other
+        else files[path].digest = other end -- same size/mtime as cached file
+        local posts = sweepRequests(s, 10)
+        assert(s:syncInProgressBooks() and #posts == 0, bad)
+    end
+end)
+
+for _, status in ipairs({ 'complete', 'abandoned' }) do
+    test('resume exchanges offline annotations once without moving '..status..' books', function()
+        disk[path].summary = { status = status, modified = finished.modified }
+        disk[path].annotations = { { page = bm.pos, note = 'new' } }
+        local s = online(true)
+        local posts = sweepRequests(s, 0)
+        s:onResume(); drain()
+        assert(#posts == 1 and posts[1].bookmarks[1].note == 'new')
+        noDeletes(posts[1])
+        now = now + 60
+        s:onResume(); drain()
+        assert(#posts == 1 and disk[path].last_xpointer == '/body/1' and disk[path].percent_finished == .1)
+        assert(disk[path].summary.status == status and disk[path].summary.modified == finished.modified)
+    end)
+end
+
+test('wake caps annotation requests and rotates past failures across restarts', function()
+    local books, seen = {}, {}
+    for i = 1, 5 do
+        local file, digest = '/books/'..i..'.epub', ('%032x'):format(i)
+        history[i] = { file = file }
+        files[file] = { digest = digest, size = 100 }
+        disk[file] = { annotations = { { page = '/saved' } } }
+        books[digest] = { latest_revision = 1 }
+    end
+    for i = 1, 3 do
+        local s, posts = online(true), 0
+        s.httpRequest = function(_, _, url)
+            if url:match('/batch$') then return 200, { books = books } end
+            seen[url:match('/sync/(%x+)$')] = true
+            posts = posts + 1
+            return 503
+        end
+        s:onResume(); drain()
+        assert(posts <= 2, 'wake attempted too many full exchanges')
+    end
+    for digest in pairs(books) do assert(seen[digest], 'starved a later book') end
+end)
 
 test('rolling cutoff never issues a second ID for the tail of a checkpoint', function()
     local t = now-90*86400
@@ -584,6 +923,408 @@ local function addBook()
     disk[second_path] = { summary = copy(finished), annotations = { { page = '/second' } } }
     history[#history+1] = { file = second_path }
 end
+
+local function progressRequests(s, reply)
+    local trace = { methods = '', puts = {} }
+    s.httpRequest = function(_, method, url, p)
+        if url:match('/batch$') then return 200, { books = {} } end
+        if not url:match('/syncs/progress') then return snapshot() end
+        trace.methods = trace.methods .. method
+        if method == 'PUT' then table.insert(trace.puts, p) end
+        return reply(method, p)
+    end
+    return trace
+end
+
+for _, hook in ipairs({'onReaderReady', 'onNetworkConnected', 'onResume'}) do
+    test(hook..' retries only the latest offline turn before pulling', function()
+        turn()
+        local s, ds = reader()
+        if hook ~= 'onReaderReady' then
+            s:onReaderReady()
+            ds:saveSetting('last_xpointer', '/body/7')
+            ds:saveSetting('percent_finished', .7)
+            s:onPageUpdate(7)
+            now = now + 20
+        end
+        local calls = progressRequests(s, function(method, p)
+            if method == 'PUT' then return 200, {accepted=true, timestamp=p.timestamp} end
+            return 200, {timestamp=now-121, progress='/body/3', percentage=.3}
+        end)
+        s.isOnline = function() return true end
+        s[hook](s); drain()
+        local p = calls.puts[1]
+        assert(calls.methods == 'PUTGET', calls.methods)
+        local reopened = hook == 'onReaderReady'
+        assert(p.timestamp == now-(reopened and 100 or 20) and p.progress == (reopened and '/body/6' or '/body/7'))
+        assert(s:getCurrentProgress() == p.progress and not reader(true):getProgressState(hash).dirty)
+        local again = online()
+        local next_calls = progressRequests(again, function() return 200, {} end)
+        again:onReaderReady(); again:onCloseDocument()
+        assert(next_calls.methods == 'GET', 'uploaded without another turn')
+    end)
+end
+
+test('failed live retry survives restart; rejection fetches the winner once', function()
+    local s, ds = reader()
+    s:onReaderReady()
+    ds:saveSetting('last_xpointer', '/body/5')
+    ds:saveSetting('percent_finished', .5)
+    s:onPageUpdate(5)
+    s.isOnline = function() return true end
+    local failed = progressRequests(s, function() return nil, nil, 'timeout' end)
+    s:onResume(); drain()
+    assert(failed.methods == 'PUT' and reader(true):getProgressState(hash).pending.progress == '/body/5')
+    now = now + 60
+    s = online()
+    local calls = progressRequests(s, function(method)
+        if method == 'PUT' then return 200, {accepted=false, timestamp=now} end
+        return 200, {timestamp=now, progress='/body/8', percentage=.8}
+    end)
+    s:onReaderReady()
+    assert(calls.methods == 'PUTGET' and calls.puts[1].timestamp == now-60)
+    assert(disk[path].last_xpointer == '/body/8' and not reader(true):getProgressState(hash).dirty)
+end)
+
+test('a legacy retry receipt cannot assign a newer winner timestamp to a stale turn', function()
+    turn()
+    local s = online()
+    local calls = progressRequests(s, function(method)
+        if method == 'PUT' then return 200, {timestamp=now} end
+        return 200, {timestamp=now, progress='/body/8', percentage=.8}
+    end)
+    s:onReaderReady()
+    assert(calls.methods == 'PUTGET' and disk[path].last_xpointer == '/body/8')
+end)
+
+test('suspend reconciles a rejected zero turn only at or beyond the receipt', function()
+    local s, ds = reader()
+    s:onReaderReady()
+    ds:saveSetting('last_xpointer', '/body/0')
+    ds:saveSetting('percent_finished', 0)
+    s:onPageUpdate(1)
+    local stale = true
+    local calls = progressRequests(s, function(method)
+        if method == 'PUT' then return 200, {accepted=false, timestamp=now-10} end
+        if stale then return 200, {timestamp=now-11, progress='/body/3', percentage=.3} end
+        return 200, {timestamp=now-10, progress='/body/8', percentage=.8}
+    end)
+    s.isOnline = function() return true end
+    s:onSuspend()
+    assert(calls.methods == 'PUTGET' and reader(true):getProgressState(hash).pending.progress == '/body/0')
+    stale = false
+    s:onResume(); drain()
+    assert(s:getCurrentProgress() == '/body/8' and disk[path].last_xpointer == '/body/8')
+    s:onPageUpdate(8); s:onSuspend()
+    assert(calls.methods == 'PUTGETPUTGET' and reader(true):getProgressTimestamp(hash) == now-10)
+end)
+
+test('closed retry honors an equal-time rejection and does not repeat it', function()
+    turn()
+    local s = online(true)
+    local calls = progressRequests(s, function(method)
+        if method == 'PUT' then return 200, {accepted=false, timestamp=now-100} end
+        return 200, {timestamp=now-100, progress='/body/8', percentage=.8}
+    end)
+    fail_sidecar = 'false'
+    s:onResume(); drain()
+    assert(calls.methods == 'PUTGET' and reader(true):getProgressState(hash).dirty)
+    fail_sidecar = nil
+    now = now + 100
+    s:onResume(); drain()
+    assert(disk[path].last_xpointer == '/body/8' and not reader(true):getProgressState(hash).dirty)
+    now = now + 100
+    s:onResume(); drain()
+    assert(calls.methods == 'PUTGET', calls.methods)
+end)
+
+test('a delayed rejection prompt cannot replace a new offline turn', function()
+    turn()
+    disk[config_path].auto_apply_progress = false
+    local s = online()
+    local calls = progressRequests(s, function(method)
+        if method == 'PUT' then return 200, {accepted=false, timestamp=now-101} end
+        return 200, {timestamp=now-101, progress='/body/8', percentage=.8}
+    end)
+    s:onReaderReady()
+    assert(shown and shown.ok_callback and s:getCurrentProgress() == '/body/6')
+    local accept = shown.ok_callback
+    s.isOnline = function() return false end
+    s.ui.doc_settings:saveSetting('last_xpointer', '/body/7')
+    s:onPageUpdate(7); accept(); s:onCloseDocument()
+    assert(calls.methods == 'PUTGET' and reader(true):getProgressState(hash).pending.progress == '/body/7')
+end)
+
+test('closed winner waits for confirmation and a newer offer survives an offline reopen', function()
+    turn()
+    disk[config_path].auto_apply_progress = false
+    local manager = online(true)
+    local retry = progressRequests(manager, function(method)
+        if method == 'PUT' then return 200, {accepted=false, timestamp=now-101} end
+        return 200, {timestamp=now-101, progress='/body/8', percentage=.8}
+    end)
+    manager:onResume(); drain()
+    assert(retry.methods == 'PUTGET' and disk[path].last_xpointer == '/body/6')
+    local s = online()
+    local calls = progressRequests(s, function()
+        return 200, {timestamp=now, progress='/body/9', percentage=.9}
+    end)
+    s:onReaderReady()
+    assert(shown and shown.ok_callback and s:getCurrentProgress() == '/body/6')
+    s:onCloseDocument()
+    assert(calls.methods == 'GET', calls.methods)
+    shown = nil
+    s = reader()
+    s:onReaderReady()
+    assert(shown and shown.ok_callback and s:getCurrentProgress() == '/body/6')
+    shown.ok_callback()
+    assert(disk[path].last_xpointer == '/body/9' and not reader(true):getProgressState(hash).dirty)
+end)
+
+for _, hook in ipairs({'suspend', 'periodic', 'close'}) do
+    test(hook..' verifies a legacy receipt after a failed reconnect PUT', function()
+        disk[config_path].periodic_sync_pages = 1
+        local s, ds = reader()
+        s:onReaderReady()
+        s.isOnline = function() return true end
+        s:onNetworkConnected()
+        ds:saveSetting('last_xpointer', '/body/5')
+        ds:saveSetting('percent_finished', .5)
+        s:onPageUpdate(5)
+        local failed = progressRequests(s, function() return 503 end)
+        table.remove(tasks, 1)() -- reconnect before the idle push
+        assert(failed.methods == 'PUT')
+        local turn_ts = now
+        if hook ~= 'close' then now = now + 60 end -- close can tie the turn's timestamp
+        local calls = progressRequests(s, function(method)
+            if method == 'PUT' then return 200, {timestamp=now} end
+            return 200, {timestamp=now, progress='/body/8', percentage=.8}
+        end)
+        if hook == 'suspend' then s:onSuspend()
+        elseif hook == 'close' then s:onCloseDocument()
+        else drain() end
+        assert(calls.methods == 'PUTGET' and calls.puts[1].timestamp == turn_ts, calls.methods)
+        assert(disk[path].last_xpointer == '/body/8' and not reader(true):getProgressState(hash).dirty)
+        s:onPageUpdate(8); s:onCloseDocument()
+        assert(#calls.puts == 1)
+    end)
+end
+
+test('a stale GET newer than the turn is not proof of a legacy retry winner', function()
+    turn()
+    local s = online()
+    local calls = progressRequests(s, function(method)
+        if method == 'PUT' then return 200, {timestamp=now} end
+        return 200, {timestamp=now-1, progress='/body/3', percentage=.3}
+    end)
+    s:onReaderReady()
+    assert(calls.methods == 'PUTGET' and s:getCurrentProgress() == '/body/6')
+    assert(reader(true):getProgressState(hash).pending.progress == '/body/6')
+end)
+
+test('file manager and another book rotate one pending closed retry even after a failure', function()
+    local manager = online(true) -- survives the reader closing
+    addBook()
+    disk[second_path] = copy(disk[path])
+    turn(); turn(second_path)
+    history[1], history[2] = nil, nil
+    local failed = progressRequests(manager, function() return 503 end)
+    manager:onNetworkConnected(); drain()
+    assert(failed.methods == 'PUT', failed.methods)
+    local s = online(true)
+    local next_calls = progressRequests(s, function(_, p) return 200, {accepted=true, timestamp=p.timestamp} end)
+    s:onResume(); drain()
+    assert(next_calls.methods == 'PUT' and next_calls.puts[1].document ~= failed.puts[1].document)
+    local pending = failed.puts[1].document
+    s = reader(false, pending == hash and second_path or path)
+    s.isOnline = function() return true end
+    local calls = progressRequests(s, function(method, p)
+        if method == 'PUT' then return 200, {accepted=true, timestamp=p.timestamp} end
+        return 200, {}
+    end)
+    s:onReaderReady()
+    assert(calls.methods == 'PUTGET' and calls.puts[1].document == pending)
+    assert(calls.puts[1].progress == '/body/6' and calls.puts[1].timestamp == now-(pending == hash and 200 or 100))
+    assert(not reader(true):getProgressState(pending).dirty)
+end)
+
+test('closed retry requires matching file, sidecar, account and no explicit mark', function()
+    turn()
+    local original = copy(disk[path])
+    local function retry()
+        local s = online(true)
+        local calls = progressRequests(s, function(method)
+            if method == 'PUT' then return 200, {accepted=false, timestamp=now} end
+            return 200, {timestamp=now, progress='/body/9', percentage=.9}
+        end)
+        s:onResume(); drain()
+        return calls.methods
+    end
+    files[path].digest = other
+    assert(retry() == '')
+    files[path].digest = hash
+    for _, bad in ipairs({{}, {partial_md5_checksum=other, spine_sync=original.spine_sync},
+            {spine_sync={scope='bob', document=hash}}, {summary=finished, spine_sync=original.spine_sync},
+            {summary={status='abandoned'}, spine_sync=original.spine_sync}}) do
+        disk[path] = bad
+        assert(retry() == '')
+    end
+    disk[path] = original
+    disk[config_path].username = 'bob'
+    assert(retry() == '')
+    disk[config_path].username = 'alice'
+    assert(retry() == 'PUTGET' and disk[path].last_xpointer == '/body/9')
+    assert(not reader(true):getProgressState(hash).dirty)
+end)
+
+local function downloadPercent()
+    disk[path] = nil
+    local remote = {partial_md5=hash, percentage=.375, timestamp=100}
+    reader(true):seedDownloadedBookState(path, remote)
+    return remote
+end
+
+-- The reader opens at a locator, not the file manager's percent_finished.
+local function rollingReader()
+    local s, ds = reader()
+    local events = {}
+    local page = tonumber((ds:readSetting('last_xpointer') or ''):match('/(%d+)$')) or 1
+    s.jumpToRemoteProgress = nil
+    s.ui.document.getXPointer = function() return '/body/'..page end
+    s.ui.document.getPageCount = function() return 200 end
+    s.ui.getCurrentPage = function() return page end
+    s.ui.handleEvent = function(_, e)
+        events[#events+1] = e
+        if e.name == 'GotoPercent' then page = e.value * 2; s:onPageUpdate(page) end
+    end
+    return s, events, ds
+end
+
+for _, choice in ipairs({'auto', 'sync', 'keep'}) do
+    test('accepted retry restores a stale opening position: '..choice, function()
+        turn()
+        disk[path].last_xpointer, disk[path].percent_finished = '/body/1', .1
+        disk[config_path].auto_apply_progress = choice == 'auto'
+        local s, events = rollingReader()
+        s.ui.document.getPageCount = function() return 10 end
+        s.ui.handleEvent = function(_, e)
+            events[#events+1] = e
+            s.ui.document.getXPointer = function() return e.value end
+            s.ui.getCurrentPage = function() return 6 end
+            s:onPageUpdate(6)
+        end
+        s.isOnline = function() return true end
+        local calls = progressRequests(s, function(method)
+            if method == 'PUT' then return 200, {accepted=true, timestamp=now} end
+            return 200, {timestamp=now, progress='/body/6', percentage=.6}
+        end)
+        s:onReaderReady()
+        assert(calls.methods == 'PUTGET' and calls.puts[1].progress == '/body/6')
+        if choice ~= 'auto' then
+            assert(#events == 0 and shown and shown.ok_callback and disk[path].last_xpointer == '/body/1')
+            if choice == 'sync' then shown.ok_callback() else shown.cancel_callback() end
+        end
+        local expected = choice == 'keep' and '/body/1' or '/body/6'
+        assert(s:getCurrentProgress() == expected and disk[path].last_xpointer == expected)
+        assert(#events == (choice == 'keep' and 0 or 1))
+        s:onPageUpdate(); s:onSuspend(); s:onCloseDocument()
+        assert(calls.methods == 'PUTGET' and not reader(true):getProgressState(hash).dirty)
+    end)
+end
+
+for _, connected in ipairs({false, true}) do
+    test('first open applies percentage seed once, online='..tostring(connected), function()
+        local remote = downloadPercent()
+        local s, events = rollingReader()
+        s.isOnline = function() return connected end
+        local calls = progressRequests(s, function() return 200, remote end)
+        s:onReaderReady(); drain()
+        assert(#events == 1 and events[1].name == 'GotoPercent' and events[1].value == 37.5)
+        s:onCloseDocument()
+        assert(calls.methods == (connected and 'GET' or ''))
+        assert(disk[path].last_xpointer == '/body/75' and not disk[path].last_percent)
+        s, events = rollingReader()
+        s:onReaderReady()
+        assert(#events == 0 and s:getProgressTimestamp(hash) == 100 and not s:getProgressState(hash).dirty)
+    end)
+end
+
+test('a no-op event or failed sidecar write leaves the seed retryable', function()
+    downloadPercent()
+    local s = rollingReader()
+    s.ui.handleEvent = noop
+    s:onReaderReady()
+    assert(reader(true):getProgressTimestamp(hash) == 0, 'acknowledged a no-op')
+    fail_sidecar = 'false'
+    s = rollingReader()
+    s:onReaderReady()
+    assert(s:getCurrentProgress() == '/body/75' and reader(true):getProgressTimestamp(hash) == 0)
+    s:onPageUpdate(75); s:onSaveSettings()
+    assert(not reader(true):getProgressState(hash).dirty, 'remote refresh became an upload')
+    fail_sidecar = nil
+    s = rollingReader()
+    s:onReaderReady()
+    assert(disk[path].last_xpointer == '/body/75' and reader(true):getProgressTimestamp(hash) == 100)
+end)
+
+for _, choice in ipairs({'sync', 'keep', 'turn'}) do
+    test('percentage seed confirmation: '..choice, function()
+        disk[config_path].auto_apply_progress = false
+        local remote = downloadPercent()
+        local s, events = rollingReader()
+        s.isOnline = function() return true end
+        progressRequests(s, function() return 200, remote end)
+        s:onReaderReady()
+        assert(shown and shown.ok_callback and #events == 0 and s:getProgressTimestamp(hash) == 0)
+        if choice == 'turn' then
+            s.ui.document.getXPointer = function() return '/body/3' end
+            s:onPageUpdate(3)
+        end
+        if choice == 'keep' then shown.cancel_callback() else shown.ok_callback() end
+        s:onSaveSettings()
+        assert(#events == (choice == 'sync' and 1 or 0))
+        local saved = reader(true):getProgressState(hash)
+        if choice == 'turn' then assert(saved.pending.progress == '/body/3' and saved.timestamp == 0)
+        else assert(saved.timestamp == 100 and disk[path].last_xpointer == (choice == 'sync' and '/body/75' or '/body/1')) end
+    end)
+end
+
+test('equal timestamp restores an empty replacement without replaying an older seed', function()
+    downloadPercent()
+    rollingReader():onReaderReady()
+    local remote = downloadPercent()
+    remote.progress = '' -- GET serializes a missing locator as an empty string
+    reader(true):seedDownloadedBookState(path, {partial_md5=hash, percentage=.9, timestamp=99})
+    local s, events = rollingReader()
+    s.isOnline = function() return true end
+    progressRequests(s, function() return 200, remote end)
+    s:onReaderReady()
+    assert(#events == 1 and events[1].value == 37.5 and disk[path].last_xpointer == '/body/75')
+end)
+
+test('reconnect supersedes a stale offline confirmation', function()
+    disk[config_path].auto_apply_progress = false
+    downloadPercent()
+    local s, events = rollingReader()
+    s:onReaderReady()
+    local stale = shown.ok_callback
+    s.isOnline = function() return true end
+    progressRequests(s, function() return 200, {timestamp=101, percentage=.6} end)
+    s:onNetworkConnected(); drain()
+    stale()
+    assert(#events == 0 and s:getProgressTimestamp(hash) == 0)
+    shown.ok_callback()
+    assert(#events == 1 and events[1].value == 60 and s:getProgressTimestamp(hash) == 101)
+end)
+
+test('newer online position supersedes the seed without an intermediate jump', function()
+    downloadPercent()
+    local s, events = rollingReader()
+    s.isOnline = function() return true end
+    progressRequests(s, function() return 200, {timestamp=101, percentage=.6} end)
+    s:onReaderReady()
+    assert(#events == 1 and events[1].value == 60 and disk[path].last_xpointer == '/body/120')
+end)
 
 test('old holds require confirmed history and wait for timer receipts', function()
     disk[path].summary = { status = 'abandoned', modified = '2020-02-29' }
@@ -894,6 +1635,90 @@ test('close retries bad receipts across restarts, drains equal-time rows once an
     assert(#posts == 5, 'missing upload, replay or invalid receipt acknowledged')
     for i = 1, 4 do assert(#posts[i] == 500 and posts[i][1].page == 1) end
     assert(#posts[5] == 2 and posts[5][1].page == 501)
+end)
+
+test('rolling timer repair finds older merges after restart, retries bad receipts and yields to new rows and marks', function()
+    for i = 1, 1100 do rows[i] = {hash, now-10000, 5, i, 1200} end
+    rows[1][2] = now-90*86400
+    local posts = {}
+    local function pass(fail)
+        local before, s = #posts, online()
+        s.httpRequest = function(_, _, _, p)
+            posts[#posts+1] = p
+            if fail then return 200, {document=hash, accepted=0, finished=false} end
+            return receipt(p)
+        end
+        local ok = s:pushRecentPages(false)
+        assert(#posts <= before+1 and #posts[#posts].pages <= 500)
+        return ok
+    end
+    for i = 1, 8 do assert(pass()) end
+    assert(#posts == 3, 'unchanged batches replayed')
+    now = now+1
+    rows[1][3], rows[720][3] = 30, 17
+    for i = 1, 5 do if not pass(true) then break end end
+    assert(#posts == 4, 'missed in-place growth beyond first chunk')
+    rows[1101] = {hash, now-30, 9, 1101, 1200}
+    disk[path].summary = {status='complete', modified='2023-11-14'}
+    assert(pass() and posts[5].summary and posts[5].pages[1].page == 1101)
+    for i = 1, 8 do assert(pass()) end
+    assert(#posts == 6, 'failed repair lost or replayed')
+    for _, i in ipairs({4, 6}) do
+        local p = posts[i].pages[1]
+        assert(#posts[i].pages == 1 and p.page == 720 and p.total_pages == 1200
+            and p.start_time == rows[720][2] and p.duration == 17)
+    end
+end)
+
+test('a book with new timers every pass still repairs old growth without displacing fresh rows', function()
+    for i = 1, 502 do rows[i] = {hash, now-3000+i, 2} end
+    local s, posts = online(), {}
+    s.httpRequest = pageRequests(posts)
+    assert(s:pushRecentPages(true)); assert(s:pushRecentPages(true))
+    rows[1][3], rows[2][3] = 15, 10
+    local repairs = {}
+    for _, fresh in ipairs({499, 1, 1, 1, 1}) do
+        local before, first = #posts, #rows+1
+        for i = first, first+fresh-1 do rows[i] = {hash, now-3000+i, 2} end
+        assert(s:pushRecentPages(true))
+        local pages = posts[#posts].pages
+        assert(#posts == before+1 and #pages <= 500)
+        for i = 1, fresh do assert(pages[i].start_time == rows[first+i-1][2]) end
+        for i = fresh+1, #pages do repairs[#repairs+1] = pages[i].duration end
+    end
+    assert(#repairs == 2 and repairs[1] == 15 and repairs[2] == 10, 'continuous reading starved repairs')
+end)
+
+test('rejected repair stays separate from the next forward upload', function()
+    rows = {{hash, now-40, 2}, {hash, now-30, 2}}
+    local s, posts = online(), {}
+    s.httpRequest = pageRequests(posts)
+    assert(s:pushRecentPages(true))
+    rows[1][3] = 12
+    s.httpRequest = function() return 503 end
+    assert(not s:pushRecentPages(true))
+    rows[3] = {hash, now-20, 2}
+    s = online(); s.httpRequest = pageRequests(posts)
+    assert(s:pushRecentPages(true))
+    assert(#posts[2].pages == 1 and posts[2].pages[1].start_time == now-20)
+    assert(s:pushRecentPages(true))
+    assert(#posts[3].pages == 1 and posts[3].pages[1].duration == 12)
+end)
+
+test('older merges respect account row boundary and do not preempt another book', function()
+    rows = {{hash, now+10, 4}}
+    local s = online(true)
+    s.settings:saveSetting('username', 'bob'); s:activateAccount()
+    now = now+100
+    rows[2], rows[3] = {hash, now-30, 4}, {hash, now-20, 4}
+    local posts = {}
+    s.httpRequest = pageRequests(posts)
+    assert(s:pushRecentPages(false) and #posts[1].pages == 2)
+    rows[1][3], rows[2][3] = 10, 12
+    rows[4] = {other, now-10, 5}
+    for i = 1, 5 do assert(s:pushRecentPages(false)) end
+    assert(posts[2].document == other)
+    assert(#posts == 3 and #posts[3].pages == 1 and posts[3].pages[1].duration == 12)
 end)
 
 test('Finished blocks pending progress even on suspend; stale receipt retries, invalid dates stay local', function()

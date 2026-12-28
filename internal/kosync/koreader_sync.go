@@ -43,12 +43,13 @@ type koSyncAnnotation struct {
 }
 
 type koSyncBookmark struct {
-	Key      string `json:"key"`
-	Datetime string `json:"datetime"`
-	Pos      string `json:"pos"`
-	Note     string `json:"note,omitempty"`
-	Chapter  string `json:"chapter,omitempty"`
-	PageNo   *int   `json:"pageno,omitempty"`
+	Key             string  `json:"key"`
+	Datetime        string  `json:"datetime"`
+	DatetimeUpdated *string `json:"datetime_updated,omitempty"`
+	Pos             string  `json:"pos"`
+	Note            string  `json:"note,omitempty"`
+	Chapter         string  `json:"chapter,omitempty"`
+	PageNo          *int    `json:"pageno,omitempty"`
 }
 
 type koSyncAnnotationDelta struct {
@@ -465,6 +466,7 @@ func (h *Handler) handleKOReaderSync(w http.ResponseWriter, r *http.Request) {
 	}
 
 	incomingBmKeys := make(map[string]struct{}, len(req.Bookmarks))
+	matchedBmIDs := make(map[uuid.UUID]struct{}, len(req.Bookmarks))
 	for _, bm := range req.Bookmarks {
 		pos := strings.TrimSpace(bm.Pos)
 		if pos == "" || len(pos) > BookmarkXPathMax {
@@ -493,6 +495,26 @@ func (h *Handler) handleKOReaderSync(w http.ResponseWriter, r *http.Request) {
 			existing = bmByID[bmID]
 		}
 
+		var dtUpdated *string
+		if bm.DatetimeUpdated != nil {
+			value := strings.TrimSpace(*bm.DatetimeUpdated)
+			if _, ok := FromKODatetime(value); ok {
+				dtUpdated = &value
+			}
+		}
+		if existing != nil {
+			if existing.Deleted {
+				continue
+			}
+			// Protect every key alias of the matched row, even if we reject the edit.
+			matchedBmIDs[existing.ID] = struct{}{}
+			// Only a newer edit can replace a timestamped note. The response
+			// includes the stored bookmark even when we skip this write.
+			if stored := existing.KODatetimeUpdated; stored != nil && (dtUpdated == nil || *dtUpdated <= *stored) {
+				continue
+			}
+		}
+
 		title := strings.TrimSpace(bm.Note)
 		if title == "" {
 			title = strings.TrimSpace(bm.Chapter)
@@ -512,11 +534,8 @@ func (h *Handler) handleKOReaderSync(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if existing != nil {
-			if existing.Deleted {
-				// Server deletion wins; client will receive this key in bookmarks.delete.
-				continue
-			}
-			if existing.Title == title && existing.XPath == pos && (pp == 0 || existing.PP == pp) {
+			unchanged := existing.Title == title && existing.XPath == pos && (pp == 0 || existing.PP == pp)
+			if dtUpdated == nil && unchanged {
 				continue
 			}
 			effPP := existing.PP
@@ -527,13 +546,14 @@ func (h *Handler) handleKOReaderSync(w http.ResponseWriter, r *http.Request) {
 				`UPDATE bookmarks
 				 SET book_id = COALESCE(book_id, ?),
 				     xpath = ?, title = ?, name = ?, summary = ?, pp = ?,
-				     ko_key = ?, ko_datetime = ?,
+				     ko_key = COALESCE(NULLIF(ko_key, ''), ?), ko_datetime = COALESCE(NULLIF(ko_datetime, ''), ?),
+				     ko_datetime_updated = ?,
 				     revision = nextval('sync_revision_seq'),
 				     updated_at = NOW()
 				 WHERE id = ?`,
 				db.NullUUID(bookIDPtr),
 				pos, title, name, summary, effPP,
-				key, dt,
+				key, dt, dtUpdated,
 				existing.ID,
 			).ToPgsql()
 			if err != nil {
@@ -545,6 +565,7 @@ func (h *Handler) handleKOReaderSync(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
 				return
 			}
+			existing.KODatetimeUpdated = dtUpdated // Later entries may match the same row.
 			continue
 		}
 
@@ -568,10 +589,10 @@ func (h *Handler) handleKOReaderSync(w http.ResponseWriter, r *http.Request) {
 		insQ, insArgs, err := bqb.New(
 			`INSERT INTO bookmarks (
 				user_id, book_id, document_hash, bookmark_id, revision, deleted,
-				xpath, percentage, summary, si, pc, pp, name, title, ko_key, ko_datetime
+				xpath, percentage, summary, si, pc, pp, name, title, ko_key, ko_datetime, ko_datetime_updated
 			 ) VALUES (
 				?, ?, ?, ?, nextval('sync_revision_seq'), FALSE,
-				?, ?, ?, ?, 0, ?, ?, ?, ?, ?
+				?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?
 			 )
 			 ON CONFLICT (user_id, document_hash, bookmark_id) DO UPDATE SET
 				book_id = COALESCE(bookmarks.book_id, EXCLUDED.book_id),
@@ -582,13 +603,13 @@ func (h *Handler) handleKOReaderSync(w http.ResponseWriter, r *http.Request) {
 				pp = EXCLUDED.pp,
 				name = EXCLUDED.name,
 				title = EXCLUDED.title,
-				ko_key = EXCLUDED.ko_key,
-				ko_datetime = EXCLUDED.ko_datetime,
+				ko_datetime_updated = EXCLUDED.ko_datetime_updated,
 				revision = nextval('sync_revision_seq'),
 				updated_at = NOW()
-			 WHERE bookmarks.deleted = FALSE`,
+			 WHERE NOT bookmarks.deleted
+			   AND (bookmarks.ko_datetime_updated IS NULL OR EXCLUDED.ko_datetime_updated > bookmarks.ko_datetime_updated)`,
 			user.ID, db.NullUUID(bookIDPtr), docLower, bmID,
-			pos, pct, summary, si, pp, name, title, key, dt,
+			pos, pct, summary, si, pp, name, title, key, dt, dtUpdated,
 		).ToPgsql()
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
@@ -612,6 +633,9 @@ func (h *Handler) handleKOReaderSync(w http.ResponseWriter, r *http.Request) {
 		}
 		existing := bmByKey[knownKey]
 		if existing == nil || existing.Deleted {
+			continue
+		}
+		if _, matched := matchedBmIDs[existing.ID]; matched {
 			continue
 		}
 		delQ, delArgs, err := bqb.New(
@@ -755,11 +779,12 @@ func (h *Handler) handleKOReaderSync(w http.ResponseWriter, r *http.Request) {
 			pageNo = &p
 		}
 		bmUpserts = append(bmUpserts, koSyncBookmark{
-			Key:      key,
-			Datetime: dt,
-			Pos:      b.XPath,
-			Note:     note,
-			PageNo:   pageNo,
+			Key:             key,
+			Datetime:        dt,
+			DatetimeUpdated: b.KODatetimeUpdated,
+			Pos:             b.XPath,
+			Note:            note,
+			PageNo:          pageNo,
 		})
 	}
 
