@@ -2,8 +2,8 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router'
 import { useQuery } from '@tanstack/react-query'
 import {
-  Activity,
   BookOpen,
+  BookOpenCheck,
   CornerDownLeft,
   Download,
   Layers,
@@ -13,6 +13,7 @@ import {
   Settings,
   Sun,
   Upload,
+  X,
 } from 'lucide-react'
 import { api } from '../lib/api'
 import { coverUrl, formatAuthors } from '../lib/format'
@@ -96,7 +97,7 @@ export function CommandPalette({ open, onClose, onOpenUpload }: CommandPalettePr
       { kind: 'nav', id: 'nav-library', label: 'Library', sublabel: 'Browse catalog', icon: BookOpen, onSelect: go('/') },
       { kind: 'nav', id: 'nav-series', label: 'Series', sublabel: 'Grouped volumes', icon: Layers, onSelect: go('/series') },
       { kind: 'nav', id: 'nav-acquire', label: 'Acquire', sublabel: 'Search & downloads', icon: Download, onSelect: go('/acquire') },
-      { kind: 'nav', id: 'nav-log', label: 'Reading Log', sublabel: 'Finished books & time', icon: Activity, onSelect: go('/log') },
+      { kind: 'nav', id: 'nav-log', label: 'Reading log', sublabel: 'Finished books & time', icon: BookOpenCheck, onSelect: go('/log') },
       { kind: 'nav', id: 'nav-settings', label: 'Settings', sublabel: 'Devices, sync & account', icon: Settings, onSelect: go('/settings') },
     ]
   }, [navigate, onClose])
@@ -117,8 +118,8 @@ export function CommandPalette({ open, onClose, onOpenUpload }: CommandPalettePr
       {
         kind: 'action',
         id: 'act-theme',
-        label: theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode',
-        sublabel: 'Toggle monochrome appearance',
+        label: theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode',
+        sublabel: 'Change theme',
         icon: theme === 'dark' ? Sun : Moon,
         onSelect: () => {
           toggleTheme()
@@ -189,15 +190,15 @@ export function CommandPalette({ open, onClose, onOpenUpload }: CommandPalettePr
   useEffect(() => {
     if (!open) return
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'ArrowDown') {
+      if (e.isComposing) return
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault()
-        setActiveIndex((prev) => (allItems.length === 0 ? 0 : (prev + 1) % allItems.length))
-      } else if (e.key === 'ArrowUp') {
-        e.preventDefault()
+        inputRef.current?.focus()
+        const step = e.key === 'ArrowDown' ? 1 : -1
         setActiveIndex((prev) =>
-          allItems.length === 0 ? 0 : (prev - 1 + allItems.length) % allItems.length,
+          allItems.length === 0 ? 0 : (prev + step + allItems.length) % allItems.length,
         )
-      } else if (e.key === 'Enter') {
+      } else if (e.key === 'Enter' && e.target === inputRef.current) {
         const selected = allItems[activeIndex]
         if (selected) {
           e.preventDefault()
@@ -223,34 +224,38 @@ export function CommandPalette({ open, onClose, onOpenUpload }: CommandPalettePr
   return (
     <Overlay
       onDismiss={onClose}
-      className="items-start justify-center px-4 pt-[12vh] sm:pt-[15vh]"
+      className="items-start justify-center px-3 pt-[6dvh] sm:pt-[12dvh]"
       aria-label="Command palette"
     >
-      <div
-        className="fixed inset-0 bg-black/50 dark:bg-black/75 backdrop-blur-[2px]"
-        onClick={onClose}
-      />
-      <div className="relative z-10 flex w-full max-w-xl flex-col overflow-hidden rounded-xl border border-border bg-surface-raised shadow-2xl">
+      <div className="relative z-10 flex max-h-[82dvh] w-full max-w-xl flex-col overflow-hidden rounded-xl border border-border bg-surface-raised shadow-2xl">
         {/* Search Input */}
         <div className="flex items-center gap-3 border-b border-border px-4 py-3">
-          <Search className="h-4 w-4 shrink-0 text-fg-subtle" />
+          <Search className="size-5 shrink-0 text-primary" />
           <input
             ref={inputRef}
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search books, pages, or actions..."
-            className="flex-1 bg-transparent text-sm text-fg placeholder:text-fg-subtle focus:outline-none"
+            aria-label="Search books, pages, or actions"
+            placeholder="Search books, pages, or actions…"
+            className="min-w-0 flex-1 rounded-md bg-transparent px-1 py-0.5 text-base text-fg placeholder:text-fg-subtle"
           />
           {booksQuery.isFetching && <Loader2 className="h-4 w-4 animate-spin text-fg-subtle" />}
-          <kbd className="keycap">Esc</kbd>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close search"
+            className="rounded-md p-1.5 text-fg-muted hover:bg-fill-hover cursor-pointer"
+          >
+            <X className="size-4" />
+          </button>
         </div>
 
         {/* Results */}
-        <div ref={listRef} className="max-h-[55vh] overflow-y-auto p-2 space-y-3">
+        <div ref={listRef} className="max-h-[55dvh] overflow-y-auto p-2 space-y-3">
           {bookItems.length > 0 && (
             <div className="space-y-0.5">
-              <p className="px-2.5 py-1 text-[11px] font-medium text-fg-subtle">
+              <p className="px-2.5 py-1 text-xs font-semibold text-fg-muted">
                 {debouncedQuery ? 'Books' : 'Recent books'}
               </p>
               {bookItems.map((item, idx) => {
@@ -263,10 +268,11 @@ export function CommandPalette({ open, onClose, onOpenUpload }: CommandPalettePr
                     key={item.id}
                     type="button"
                     data-active={active}
+                    onFocus={() => setActiveIndex(globalIdx)}
                     onMouseEnter={() => setActiveIndex(globalIdx)}
                     onClick={item.onSelect}
                     className={`flex w-full items-center gap-3 rounded-lg px-2.5 py-2 text-left transition-colors cursor-pointer ${
-                      active ? 'bg-fill-selected text-fg' : 'text-fg hover:bg-fill-hover'
+                      active ? 'bg-fill-selected text-primary' : 'text-fg hover:bg-fill-hover'
                     }`}
                   >
                     <BookCover
@@ -280,7 +286,7 @@ export function CommandPalette({ open, onClose, onOpenUpload }: CommandPalettePr
                       className="w-7"
                     />
                     <div className="min-w-0 flex-1">
-                      <p className="truncate text-sm font-medium text-fg">{item.label}</p>
+                      <p className="truncate text-sm font-semibold">{item.label}</p>
                       <p className="truncate text-xs text-fg-muted">{item.sublabel}</p>
                     </div>
                     {active && <CornerDownLeft className="h-3.5 w-3.5 shrink-0 text-fg-subtle" />}
@@ -292,7 +298,7 @@ export function CommandPalette({ open, onClose, onOpenUpload }: CommandPalettePr
 
           {filteredNav.length > 0 && (
             <div className="space-y-0.5">
-              <p className="px-2.5 py-1 text-[11px] font-medium text-fg-subtle">Pages</p>
+              <p className="px-2.5 py-1 text-xs font-semibold text-fg-muted">Pages</p>
               {filteredNav.map((item, idx) => {
                 if (item.kind === 'book') return null
                 const Icon = item.icon
@@ -303,14 +309,15 @@ export function CommandPalette({ open, onClose, onOpenUpload }: CommandPalettePr
                     key={item.id}
                     type="button"
                     data-active={active}
+                    onFocus={() => setActiveIndex(globalIdx)}
                     onMouseEnter={() => setActiveIndex(globalIdx)}
                     onClick={item.onSelect}
                     className={`flex w-full items-center gap-3 rounded-lg px-2.5 py-2 text-left transition-colors cursor-pointer ${
-                      active ? 'bg-fill-selected text-fg' : 'text-fg-muted hover:bg-fill-hover hover:text-fg'
+                      active ? 'bg-fill-selected text-primary' : 'text-fg-muted hover:bg-fill-hover hover:text-fg'
                     }`}
                   >
-                    <Icon className={`h-4 w-4 shrink-0 ${active ? 'text-fg' : 'text-fg-subtle'}`} />
-                    <span className="text-sm font-medium text-fg">{item.label}</span>
+                    <Icon className={`h-4 w-4 shrink-0 ${active ? 'text-primary' : 'text-fg-subtle'}`} />
+                    <span className="text-sm font-semibold">{item.label}</span>
                     {item.sublabel && (
                       <span className="truncate text-xs text-fg-subtle">{item.sublabel}</span>
                     )}
@@ -325,7 +332,7 @@ export function CommandPalette({ open, onClose, onOpenUpload }: CommandPalettePr
 
           {filteredActions.length > 0 && (
             <div className="space-y-0.5">
-              <p className="px-2.5 py-1 text-[11px] font-medium text-fg-subtle">Actions</p>
+              <p className="px-2.5 py-1 text-xs font-semibold text-fg-muted">Actions</p>
               {filteredActions.map((item, idx) => {
                 if (item.kind === 'book') return null
                 const Icon = item.icon
@@ -336,14 +343,15 @@ export function CommandPalette({ open, onClose, onOpenUpload }: CommandPalettePr
                     key={item.id}
                     type="button"
                     data-active={active}
+                    onFocus={() => setActiveIndex(globalIdx)}
                     onMouseEnter={() => setActiveIndex(globalIdx)}
                     onClick={item.onSelect}
                     className={`flex w-full items-center gap-3 rounded-lg px-2.5 py-2 text-left transition-colors cursor-pointer ${
-                      active ? 'bg-fill-selected text-fg' : 'text-fg-muted hover:bg-fill-hover hover:text-fg'
+                      active ? 'bg-fill-selected text-primary' : 'text-fg-muted hover:bg-fill-hover hover:text-fg'
                     }`}
                   >
-                    <Icon className={`h-4 w-4 shrink-0 ${active ? 'text-fg' : 'text-fg-subtle'}`} />
-                    <span className="text-sm font-medium text-fg">{item.label}</span>
+                    <Icon className={`h-4 w-4 shrink-0 ${active ? 'text-primary' : 'text-fg-subtle'}`} />
+                    <span className="text-sm font-semibold">{item.label}</span>
                     {item.sublabel && (
                       <span className="truncate text-xs text-fg-subtle">{item.sublabel}</span>
                     )}
@@ -364,7 +372,7 @@ export function CommandPalette({ open, onClose, onOpenUpload }: CommandPalettePr
         </div>
 
         {/* Footer Hints */}
-        <div className="flex items-center justify-between border-t border-border bg-surface-sunken/70 px-4 py-2.5 text-[11px] text-fg-muted">
+        <div className="hidden sm:flex border-t border-border bg-surface-sunken px-4 py-2.5 text-xs text-fg-muted">
           <div className="flex items-center gap-3">
             <span className="inline-flex items-center gap-1.5">
               <kbd className="keycap">↑↓</kbd>
@@ -379,7 +387,6 @@ export function CommandPalette({ open, onClose, onOpenUpload }: CommandPalettePr
               Close
             </span>
           </div>
-          <span className="font-mono text-[10px] text-fg-subtle">Spine</span>
         </div>
       </div>
     </Overlay>

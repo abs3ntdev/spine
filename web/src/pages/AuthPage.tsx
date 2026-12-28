@@ -4,6 +4,7 @@ import { setSession } from '../lib/session'
 import { Loader2, Moon, Sun } from 'lucide-react'
 import { api } from '../lib/api'
 import { useTheme } from '../lib/theme'
+import { SpineMark } from '../components/SpineMark'
 
 interface AuthPageProps {
   mode: 'login' | 'setup'
@@ -59,14 +60,13 @@ export function AuthPage({ mode }: AuthPageProps) {
   const errorMessage = validationError || (mutation.isError ? mutation.error.message : null)
 
   return (
-    <div className="min-h-screen bg-canvas text-fg flex flex-col">
-      <div className="flex items-center justify-between px-6 py-5">
-        <span className="font-display text-xl tracking-[-0.02em] text-fg">Spine</span>
+    <div className="min-h-dvh bg-canvas text-fg flex flex-col">
+      <div className="flex justify-end p-4 sm:p-6">
         <button
           type="button"
           onClick={toggleTheme}
           aria-label="Toggle theme"
-          className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface-raised px-3 py-1.5 text-xs font-medium text-fg-muted hover:bg-fill-hover hover:text-fg transition-colors cursor-pointer"
+          className="inline-flex items-center gap-2 rounded-lg px-3 py-2 text-sm text-fg-muted hover:bg-fill-hover hover:text-fg transition-colors cursor-pointer"
         >
           {theme === 'dark' ? (
             <>
@@ -82,22 +82,24 @@ export function AuthPage({ mode }: AuthPageProps) {
         </button>
       </div>
 
-      <div className="flex-1 flex items-center justify-center px-5 pb-16">
-        <div className="w-full max-w-sm">
-          <div className="rounded-xl border border-border bg-surface-raised p-7 sm:p-8 space-y-6">
-            <div className="space-y-1.5">
-              <h1 className="font-display text-2xl sm:text-[26px] tracking-[-0.02em] text-fg">
-                {mode === 'setup' ? 'Create your library' : 'Sign in to Spine'}
+      <main className="flex flex-1 items-center justify-center px-6 py-6 sm:pb-24">
+        <div className="w-full max-w-[22rem]">
+          <div className="flex items-center gap-2.5 border-b border-border pb-5">
+            <SpineMark className="size-8 text-primary" />
+            <span className="font-display text-2xl tracking-tight">Spine</span>
+          </div>
+          <div className="pt-7 space-y-6">
+            <div className="space-y-2">
+              <h1 className="font-display text-[1.75rem] leading-tight tracking-tight">
+                {mode === 'setup' ? 'Create your library' : 'Sign in to your library'}
               </h1>
-              <p className="text-sm text-fg-muted leading-relaxed">
-                {mode === 'setup'
-                  ? 'Set up the administrator account for your personal ebook catalog and sync hub.'
-                  : 'Access your reading shelves, Hardcover editions, and device sync settings.'}
-              </p>
+              {mode === 'setup' && (
+                <p className="text-sm text-fg-muted">Your first account will be the administrator.</p>
+              )}
             </div>
 
             {errorMessage && (
-              <div className="rounded-lg border border-danger-border bg-danger-soft px-3.5 py-2.5 text-sm text-danger-fg">
+              <div role="alert" className="rounded-lg border border-danger-border bg-danger-soft px-3.5 py-2.5 text-sm text-danger-fg">
                 {errorMessage}
               </div>
             )}
@@ -105,7 +107,7 @@ export function AuthPage({ mode }: AuthPageProps) {
             <form onSubmit={handleSubmit} className="space-y-4">
               <div>
                 <label
-                  className="block text-xs font-medium text-fg-muted mb-1.5"
+                  className="block text-sm font-semibold mb-1.5"
                   htmlFor="auth-user"
                 >
                   Username
@@ -118,36 +120,35 @@ export function AuthPage({ mode }: AuthPageProps) {
                   required
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
-                  placeholder="reader"
-                  className="w-full rounded-lg border border-border bg-surface px-3.5 py-2 text-sm text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
+                  className="w-full rounded-lg border border-border-strong bg-surface px-3 py-2 text-base focus:border-primary"
                 />
               </div>
 
               {mode === 'setup' && (
                 <div>
                   <label
-                    className="block text-xs font-medium text-fg-muted mb-1.5"
+                    className="block text-sm font-semibold mb-1.5"
                     htmlFor="auth-display"
                   >
-                    Display name
+                    Display name <span className="font-normal text-fg-muted">(optional)</span>
                   </label>
                   <input
                     id="auth-display"
                     type="text"
                     value={displayName}
                     onChange={(e) => setDisplayName(e.target.value)}
-                    placeholder="Alex"
-                    className="w-full rounded-lg border border-border bg-surface px-3.5 py-2 text-sm text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
+                    autoComplete="name"
+                    className="w-full rounded-lg border border-border-strong bg-surface px-3 py-2 text-base focus:border-primary"
                   />
                 </div>
               )}
 
               <div>
                 <label
-                  className="block text-xs font-medium text-fg-muted mb-1.5"
+                  className="block text-sm font-semibold mb-1.5"
                   htmlFor="auth-pass"
                 >
-                  Password
+                  Password {mode === 'setup' && <span className="font-normal text-fg-muted">(at least 8 characters)</span>}
                 </label>
                 <input
                   id="auth-pass"
@@ -156,15 +157,14 @@ export function AuthPage({ mode }: AuthPageProps) {
                   required
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder="••••••••"
-                  className="w-full rounded-lg border border-border bg-surface px-3.5 py-2 text-sm text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
+                  className="w-full rounded-lg border border-border-strong bg-surface px-3 py-2 text-base focus:border-primary"
                 />
               </div>
 
               {mode === 'setup' && (
                 <div>
                   <label
-                    className="block text-xs font-medium text-fg-muted mb-1.5"
+                    className="block text-sm font-semibold mb-1.5"
                     htmlFor="auth-confirm"
                   >
                     Confirm password
@@ -176,8 +176,7 @@ export function AuthPage({ mode }: AuthPageProps) {
                     required
                     value={confirmPassword}
                     onChange={(e) => setConfirmPassword(e.target.value)}
-                    placeholder="••••••••"
-                    className="w-full rounded-lg border border-border bg-surface px-3.5 py-2 text-sm text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
+                    className="w-full rounded-lg border border-border-strong bg-surface px-3 py-2 text-base focus:border-primary"
                   />
                 </div>
               )}
@@ -185,7 +184,7 @@ export function AuthPage({ mode }: AuthPageProps) {
               <button
                 type="submit"
                 disabled={mutation.isPending}
-                className="mt-2 flex w-full items-center justify-center gap-2 rounded-lg bg-primary px-4 py-2.5 text-sm font-medium text-primary-fg hover:bg-primary-hover disabled:opacity-60 transition-colors cursor-pointer"
+                className="mt-2 flex w-full items-center justify-center gap-2 rounded-lg bg-primary px-4 py-2.5 font-semibold text-primary-fg hover:bg-primary-hover disabled:opacity-60 transition-colors cursor-pointer"
               >
                 {mutation.isPending && <Loader2 className="h-4 w-4 animate-spin" />}
                 {mode === 'setup' ? 'Create administrator account' : 'Sign in'}
@@ -193,7 +192,7 @@ export function AuthPage({ mode }: AuthPageProps) {
             </form>
           </div>
         </div>
-      </div>
+      </main>
     </div>
   )
 }

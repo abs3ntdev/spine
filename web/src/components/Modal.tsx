@@ -20,7 +20,7 @@ const WIDTHS: Record<NonNullable<ModalProps['maxWidth']>, string> = {
 
 // Native modal dialogs keep focus and Escape on the topmost overlay. Let the
 // owner decide whether to close, e.g. while an upload is in progress.
-export function Overlay({ onDismiss, className, ...props }: ComponentProps<'dialog'> & {
+export function Overlay({ onDismiss, className, children, ...props }: ComponentProps<'dialog'> & {
   onDismiss: () => void
 }) {
   const ref = useRef<HTMLDialogElement>(null)
@@ -39,7 +39,13 @@ export function Overlay({ onDismiss, className, ...props }: ComponentProps<'dial
         event.preventDefault()
         onDismiss()
       }}
-    />
+    >
+      <div
+        className="fixed inset-0 bg-[#10231d]/45 dark:bg-black/65 backdrop-blur-[2px]"
+        onClick={onDismiss}
+      />
+      {children}
+    </dialog>
   )
 }
 
@@ -63,13 +69,9 @@ export function Modal({
       aria-labelledby={titleId}
     >
       <div
-        className="fixed inset-0 bg-black/50 dark:bg-black/75 backdrop-blur-[2px]"
-        onClick={onClose}
-      />
-      <div
-        className={`relative z-10 flex max-h-[90vh] w-full flex-col overflow-hidden rounded-xl border border-border bg-surface-raised shadow-2xl ${WIDTHS[maxWidth]}`}
+        className={`relative z-10 flex max-h-[90dvh] w-full flex-col overflow-hidden rounded-xl border border-border bg-surface-raised shadow-2xl ${WIDTHS[maxWidth]}`}
       >
-        <div className="flex items-start justify-between gap-4 border-b border-border px-6 py-4">
+        <div className="flex items-start justify-between gap-4 border-b border-border px-4 sm:px-6 py-4">
           <div className="min-w-0">
             <h2
               id={titleId}
@@ -77,22 +79,22 @@ export function Modal({
             >
               {title}
             </h2>
-            {subtitle && <p className="mt-0.5 text-sm text-fg-muted truncate">{subtitle}</p>}
+            {subtitle && <p className="mt-1 text-sm text-fg-muted line-clamp-2">{subtitle}</p>}
           </div>
           <button
             type="button"
             onClick={onClose}
             aria-label="Close dialog"
-            className="rounded-lg p-1.5 text-fg-muted hover:bg-fill-hover hover:text-fg transition-colors cursor-pointer shrink-0"
+            className="rounded-lg p-2 text-fg-muted hover:bg-fill-hover hover:text-fg transition-colors cursor-pointer shrink-0"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto px-6 py-5">{children}</div>
+        <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-5">{children}</div>
 
         {footer && (
-          <div className="flex items-center justify-end gap-2.5 border-t border-border bg-surface-sunken/70 px-6 py-3.5">
+          <div className="flex flex-wrap items-center justify-end gap-2.5 border-t border-border bg-surface-sunken px-4 sm:px-6 py-3.5">
             {footer}
           </div>
         )}

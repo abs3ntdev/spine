@@ -4,14 +4,12 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertCircle,
   BookCheck,
-  Bookmark,
   Check,
   Download as DownloadIcon,
   ExternalLink,
   FolderSearch,
   Loader2,
   Search,
-  Sparkles,
   Trash2,
   X,
 } from 'lucide-react'
@@ -22,6 +20,12 @@ import { formatBytes, formatDateTime, formatPercent, normalizePercent } from '..
 import type { Download, HardcoverBook, ProwlarrRelease } from '../lib/types'
 
 type AcquireTab = 'search' | 'wtr' | 'downloads'
+
+const tabs = [
+  { value: 'search', label: 'Search' },
+  { value: 'wtr', label: 'Want to read' },
+  { value: 'downloads', label: 'Downloads' },
+] as const
 
 export function AcquirePage() {
   const qc = useQueryClient()
@@ -194,18 +198,12 @@ export function AcquirePage() {
   ).length
 
   return (
-    <div className="space-y-7">
+    <div className="max-w-[960px] space-y-8">
       {/* Header */}
-      <header className="space-y-4 border-b border-border pb-5">
-        <div className="space-y-1">
-          <h1 className="font-display text-3xl sm:text-[34px] tracking-[-0.02em] text-fg leading-tight">
-            Acquire
-          </h1>
-          <p className="text-sm text-fg-muted">
-            Anchor metadata from Hardcover, search MyAnonamouse via Prowlarr, and track imports from
-            qBittorrent.
-          </p>
-        </div>
+      <header className="space-y-4">
+        <h1 className="font-display font-semibold text-3xl sm:text-[34px] leading-tight tracking-tight">
+          Acquire
+        </h1>
 
         {/* Config warning */}
         {statusQuery.data &&
@@ -213,84 +211,55 @@ export function AcquirePage() {
             <div className="flex items-start gap-2.5 rounded-xl border border-warning-border bg-warning-soft px-4 py-3 text-sm text-warning-fg">
               <AlertCircle className="h-4 w-4 mt-0.5 shrink-0" />
               <div>
-                <p className="font-medium">Integration setup incomplete</p>
-                <p className="text-xs opacity-90 mt-0.5">
+                <p className="font-semibold">Set up search and downloads</p>
+                <p className="mt-0.5">
                   {!statusQuery.data.prowlarr_configured &&
                     'Prowlarr is not configured in server settings. '}
                   {!statusQuery.data.qbit_configured &&
                     'qBittorrent is not configured in server settings. '}
-                  Configure environment variables or config.yaml on the Spine server to enable
-                  searching and downloading.
+                  Update the environment variables or config.yaml on the Spine server.
                 </p>
               </div>
             </div>
           )}
 
         {/* Tabs */}
-        <div className="flex flex-wrap gap-6 pt-1 -mb-5">
-          <button
-            type="button"
-            onClick={() => switchTab('search')}
-            className={`pb-3 text-sm font-medium border-b-2 transition-colors cursor-pointer ${
-              tab === 'search'
-                ? 'border-fg text-fg'
-                : 'border-transparent text-fg-muted hover:text-fg'
-            }`}
-          >
-            Find & download
-          </button>
-
-          <button
-            type="button"
-            onClick={() => switchTab('wtr')}
-            className={`inline-flex items-center gap-1.5 pb-3 text-sm font-medium border-b-2 transition-colors cursor-pointer ${
-              tab === 'wtr'
-                ? 'border-fg text-fg'
-                : 'border-transparent text-fg-muted hover:text-fg'
-            }`}
-          >
-            <Bookmark className="h-3.5 w-3.5" />
-            Hardcover Want to Read
-          </button>
-
-          <button
-            type="button"
-            onClick={() => switchTab('downloads')}
-            className={`inline-flex items-center gap-2 pb-3 text-sm font-medium border-b-2 transition-colors cursor-pointer ${
-              tab === 'downloads'
-                ? 'border-fg text-fg'
-                : 'border-transparent text-fg-muted hover:text-fg'
-            }`}
-          >
-            Downloads
-            {(activeDownloadCount > 0 || needsReviewCount > 0) && (
-              <span
-                className={`rounded-full px-2 py-0.5 font-mono text-[11px] tabular-nums ${
-                  needsReviewCount > 0
-                    ? 'border border-warning-border bg-warning-soft text-warning-fg'
-                    : 'bg-fill-muted text-fg'
-                }`}
-              >
-                {needsReviewCount > 0 ? `${needsReviewCount} review` : activeDownloadCount}
-              </span>
-            )}
-          </button>
+        <div role="group" aria-label="Acquire" className="flex flex-wrap gap-x-3 border-b border-border text-xs sm:gap-x-6 sm:text-sm">
+          {tabs.map(({ value, label }) => (
+            <button
+              key={value}
+              type="button"
+              onClick={() => switchTab(value)}
+              aria-pressed={tab === value}
+              className={`-mb-px cursor-pointer border-b-2 py-2.5 font-semibold transition-colors ${
+                tab === value
+                  ? 'border-primary text-primary'
+                  : 'border-transparent text-fg-muted hover:border-border-strong hover:text-fg'
+              }`}
+            >
+              {label}
+              {value === 'downloads' && (activeDownloadCount > 0 || needsReviewCount > 0) && (
+                <span className={`ml-1.5 font-normal tabular-nums ${needsReviewCount > 0 ? 'text-warning-fg' : 'text-fg-muted'}`}>
+                  {needsReviewCount > 0 ? `${needsReviewCount} to review` : activeDownloadCount}
+                </span>
+              )}
+            </button>
+          ))}
         </div>
       </header>
 
       {/* TAB 1: FIND & DOWNLOAD */}
       {tab === 'search' && (
-        <div className="space-y-8">
+        <div className="space-y-9">
           {/* Optional Hardcover anchor */}
-          <section className="rounded-xl border border-border bg-surface-raised p-5 space-y-4">
+          <section className="space-y-4">
             <div className="flex flex-wrap items-baseline justify-between gap-2">
-              <div>
-                <h2 className="font-display text-lg text-fg">
-                  1. Anchor Hardcover metadata (optional)
+              <div className="space-y-1">
+                <h2 className="text-lg font-semibold text-fg">
+                  Match a book on Hardcover <span className="text-sm font-normal text-fg-muted">(optional)</span>
                 </h2>
-                <p className="text-xs text-fg-muted">
-                  Attach a Hardcover book before downloading so the imported EPUB automatically gets
-                  clean series info, cover art, and description.
+                <p className="text-sm text-fg-muted">
+                  Choose a book to use its cover, description and series details when you import the EPUB.
                 </p>
               </div>
               {(anchoredBook || urlHardcoverId) && (
@@ -305,37 +274,37 @@ export function AcquirePage() {
                       setSearchParams(next, { replace: true })
                     }
                   }}
-                  className="inline-flex items-center gap-1 text-xs font-medium text-fg-muted hover:text-danger-fg cursor-pointer"
+                  className="inline-flex items-center gap-1 text-sm font-medium text-primary hover:underline cursor-pointer"
                 >
                   <X className="h-3.5 w-3.5" />
-                  Clear anchor
+                  Clear match
                 </button>
               )}
             </div>
 
             {urlHardcoverId && !anchoredBook && urlHardcoverBookQuery.isLoading && (
-              <div className="flex items-center gap-2 rounded-lg border border-border bg-surface-sunken px-3.5 py-2.5 text-xs text-fg-muted">
+              <div role="status" className="flex items-center gap-2 text-sm text-fg-muted">
                 <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
-                Loading Hardcover metadata #{urlHardcoverId}...
+                Loading Hardcover book #{urlHardcoverId}…
               </div>
             )}
 
             {urlHardcoverId && !anchoredBook && urlHardcoverBookQuery.isError && (
               <div className="flex items-center justify-between gap-2 rounded-lg border border-warning-border bg-warning-soft px-3.5 py-2 text-xs text-warning-fg">
                 <span>
-                  Anchored to Hardcover #{urlHardcoverId} (could not load full metadata:{' '}
-                  {urlHardcoverBookQuery.error.message})
+                  Matched to Hardcover #{urlHardcoverId}, but the book details couldn’t load:{' '}
+                  {urlHardcoverBookQuery.error.message}
                 </span>
               </div>
             )}
 
             {anchoredBook && (
-              <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-border-strong bg-surface-sunken p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-3 wrap-anywhere">
                 <div className="flex items-center gap-3.5 min-w-0">
                   <BookCover src={anchoredBook.cover_url} title={anchoredBook.title} size="xs" />
                   <div className="min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
-                      <p className="text-sm font-medium text-fg">{anchoredBook.title}</p>
+                      <p className="font-semibold text-fg">{anchoredBook.title}</p>
                       {anchoredBook.in_library && (
                         <Link
                           to={
@@ -343,7 +312,7 @@ export function AcquirePage() {
                               ? `/books/${anchoredBook.library_book_id}`
                               : '/'
                           }
-                          className="inline-flex items-center gap-1 rounded-full border border-success-border bg-success-soft px-2 py-0.5 text-[11px] font-medium text-success-fg"
+                          className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
                         >
                           <BookCheck className="h-3 w-3" />
                           In library
@@ -358,34 +327,31 @@ export function AcquirePage() {
                     </p>
                   </div>
                 </div>
-                <span className="inline-flex items-center gap-1 font-mono text-xs text-fg-muted">
-                  <Sparkles className="h-3.5 w-3.5" />
+                <span className="text-xs text-fg-muted">
                   Hardcover #{anchoredBook.id}
                 </span>
               </div>
             )}
 
-            <form onSubmit={handleHcSubmit} className="flex gap-2">
-              <div className="relative flex-1">
+            <form onSubmit={handleHcSubmit} className="grid gap-2.5 sm:grid-cols-[1fr_8rem]">
+              <div className="relative min-w-0">
                 <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-fg-subtle" />
                 <input
                   type="text"
                   value={hcInput}
                   onChange={(e) => setHcInput(e.target.value)}
-                  placeholder="Search Hardcover by title, author, or series..."
-                  className="w-full rounded-lg border border-border bg-surface py-2 pl-9 pr-3 text-sm text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
+                  aria-label="Search Hardcover by title, author or series"
+                  placeholder="Title, author or series"
+                  className="w-full rounded-lg border border-border bg-surface py-2.5 pl-9 pr-3 text-sm text-fg placeholder:text-fg-subtle focus:border-primary"
                 />
               </div>
               <button
                 type="submit"
                 disabled={!hcInput.trim() || hcSearchQuery.isFetching}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface-raised px-4 py-2 text-sm font-medium text-fg hover:bg-fill-hover disabled:opacity-50 transition-colors cursor-pointer"
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-border-strong px-3 py-2.5 text-sm font-semibold text-primary hover:bg-fill-hover disabled:opacity-50 transition-colors cursor-pointer"
               >
-                {hcSearchQuery.isFetching ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  'Find book'
-                )}
+                {hcSearchQuery.isFetching && <Loader2 className="h-4 w-4 animate-spin" />}
+                Find book
               </button>
             </form>
 
@@ -401,21 +367,21 @@ export function AcquirePage() {
                 ) : (hcSearchQuery.data ?? []).length === 0 ? (
                   <p className="text-xs text-fg-muted">No Hardcover matches for “{hcQuery}”.</p>
                 ) : (
-                  <div className="grid gap-2.5 sm:grid-cols-2 max-h-80 overflow-y-auto pt-1">
+                  <div className="grid gap-x-8 gap-y-5 md:grid-cols-2 max-h-80 overflow-y-auto p-1">
                     {(hcSearchQuery.data ?? []).map((book) => (
                       <div
                         key={book.id}
-                        className="flex items-center justify-between gap-3 rounded-lg border border-border bg-surface p-2.5"
+                        className="flex min-w-0 items-center justify-between gap-3"
                       >
                         <div className="flex items-center gap-3 min-w-0">
                           <BookCover src={book.cover_url} title={book.title} size="xs" />
                           <div className="min-w-0">
-                            <div className="flex items-center gap-1.5">
-                              <p className="text-sm font-medium text-fg truncate">{book.title}</p>
+                            <div className="flex flex-wrap items-center gap-x-2">
+                              <p className="text-sm font-semibold text-fg line-clamp-2 wrap-anywhere">{book.title}</p>
                               {book.in_library && (
                                 <Link
                                   to={book.library_book_id ? `/books/${book.library_book_id}` : '/'}
-                                  className="inline-flex items-center gap-0.5 rounded-full border border-success-border bg-success-soft px-2 py-0.5 text-[10px] font-medium text-success-fg shrink-0"
+                                  className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
                                 >
                                   <BookCheck className="h-3 w-3" />
                                   In library
@@ -431,7 +397,7 @@ export function AcquirePage() {
                         <button
                           type="button"
                           onClick={() => searchMamForHardcoverBook(book)}
-                          className="rounded-lg bg-primary px-2.5 py-1.5 text-xs font-medium text-primary-fg hover:bg-primary-hover shrink-0 transition-colors cursor-pointer"
+                          className="shrink-0 cursor-pointer py-2 text-sm font-semibold text-primary hover:underline"
                         >
                           Search MAM
                         </button>
@@ -444,28 +410,26 @@ export function AcquirePage() {
           </section>
 
           {/* Step 2: Direct Prowlarr / MAM Search & Ranked Releases */}
-          <section className="space-y-4">
+          <section className="space-y-4 border-t border-border pt-8">
             <div className="flex flex-wrap items-end justify-between gap-3">
-              <div>
-                <h2 className="font-display text-xl text-fg">
-                  2. Search releases on MAM / Prowlarr
-                </h2>
-                <p className="text-xs text-fg-muted">
-                  EPUB and Freeleech releases are highlighted for one-click sending to qBittorrent.
+              <div className="space-y-1">
+                <h2 className="text-lg font-semibold text-fg">Find a release</h2>
+                <p className="text-sm text-fg-muted">
+                  Search MyAnonamouse (MAM) through Prowlarr. Downloads go to qBittorrent.
                 </p>
               </div>
 
-              <div className="flex items-center gap-2">
-                <label className="text-xs text-fg-muted" htmlFor="acquire-target-shelf">
-                  Target shelf:
+              <div className="flex max-w-full items-center gap-2">
+                <label className="shrink-0 text-sm text-fg-muted" htmlFor="acquire-target-shelf">
+                  Add to shelf
                 </label>
                 <select
                   id="acquire-target-shelf"
                   value={targetShelfId}
                   onChange={(e) => setTargetShelfId(e.target.value)}
-                  className="rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs text-fg focus:border-border-strong focus:outline-none"
+                  className="min-w-0 max-w-48 rounded-lg border border-border bg-surface px-2.5 py-1.5 text-sm text-fg focus:border-primary"
                 >
-                  <option value="">None</option>
+                  <option value="">No shelf</option>
                   {shelves.map((s) => (
                     <option key={s.id} value={s.id}>
                       {s.name}
@@ -476,27 +440,24 @@ export function AcquirePage() {
               </div>
             </div>
 
-            <form onSubmit={handleMamSubmit} className="flex gap-2">
-              <div className="relative flex-1">
+            <form onSubmit={handleMamSubmit} className="grid gap-2.5 sm:grid-cols-[1fr_8rem]">
+              <div className="relative min-w-0">
                 <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-fg-subtle" />
                 <input
                   type="text"
                   value={mamInput}
                   onChange={(e) => setMamInput(e.target.value)}
-                  placeholder="Query MyAnonamouse / Prowlarr directly (e.g. Dune Frank Herbert)..."
-                  className="w-full rounded-lg border border-border bg-surface py-2.5 pl-9 pr-3 text-sm text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
+                  aria-label="Search MyAnonamouse for releases"
+                  placeholder="Title or author, e.g. Dune"
+                  className="w-full rounded-lg border border-border bg-surface py-2.5 pl-9 pr-3 text-sm text-fg placeholder:text-fg-subtle focus:border-primary"
                 />
               </div>
               <button
                 type="submit"
                 disabled={!mamInput.trim() || mamSearchQuery.isFetching}
-                className="inline-flex items-center gap-2 rounded-lg bg-primary px-4 py-2.5 text-sm font-medium text-primary-fg hover:bg-primary-hover disabled:opacity-50 transition-colors cursor-pointer"
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-primary px-3 py-2.5 text-sm font-semibold text-primary-fg hover:bg-primary-hover disabled:opacity-50 transition-colors cursor-pointer"
               >
-                {mamSearchQuery.isFetching ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <Search className="h-4 w-4" />
-                )}
+                {mamSearchQuery.isFetching && <Loader2 className="h-4 w-4 animate-spin" />}
                 Search MAM
               </button>
             </form>
@@ -508,41 +469,40 @@ export function AcquirePage() {
             )}
 
             {mamQuery && (
-              <div className="overflow-x-auto rounded-xl border border-border bg-surface-raised">
+              <div className="overflow-x-auto">
                 {mamSearchQuery.isLoading ? (
                   <div className="flex items-center justify-center py-14 text-sm text-fg-muted gap-2">
                     <Loader2 className="h-4 w-4 animate-spin" />
-                    Searching indexers for “{mamQuery}”...
+                    Searching for “{mamQuery}”…
                   </div>
                 ) : mamSearchQuery.isError ? (
                   <div className="p-5 text-sm text-danger-fg">{mamSearchQuery.error.message}</div>
                 ) : (mamSearchQuery.data ?? []).length === 0 ? (
                   <div className="p-10 text-center text-sm text-fg-muted">
-                    No releases found for “{mamQuery}”. Try shortening the query or removing the
-                    subtitle.
+                    No releases found for “{mamQuery}”. Try fewer words or leave out the subtitle.
                   </div>
                 ) : (
-                  <table className="w-full text-left text-sm">
-                    <thead>
-                      <tr className="border-b border-border bg-surface-sunken text-xs font-medium text-fg-muted">
-                        <th className="px-4 py-2.5">Release</th>
-                        <th className="px-4 py-2.5">Badges</th>
-                        <th className="px-4 py-2.5 text-right">Size</th>
-                        <th className="px-4 py-2.5 text-right">Seeders</th>
-                        <th className="px-4 py-2.5 text-right">Action</th>
+                  <table className="w-full text-left text-sm max-md:block">
+                    <thead className="max-md:sr-only">
+                      <tr className="border-b border-border text-xs text-fg-muted">
+                        <th className="py-2.5 pr-4">Release</th>
+                        <th className="px-3 py-2.5">Details</th>
+                        <th className="px-3 py-2.5 text-right">Size</th>
+                        <th className="px-3 py-2.5 text-right">Seeders</th>
+                        <th className="py-2.5 pl-3 text-right">Action</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-border">
+                    <tbody className="divide-y divide-border max-md:block">
                       {(mamSearchQuery.data ?? []).map((rel) => {
                         const isEpub =
                           rel.format?.toLowerCase() === 'epub' ||
                           rel.title.toLowerCase().includes('epub')
                         const isQueued = Boolean(queuedGuids[rel.guid])
                         return (
-                          <tr key={rel.guid} className="hover:bg-fill-row-hover">
-                            <td className="px-4 py-3 max-w-md">
+                          <tr key={rel.guid} className="hover:bg-fill-row-hover max-md:flex max-md:flex-wrap max-md:items-center max-md:gap-x-3 max-md:gap-y-2 max-md:py-4">
+                            <td className="w-full wrap-anywhere md:w-auto md:max-w-md md:py-3 md:pr-4">
                               <div className="min-w-0">
-                                <p className="font-medium text-fg leading-snug break-words">
+                                <p className="font-semibold text-fg leading-snug">
                                   {rel.title}
                                 </p>
                                 <p className="mt-0.5 text-xs text-fg-subtle">
@@ -564,53 +524,53 @@ export function AcquirePage() {
                                 </p>
                               </div>
                             </td>
-                            <td className="px-4 py-3 whitespace-nowrap">
-                              <div className="flex flex-wrap items-center gap-1.5">
+                            <td className="text-xs md:px-3 md:py-3">
+                              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                                 {isEpub && (
-                                  <span className="rounded-md bg-fill-selected px-2 py-0.5 font-mono text-[11px] font-medium text-fg">
+                                  <span className="font-semibold text-primary">
                                     EPUB
                                   </span>
                                 )}
                                 {!isEpub && rel.format && (
-                                  <span className="rounded-md bg-fill-muted px-2 py-0.5 font-mono text-[11px] text-fg-muted uppercase">
+                                  <span className="text-fg-muted uppercase">
                                     {rel.format}
                                   </span>
                                 )}
                                 {rel.freeleech && (
-                                  <span className="rounded-md border border-success-border bg-success-soft px-2 py-0.5 font-mono text-[11px] font-medium text-success-fg">
-                                    FL
+                                  <span className="font-semibold text-success-fg">
+                                    Freeleech
                                   </span>
                                 )}
                                 {rel.vip && (
-                                  <span className="rounded-md border border-warning-border bg-warning-soft px-2 py-0.5 font-mono text-[11px] font-medium text-warning-fg">
+                                  <span className="font-semibold text-warning-fg">
                                     VIP
                                   </span>
                                 )}
                                 {rel.in_library && (
-                                  <span className="rounded-md border border-border bg-surface-sunken px-2 py-0.5 text-[11px] font-medium text-fg-muted">
-                                    Owned
+                                  <span className="whitespace-nowrap text-fg-muted">
+                                    In library
                                   </span>
                                 )}
                               </div>
                             </td>
-                            <td className="px-4 py-3 text-right font-mono text-xs text-fg-muted whitespace-nowrap tabular-nums">
+                            <td className="text-right text-xs text-fg-muted whitespace-nowrap tabular-nums md:px-3 md:py-3">
                               {formatBytes(rel.size_bytes)}
                             </td>
-                            <td className="px-4 py-3 text-right font-mono text-xs whitespace-nowrap tabular-nums">
+                            <td className="text-right text-xs whitespace-nowrap tabular-nums md:px-3 md:py-3">
                               <span
                                 className={
                                   rel.seeders > 0 ? 'font-medium text-success-fg' : 'text-fg-subtle'
                                 }
                               >
-                                {rel.seeders}
+                                {rel.seeders}<span className="md:hidden"> {rel.seeders === 1 ? 'seeder' : 'seeders'}</span>
                               </span>
                             </td>
-                            <td className="px-4 py-3 text-right whitespace-nowrap">
+                            <td className="ml-auto text-right whitespace-nowrap md:py-3 md:pl-3">
                               {isQueued ? (
                                 <button
                                   type="button"
                                   onClick={() => switchTab('downloads')}
-                                  className="inline-flex items-center gap-1 rounded-lg border border-success-border bg-success-soft px-3 py-1.5 text-xs font-medium text-success-fg cursor-pointer"
+                                  className="inline-flex items-center gap-1 py-1.5 text-sm font-medium text-primary hover:underline cursor-pointer"
                                 >
                                   <Check className="h-3.5 w-3.5" />
                                   Queued
@@ -645,11 +605,11 @@ export function AcquirePage() {
           {wtrQuery.isLoading ? (
             <div className="flex items-center justify-center py-16 text-sm text-fg-muted gap-2">
               <Loader2 className="h-4 w-4 animate-spin" />
-              Fetching your Hardcover Want to Read shelf...
+              Loading your Hardcover shelf…
             </div>
           ) : wtrQuery.isError ? (
             <div className="rounded-xl border border-danger-border bg-danger-soft p-5 space-y-2 text-sm text-danger-fg">
-              <p className="font-medium">Could not load Hardcover Want to Read</p>
+              <p className="font-medium">Could not load your Want to Read shelf from Hardcover</p>
               <p className="text-xs opacity-90">{wtrQuery.error.message}</p>
               <Link
                 to="/settings"
@@ -659,21 +619,21 @@ export function AcquirePage() {
               </Link>
             </div>
           ) : (wtrQuery.data ?? []).length === 0 ? (
-            <div className="rounded-xl border border-dashed border-border bg-surface-sunken/50 px-6 py-14 text-center space-y-2">
-              <h2 className="font-display text-xl text-fg">Want to Read is empty</h2>
+            <div className="space-y-1">
+              <h2 className="text-lg font-semibold text-fg">Your shelf is empty</h2>
               <p className="text-sm text-fg-muted">
-                Books marked “Want to Read” on your Hardcover profile will appear here for one-click
-                acquisition.
+                Mark a book as “Want to Read” on Hardcover to find it here.
               </p>
             </div>
           ) : (
-            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            <div className="grid gap-x-6 gap-y-8 sm:grid-cols-2 xl:grid-cols-3">
+              <h2 className="col-span-full text-lg font-semibold text-fg">Want to read on Hardcover</h2>
               {(wtrQuery.data ?? []).map((item) => {
                 const { book } = item
                 return (
                   <article
                     key={`${book.id}-${item.edition_id ?? 'default'}`}
-                    className="flex gap-3.5 rounded-xl border border-border bg-surface-raised p-3.5 hover:border-border-strong transition-colors"
+                    className="flex min-w-0 gap-3.5"
                   >
                     <BookCover src={book.cover_url} title={book.title} size="sm" />
                     <div className="min-w-0 flex-1 flex flex-col justify-between gap-2">
@@ -685,18 +645,18 @@ export function AcquirePage() {
                           {(book.authors ?? []).map((a) => a.name).join(', ') || 'Unknown author'}
                         </p>
                         {book.series_name && (
-                          <p className="text-[11px] text-fg-subtle truncate mt-0.5">
+                          <p className="text-xs text-fg-subtle truncate mt-0.5">
                             {book.series_name}
                             {book.series_index != null ? ` #${book.series_index}` : ''}
                           </p>
                         )}
                       </div>
 
-                      <div className="flex items-center justify-between gap-2 pt-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                         {book.in_library ? (
                           <Link
                             to={book.library_book_id ? `/books/${book.library_book_id}` : '/'}
-                            className="inline-flex items-center gap-1 rounded-full border border-success-border bg-success-soft px-2.5 py-1 text-xs font-medium text-success-fg hover:underline"
+                            className="inline-flex items-center gap-1 py-1.5 text-sm font-medium text-primary hover:underline"
                           >
                             <BookCheck className="h-3.5 w-3.5" />
                             In library
@@ -705,14 +665,14 @@ export function AcquirePage() {
                           <button
                             type="button"
                             onClick={() => searchMamForHardcoverBook(book, item.edition_id)}
-                            className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3 py-1.5 text-xs font-medium text-primary-fg hover:bg-primary-hover transition-colors cursor-pointer"
+                            className="inline-flex items-center gap-1.5 py-1.5 text-sm font-medium text-primary hover:underline cursor-pointer"
                           >
                             <Search className="h-3.5 w-3.5" />
                             Search MAM
                           </button>
                         )}
                         {book.published_year && (
-                          <span className="font-mono text-[11px] text-fg-subtle tabular-nums">
+                          <span className="text-xs text-fg-subtle tabular-nums">
                             {book.published_year}
                           </span>
                         )}
@@ -742,14 +702,14 @@ export function AcquirePage() {
               {downloadsQuery.error.message}
             </div>
           ) : downloads.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-border bg-surface-sunken/50 px-6 py-14 text-center space-y-2">
-              <h2 className="font-display text-xl text-fg">No downloads yet</h2>
+            <div className="space-y-1">
+              <h2 className="text-lg font-semibold text-fg">No downloads yet</h2>
               <p className="text-sm text-fg-muted">
-                Releases sent to qBittorrent from Find & Download appear here with live progress.
+                Choose a release in Search to send it to qBittorrent and follow its progress here.
               </p>
             </div>
           ) : (
-            <div className="divide-y divide-border rounded-xl border border-border bg-surface-raised overflow-hidden">
+            <div className="divide-y divide-border">
               {downloads.map((dl) => {
                 const pct = normalizePercent(dl.progress)
                 const isActive =
@@ -757,31 +717,27 @@ export function AcquirePage() {
                   dl.status === 'downloading' ||
                   dl.status === 'importing'
                 return (
-                  <div key={dl.id} className="p-4 space-y-3">
+                  <div key={dl.id} className="space-y-3 py-5 first:pt-0 wrap-anywhere">
                     <div className="flex flex-wrap items-start justify-between gap-3">
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <DownloadStatusBadge status={dl.status} />
-                          <p className="font-medium text-sm text-fg break-words">
-                            {dl.hardcover_title || dl.release_title}
-                          </p>
-                        </div>
+                      <div className="min-w-0 grow basis-64">
+                        <p className="font-semibold text-fg">{dl.hardcover_title || dl.release_title}</p>
                         {dl.hardcover_title && dl.hardcover_title !== dl.release_title && (
                           <p className="mt-0.5 text-xs text-fg-muted truncate">
                             {dl.release_title}
                           </p>
                         )}
-                        <p className="mt-1 text-xs text-fg-subtle">
-                          {dl.indexer_name || 'Prowlarr'} · Started {formatDateTime(dl.created_at)}
+                        <p className="mt-1 flex flex-wrap items-baseline gap-x-3 text-xs text-fg-muted">
+                          <DownloadStatus status={dl.status} />
+                          <span>{dl.indexer_name || 'Prowlarr'} · Started {formatDateTime(dl.created_at)}</span>
                         </p>
                       </div>
 
-                      <div className="flex items-center gap-2 shrink-0">
+                      <div className="flex flex-wrap items-center gap-2">
                         {dl.status === 'needs_review' && (
                           <button
                             type="button"
                             onClick={() => setReviewDownload(dl)}
-                            className="inline-flex items-center gap-1.5 rounded-lg bg-warning-solid px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 transition-opacity cursor-pointer"
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3 py-2 text-sm font-medium text-primary-fg hover:bg-primary-hover transition-colors cursor-pointer"
                           >
                             <FolderSearch className="h-3.5 w-3.5" />
                             Review & import ({(dl.candidate_files ?? []).length})
@@ -791,7 +747,7 @@ export function AcquirePage() {
                         {dl.status === 'completed' && dl.book_id && (
                           <Link
                             to={`/books/${dl.book_id}`}
-                            className="inline-flex items-center gap-1 rounded-lg border border-border bg-surface px-3 py-1.5 text-xs font-medium text-fg hover:bg-fill-hover"
+                            className="inline-flex items-center gap-1 py-2 text-sm font-medium text-primary hover:underline"
                           >
                             Open book
                           </Link>
@@ -800,9 +756,10 @@ export function AcquirePage() {
                         <button
                           type="button"
                           title="Remove download record"
+                          aria-label={`Remove download record for ${dl.hardcover_title || dl.release_title}`}
                           disabled={deleteDownloadMutation.isPending}
                           onClick={() => deleteDownloadMutation.mutate(dl.id)}
-                          className="rounded-lg border border-border bg-surface p-1.5 text-fg-subtle hover:border-danger-border hover:bg-danger-soft hover:text-danger-fg transition-colors cursor-pointer"
+                          className="rounded-lg p-2.5 text-fg-subtle hover:bg-danger-soft hover:text-danger-fg transition-colors cursor-pointer"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
@@ -813,11 +770,11 @@ export function AcquirePage() {
                       <div className="flex items-center gap-3">
                         <div className="flex-1 h-1.5 overflow-hidden rounded-full bg-fill-muted">
                           <div
-                            className="h-full rounded-full bg-fg transition-all"
+                            className="h-full rounded-full bg-primary transition-all"
                             style={{ width: `${Math.max(pct, 4)}%` }}
                           />
                         </div>
-                        <span className="font-mono text-xs text-fg-muted tabular-nums w-12 text-right">
+                        <span className="text-xs text-fg-muted tabular-nums w-12 text-right">
                           {formatPercent(dl.progress)}
                         </span>
                       </div>
@@ -846,41 +803,41 @@ export function AcquirePage() {
   )
 }
 
-function DownloadStatusBadge({ status }: { status: string }) {
+function DownloadStatus({ status }: { status: string }) {
   switch (status) {
     case 'completed':
       return (
-        <span className="rounded-full border border-success-border bg-success-soft px-2.5 py-0.5 text-[11px] font-medium text-success-fg">
+        <span className="font-semibold text-success-fg">
           Completed
         </span>
       )
     case 'needs_review':
       return (
-        <span className="rounded-full border border-warning-border bg-warning-soft px-2.5 py-0.5 text-[11px] font-medium text-warning-fg">
+        <span className="font-semibold text-warning-fg">
           Needs review
         </span>
       )
     case 'failed':
       return (
-        <span className="rounded-full border border-danger-border bg-danger-soft px-2.5 py-0.5 text-[11px] font-medium text-danger-fg">
+        <span className="font-semibold text-danger-fg">
           Failed
         </span>
       )
     case 'importing':
       return (
-        <span className="rounded-full border border-border-strong bg-fill-selected px-2.5 py-0.5 text-[11px] font-medium text-fg">
+        <span className="font-semibold text-primary">
           Importing
         </span>
       )
     case 'downloading':
       return (
-        <span className="rounded-full border border-border bg-fill-muted px-2.5 py-0.5 text-[11px] font-medium text-fg">
+        <span className="font-semibold text-primary">
           Downloading
         </span>
       )
     default:
       return (
-        <span className="rounded-full border border-border bg-surface-sunken px-2.5 py-0.5 text-[11px] font-medium text-fg-muted capitalize">
+        <span className="font-semibold text-fg-muted capitalize">
           {status}
         </span>
       )

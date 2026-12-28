@@ -2,9 +2,9 @@ import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  Activity,
   BookMarked,
   BookOpen,
+  BookOpenCheck,
   Download,
   Layers,
   LogOut,
@@ -25,6 +25,8 @@ import { setSession } from '../lib/session'
 import { useTheme } from '../lib/theme'
 import type { User } from '../lib/types'
 import { CommandPalette } from './CommandPalette'
+import { Overlay } from './Modal'
+import { SpineMark } from './SpineMark'
 import { UploadModal } from './UploadModal'
 
 interface AppShellProps {
@@ -32,28 +34,10 @@ interface AppShellProps {
   children: ReactNode
 }
 
-function SpineMark({ className = 'h-5 w-5' }: { className?: string }) {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="none"
-      aria-hidden="true"
-      className={className}
-    >
-      <rect
-        x="3.5"
-        y="3.5"
-        width="17"
-        height="17"
-        rx="4"
-        stroke="currentColor"
-        strokeWidth="1.75"
-      />
-      <path d="M9 3.5V20.5" stroke="currentColor" strokeWidth="1.75" />
-      <path d="M12.5 8.5H17" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
-      <path d="M12.5 12H16" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
-    </svg>
-  )
+function navStyle(active: boolean) {
+  return active
+    ? 'bg-fill-selected text-primary font-semibold'
+    : 'text-fg-muted hover:bg-fill-hover hover:text-fg'
 }
 
 function getInitials(user: User): string {
@@ -109,6 +93,14 @@ export function AppShell({ user, children }: AppShellProps) {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [])
 
+  useEffect(() => {
+    if (!mobileOpen) return
+    const desktop = window.matchMedia('(min-width: 64rem)')
+    const closeDrawer = () => setMobileOpen(false)
+    desktop.addEventListener('change', closeDrawer)
+    return () => desktop.removeEventListener('change', closeDrawer)
+  }, [mobileOpen])
+
   const shelvesQuery = useQuery({
     queryKey: ['shelves'],
     queryFn: api.listShelves,
@@ -123,6 +115,7 @@ export function AppShell({ user, children }: AppShellProps) {
       setShelfShared(false)
       setAddingShelf(false)
       if (created?.id) {
+        setMobileOpen(false)
         navigate(`/?shelf_id=${created.id}`)
       }
     },
@@ -165,8 +158,8 @@ export function AppShell({ user, children }: AppShellProps) {
     },
     {
       to: '/log',
-      label: 'Reading Log',
-      icon: Activity,
+      label: 'Reading log',
+      icon: BookOpenCheck,
       active: location.pathname.startsWith('/log'),
     },
   ]
@@ -176,11 +169,31 @@ export function AppShell({ user, children }: AppShellProps) {
   const sharedShelves = shelves.filter((s) => s.is_shared)
   const initials = getInitials(user)
 
+  const renderShelf = (shelf: (typeof shelves)[number]) => {
+    const active = activeShelfId === shelf.id
+    const Icon = shelf.is_shared ? Users : BookMarked
+    return (
+      <Link
+        key={shelf.id}
+        to={`/?shelf_id=${shelf.id}`}
+        aria-current={active ? 'page' : undefined}
+        onClick={() => setMobileOpen(false)}
+        className={`flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-sm transition-colors ${navStyle(active)}`}
+      >
+        <Icon className="size-4 shrink-0" />
+        <span className="truncate">{shelf.name}</span>
+        {shelf.book_count !== undefined && (
+          <span className="ml-auto text-xs tabular-nums">{shelf.book_count}</span>
+        )}
+      </Link>
+    )
+  }
+
   const renderSidebar = (isIconRail: boolean) => (
     <div className="flex h-full flex-col bg-sidebar border-r border-border select-none">
       {/* Top Brand Header */}
       <div
-        className={`flex h-14 items-center border-b border-border shrink-0 ${
+        className={`flex h-[72px] items-center shrink-0 ${
           isIconRail ? 'justify-center px-2' : 'justify-between px-4'
         }`}
       >
@@ -201,8 +214,8 @@ export function AppShell({ user, children }: AppShellProps) {
               onClick={() => setMobileOpen(false)}
               className="flex items-center gap-2 text-fg"
             >
-              <SpineMark className="h-5 w-5 text-fg" />
-              <span className="font-display text-lg tracking-[-0.02em] leading-none">Spine</span>
+              <SpineMark className="size-7 text-primary" />
+              <span className="font-display text-2xl tracking-tight leading-none">Spine</span>
             </Link>
             <div className="flex items-center gap-1">
               <button
@@ -210,7 +223,7 @@ export function AppShell({ user, children }: AppShellProps) {
                 onClick={toggleCollapsed}
                 title="Collapse sidebar"
                 aria-label="Collapse sidebar"
-                className="hidden lg:inline-flex h-7 w-7 items-center justify-center rounded-md text-fg-subtle hover:bg-fill-hover hover:text-fg transition-colors cursor-pointer"
+                className="hidden lg:inline-flex size-8 items-center justify-center rounded-md text-fg-subtle hover:bg-fill-hover hover:text-fg transition-colors cursor-pointer"
               >
                 <PanelLeftClose className="h-4 w-4" />
               </button>
@@ -218,7 +231,7 @@ export function AppShell({ user, children }: AppShellProps) {
                 type="button"
                 onClick={() => setMobileOpen(false)}
                 aria-label="Close navigation"
-                className="inline-flex lg:hidden h-7 w-7 items-center justify-center rounded-md text-fg-muted hover:bg-fill-hover hover:text-fg transition-colors cursor-pointer"
+                className="inline-flex lg:hidden size-9 items-center justify-center rounded-md text-fg-muted hover:bg-fill-hover hover:text-fg transition-colors cursor-pointer"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -228,7 +241,7 @@ export function AppShell({ user, children }: AppShellProps) {
       </div>
 
       {/* Command Palette Trigger */}
-      <div className={isIconRail ? 'px-2 pt-3 pb-2 flex justify-center' : 'px-3 pt-3 pb-2'}>
+      <div className={isIconRail ? 'px-2 pb-2 flex justify-center' : 'px-3 pb-2'}>
         {isIconRail ? (
           <button
             type="button"
@@ -246,13 +259,13 @@ export function AppShell({ user, children }: AppShellProps) {
               setMobileOpen(false)
               setPaletteOpen(true)
             }}
-            className="flex w-full items-center justify-between gap-2 rounded-lg border border-border bg-surface-raised px-3 py-1.5 text-xs text-fg-muted hover:border-border-strong hover:text-fg transition-colors cursor-pointer"
+            className="flex w-full items-center justify-between gap-2 rounded-lg border border-border bg-surface-raised px-2.5 py-2 text-sm text-fg-muted hover:border-border-strong hover:text-fg transition-colors cursor-pointer"
           >
             <span className="flex items-center gap-2 min-w-0">
               <Search className="h-3.5 w-3.5 shrink-0 text-fg-subtle" />
-              <span className="truncate">Search books & pages...</span>
+              <span className="truncate">Search library</span>
             </span>
-            <kbd className="keycap shrink-0">⌘K</kbd>
+            <kbd className="keycap shrink-0 lg:visible invisible">⌘K</kbd>
           </button>
         )}
       </div>
@@ -261,11 +274,7 @@ export function AppShell({ user, children }: AppShellProps) {
       <nav
         className={`flex-1 overflow-y-auto py-2 space-y-5 ${isIconRail ? 'px-2' : 'px-3'}`}
       >
-        {/* Overview / Library Group */}
         <div className="space-y-0.5">
-          {!isIconRail && (
-            <p className="px-2.5 pb-1 text-[11px] font-medium text-fg-subtle">Library</p>
-          )}
           {navItems.map((item) => {
             const Icon = item.icon
             return (
@@ -273,18 +282,14 @@ export function AppShell({ user, children }: AppShellProps) {
                 key={item.to}
                 to={item.to}
                 title={isIconRail ? item.label : undefined}
+                aria-label={isIconRail ? item.label : undefined}
+                aria-current={item.active ? 'page' : undefined}
                 onClick={() => setMobileOpen(false)}
-                className={`flex items-center rounded-lg text-sm transition-colors ${
-                  isIconRail ? 'justify-center h-9 w-9 mx-auto' : 'gap-2.5 px-2.5 py-1.5'
-                } ${
-                  item.active
-                    ? 'bg-fill-selected text-fg font-medium'
-                    : 'text-fg-muted hover:bg-fill-hover hover:text-fg'
-                }`}
+                className={`flex items-center rounded-lg transition-colors ${
+                  isIconRail ? 'justify-center size-9 mx-auto' : 'gap-2.5 px-2.5 py-2'
+                } ${navStyle(item.active)}`}
               >
-                <Icon
-                  className={`h-4 w-4 shrink-0 ${item.active ? 'text-fg' : 'text-fg-subtle'}`}
-                />
+                <Icon className="size-[18px] shrink-0" />
                 {!isIconRail && <span className="truncate">{item.label}</span>}
               </Link>
             )
@@ -294,16 +299,17 @@ export function AppShell({ user, children }: AppShellProps) {
         {/* Shelves Group (Expanded only) */}
         {!isIconRail && (
           <div className="space-y-1.5">
-            <div className="flex items-center justify-between px-2.5">
-              <span className="text-[11px] font-medium text-fg-subtle">Shelves</span>
+            <div className="flex items-center justify-between pl-2.5 pr-1">
+              <span className="text-sm font-semibold text-fg">Shelves</span>
               <button
                 type="button"
                 onClick={() => setAddingShelf((v) => !v)}
                 title="Create new shelf"
                 aria-label="Create new shelf"
-                className="inline-flex h-5 w-5 items-center justify-center rounded-md text-fg-muted hover:bg-fill-hover hover:text-fg transition-colors cursor-pointer"
+                aria-expanded={addingShelf}
+                className="inline-flex size-7 items-center justify-center rounded-md text-fg-muted hover:bg-fill-hover hover:text-fg transition-colors cursor-pointer"
               >
-                <Plus className="h-3.5 w-3.5" />
+                <Plus className="size-4" />
               </button>
             </div>
 
@@ -317,7 +323,8 @@ export function AppShell({ user, children }: AppShellProps) {
                   autoFocus
                   value={shelfName}
                   onChange={(e) => setShelfName(e.target.value)}
-                  placeholder="Shelf name..."
+                  aria-label="Shelf name"
+                  placeholder="Shelf name"
                   className="w-full rounded-md border border-border bg-surface px-2.5 py-1.5 text-xs text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
                 />
                 <label className="flex items-center gap-2 text-xs text-fg-muted cursor-pointer">
@@ -330,7 +337,7 @@ export function AppShell({ user, children }: AppShellProps) {
                   Shared with household
                 </label>
                 {createShelfMutation.isError && (
-                  <p className="text-[11px] text-danger-fg">{createShelfMutation.error.message}</p>
+                  <p role="alert" className="text-xs text-danger-fg">{createShelfMutation.error.message}</p>
                 )}
                 <div className="flex items-center justify-end gap-1.5 pt-0.5">
                   <button
@@ -360,70 +367,14 @@ export function AppShell({ user, children }: AppShellProps) {
               <div className="space-y-3">
                 {personalShelves.length > 0 && (
                   <div className="space-y-0.5">
-                    {personalShelves.map((shelf) => {
-                      const isActive = activeShelfId === shelf.id
-                      return (
-                        <Link
-                          key={shelf.id}
-                          to={`/?shelf_id=${shelf.id}`}
-                          onClick={() => setMobileOpen(false)}
-                          className={`flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-sm transition-colors ${
-                            isActive
-                              ? 'bg-fill-selected text-fg font-medium'
-                              : 'text-fg-muted hover:bg-fill-hover hover:text-fg'
-                          }`}
-                        >
-                          <span className="flex items-center gap-2 min-w-0">
-                            <BookMarked
-                              className={`h-3.5 w-3.5 shrink-0 ${
-                                isActive ? 'text-fg' : 'text-fg-subtle'
-                              }`}
-                            />
-                            <span className="truncate">{shelf.name}</span>
-                          </span>
-                          {shelf.book_count !== undefined && (
-                            <span className="rounded-md bg-fill-muted px-1.5 py-0.5 font-mono text-[10px] text-fg-muted tabular-nums">
-                              {shelf.book_count}
-                            </span>
-                          )}
-                        </Link>
-                      )
-                    })}
+                    {personalShelves.map(renderShelf)}
                   </div>
                 )}
 
                 {sharedShelves.length > 0 && (
                   <div className="space-y-0.5">
-                    <p className="px-2.5 pt-1 text-[11px] font-medium text-fg-subtle">Shared</p>
-                    {sharedShelves.map((shelf) => {
-                      const isActive = activeShelfId === shelf.id
-                      return (
-                        <Link
-                          key={shelf.id}
-                          to={`/?shelf_id=${shelf.id}`}
-                          onClick={() => setMobileOpen(false)}
-                          className={`flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-sm transition-colors ${
-                            isActive
-                              ? 'bg-fill-selected text-fg font-medium'
-                              : 'text-fg-muted hover:bg-fill-hover hover:text-fg'
-                          }`}
-                        >
-                          <span className="flex items-center gap-2 min-w-0">
-                            <Users
-                              className={`h-3.5 w-3.5 shrink-0 ${
-                                isActive ? 'text-fg' : 'text-fg-subtle'
-                              }`}
-                            />
-                            <span className="truncate">{shelf.name}</span>
-                          </span>
-                          {shelf.book_count !== undefined && (
-                            <span className="rounded-md bg-fill-muted px-1.5 py-0.5 font-mono text-[10px] text-fg-muted tabular-nums">
-                              {shelf.book_count}
-                            </span>
-                          )}
-                        </Link>
-                      )
-                    })}
+                    <p className="px-2.5 pt-2 pb-1 text-sm font-semibold text-fg">Shared</p>
+                    {sharedShelves.map(renderShelf)}
                   </div>
                 )}
               </div>
@@ -437,18 +388,14 @@ export function AppShell({ user, children }: AppShellProps) {
         <Link
           to="/settings"
           title={isIconRail ? 'Settings' : undefined}
+          aria-label={isIconRail ? 'Settings' : undefined}
+          aria-current={isSettingsActive ? 'page' : undefined}
           onClick={() => setMobileOpen(false)}
-          className={`flex items-center rounded-lg text-sm transition-colors ${
-            isIconRail ? 'justify-center h-9 w-9 mx-auto' : 'gap-2.5 px-2.5 py-1.5'
-          } ${
-            isSettingsActive
-              ? 'bg-fill-selected text-fg font-medium'
-              : 'text-fg-muted hover:bg-fill-hover hover:text-fg'
-          }`}
+          className={`flex items-center rounded-lg transition-colors ${
+            isIconRail ? 'justify-center size-9 mx-auto' : 'gap-2.5 px-2.5 py-2'
+          } ${navStyle(isSettingsActive)}`}
         >
-          <Settings
-            className={`h-4 w-4 shrink-0 ${isSettingsActive ? 'text-fg' : 'text-fg-subtle'}`}
-          />
+          <Settings className="size-[18px] shrink-0" />
           {!isIconRail && <span>Settings</span>}
         </Link>
 
@@ -477,14 +424,14 @@ export function AppShell({ user, children }: AppShellProps) {
         ) : (
           <div className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5">
             <div className="flex items-center gap-2.5 min-w-0">
-              <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-border bg-fill-muted text-[11px] font-semibold text-fg">
+              <div className="flex size-8 shrink-0 items-center justify-center rounded-full bg-fill-selected text-xs font-semibold text-primary">
                 {initials}
               </div>
               <div className="min-w-0">
-                <p className="text-xs font-medium text-fg truncate">
+                <p className="text-sm font-semibold text-fg truncate">
                   {user.display_name || user.username}
                 </p>
-                <p className="text-[11px] text-fg-subtle truncate">@{user.username}</p>
+                <p className="text-xs text-fg-muted truncate">@{user.username}</p>
               </div>
             </div>
             <div className="flex items-center gap-0.5 shrink-0">
@@ -528,7 +475,7 @@ export function AppShell({ user, children }: AppShellProps) {
       {/* Desktop Collapsible Left Sidebar */}
       <aside
         className={`hidden lg:block shrink-0 transition-[width] duration-150 ${
-          collapsed ? 'w-[60px]' : 'w-64'
+          collapsed ? 'w-[60px]' : 'w-[232px]'
         }`}
       >
         <div className="sticky top-0 h-screen">{renderSidebar(collapsed)}</div>
@@ -536,31 +483,27 @@ export function AppShell({ user, children }: AppShellProps) {
 
       {/* Mobile Slide-Over Sheet Drawer */}
       {mobileOpen && (
-        <div className="fixed inset-0 z-40 lg:hidden flex">
-          <div
-            className="fixed inset-0 bg-black/50 dark:bg-black/75 backdrop-blur-[2px]"
-            onClick={() => setMobileOpen(false)}
-          />
-          <div className="relative z-50 w-72 max-w-[85vw] h-full">{renderSidebar(false)}</div>
-        </div>
+        <Overlay aria-label="Navigation" className="items-stretch" onDismiss={() => setMobileOpen(false)}>
+          <div className="relative w-72 max-w-[85vw] h-full">{renderSidebar(false)}</div>
+        </Overlay>
       )}
 
       {/* Main Content Area */}
       <div className="flex-1 flex flex-col min-w-0">
         {/* Mobile Sticky Top Bar */}
-        <header className="sticky top-0 z-30 flex h-14 items-center justify-between border-b border-border bg-canvas/95 backdrop-blur px-4 lg:hidden">
+        <header className="sticky top-0 z-30 flex h-14 items-center justify-between border-b border-border bg-sidebar px-2 sm:px-4 lg:hidden">
           <div className="flex items-center gap-2.5">
             <button
               type="button"
               onClick={() => setMobileOpen(true)}
               aria-label="Open menu"
-              className="rounded-lg p-1.5 text-fg-muted hover:bg-fill-hover hover:text-fg cursor-pointer"
+              className="rounded-lg p-2 text-fg-muted hover:bg-fill-hover hover:text-fg cursor-pointer"
             >
               <Menu className="h-5 w-5" />
             </button>
             <Link to="/" className="flex items-center gap-2 text-fg">
-              <SpineMark className="h-4 w-4" />
-              <span className="font-display text-lg tracking-[-0.02em]">Spine</span>
+              <SpineMark className="size-6 text-primary" />
+              <span className="font-display text-xl tracking-tight">Spine</span>
             </Link>
           </div>
           <div className="flex items-center gap-1.5">
@@ -568,7 +511,7 @@ export function AppShell({ user, children }: AppShellProps) {
               type="button"
               onClick={() => setPaletteOpen(true)}
               aria-label="Search books and pages"
-              className="rounded-lg p-1.5 text-fg-muted hover:bg-fill-hover hover:text-fg cursor-pointer"
+              className="rounded-lg p-2 text-fg-muted hover:bg-fill-hover hover:text-fg cursor-pointer"
             >
               <Search className="h-4 w-4" />
             </button>
@@ -576,14 +519,14 @@ export function AppShell({ user, children }: AppShellProps) {
               type="button"
               onClick={toggleTheme}
               aria-label="Toggle theme"
-              className="rounded-lg p-1.5 text-fg-muted hover:bg-fill-hover hover:text-fg cursor-pointer"
+              className="rounded-lg p-2 text-fg-muted hover:bg-fill-hover hover:text-fg cursor-pointer"
             >
               {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             </button>
             <button
               type="button"
               onClick={() => setUploadOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-2.5 py-1.5 text-xs font-medium text-primary-fg hover:bg-primary-hover cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-2.5 py-2 text-sm font-semibold text-primary-fg hover:bg-primary-hover cursor-pointer"
             >
               <Upload className="h-3.5 w-3.5" />
               Upload

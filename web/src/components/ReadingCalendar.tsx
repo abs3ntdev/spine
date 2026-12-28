@@ -15,10 +15,10 @@ const weekday = new Intl.DateTimeFormat(undefined, { weekday: 'short', timeZone:
 
 const levels = [
   'bg-fill-muted text-fg-muted',
-  'bg-success-solid/20 text-fg',
-  'bg-success-solid/45 text-fg',
-  'bg-success-solid/75 text-fg dark:text-black',
-  'bg-success-fg text-white dark:text-black',
+  'bg-primary/20 text-fg',
+  'bg-primary/40 text-fg',
+  'bg-primary/85 text-primary-fg',
+  'bg-primary-hover text-primary-fg',
 ]
 
 function heat(day?: ReadingTotals) {
@@ -34,8 +34,8 @@ function Period({ label, totals }: { label: string; totals?: ReadingTotals }) {
         {label}
       </th>
       <td>{formatDuration(totals?.seconds)}</td>
-      <td>{totals?.sessions ?? 0}</td>
-      <td>{totals?.pages ?? 0}</td>
+      <td>{(totals?.sessions ?? 0).toLocaleString()}</td>
+      <td>{(totals?.pages ?? 0).toLocaleString()}</td>
       <td>{formatDuration(totals?.page_seconds)}</td>
     </tr>
   )
@@ -74,22 +74,21 @@ export function ReadingCalendar({ log }: { log: ReadingLog }) {
   }
 
   return (
-    <section aria-label="Reading calendar" className="rounded-xl border border-border bg-surface-raised">
-      <div className="p-4 sm:p-5 border-b border-border">
+    <section aria-label="Reading calendar" className="space-y-7">
+      <div>
         <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <h2 className="font-display text-xl">{year} recap</h2>
-          <a href="#finished-books" className="text-sm underline underline-offset-4">
+          <h2 className="text-lg font-semibold">{year} recap</h2>
+          <a href="#finished-books" className="text-sm text-primary font-medium underline underline-offset-4">
             {log.finished_count} {log.finished_count === 1 ? 'book' : 'books'} finished
           </a>
         </div>
         <p className="mt-1 text-sm text-fg-muted">
           {busiest ? (
             <>
-              {a.days.length} reading {a.days.length === 1 ? 'day' : 'days'} · {describeReading(a.year)}
-              <span className="block mt-1">
-                Most active month: {monthName.format(inMonth(counts.indexOf(busiest)))} ({busiest}{' '}
-                {busiest === 1 ? 'day' : 'days'}).
-              </span>
+              You read on {a.days.length} {a.days.length === 1 ? 'day' : 'days'}
+              {a.year.pages > 0 && ` and logged ${a.year.pages.toLocaleString()} ${a.year.pages === 1 ? 'page' : 'pages'}`}.{' '}
+              {monthName.format(inMonth(counts.indexOf(busiest)))} was your most active month with{' '}
+              {busiest} reading {busiest === 1 ? 'day' : 'days'}.
             </>
           ) : (
             'No timed reading this year. Sync sessions or page times from your reader to fill the calendar.'
@@ -101,7 +100,7 @@ export function ReadingCalendar({ log }: { log: ReadingLog }) {
           aria-label="Reading days by month"
         >
           {counts.map((count, m) => {
-            const label = `${monthName.format(inMonth(m))}: ${count} reading days`
+            const label = `${monthName.format(inMonth(m))}: ${count} reading ${count === 1 ? 'day' : 'days'}`
             return (
               <button
                 key={m}
@@ -113,11 +112,11 @@ export function ReadingCalendar({ log }: { log: ReadingLog }) {
                   const prefix = dayKey(inMonth(m)).slice(0, 7)
                   setSelected(a.days.find((d) => d.date.startsWith(prefix))?.date ?? `${prefix}-01`)
                 }}
-                className="flex flex-col items-center justify-end gap-1 rounded-md py-1.5 text-xs text-fg-muted hover:bg-fill-hover aria-pressed:bg-fill-selected aria-pressed:text-fg aria-pressed:font-semibold focus-visible:outline-2 cursor-pointer"
+                className="flex flex-col items-center justify-end gap-1 rounded-md py-1.5 text-sm text-fg-muted hover:bg-fill-hover aria-pressed:bg-fill-selected aria-pressed:text-fg aria-pressed:font-semibold focus-visible:outline-2 cursor-pointer"
               >
                 <span
                   aria-hidden="true"
-                  className={`w-3/5 rounded-t-sm ${count ? 'bg-success-fg' : 'bg-border-strong'}`}
+                  className={`w-3/5 max-w-10 rounded-t-sm ${count ? 'bg-primary' : 'bg-border-strong'}`}
                   style={{ height: count ? 4 + (30 * count) / busiest : 1 }}
                 />
                 {shortMonth.format(inMonth(m))}
@@ -127,17 +126,17 @@ export function ReadingCalendar({ log }: { log: ReadingLog }) {
         </div>
       </div>
 
-      <div className="grid md:grid-cols-[0.9fr_1.1fr] divide-y md:divide-y-0 md:divide-x divide-border">
-        <div className="min-w-0 space-y-3 p-4 sm:p-5">
+      <div className="grid gap-7 md:grid-cols-[0.9fr_1.1fr] xl:gap-12">
+        <div className="min-w-0 space-y-3">
           <div className="flex justify-between items-baseline gap-2">
-            <h3 className="font-display text-lg">
+            <h3 className="text-lg font-semibold">
               {monthName.format(date)} {year}
             </h3>
             {a.today.startsWith(`${year}-`) && (
               <button
                 type="button"
                 onClick={() => setSelected(a.today)}
-                className="text-xs underline underline-offset-4 cursor-pointer"
+                className="text-sm text-primary underline underline-offset-4 cursor-pointer"
               >
                 Today
               </button>
@@ -146,10 +145,10 @@ export function ReadingCalendar({ log }: { log: ReadingLog }) {
           <div
             role="group"
             aria-label="Select a date. Use arrow keys to move by day or week."
-            className="grid grid-cols-7 gap-1.5 text-center text-xs"
+            className="grid grid-cols-7 gap-1.5 text-center text-sm"
           >
             {Array.from({ length: 7 }, (_, i) => (
-              <span key={i} className="text-fg-muted pb-1">
+              <span key={i} className="text-xs text-fg-muted pb-1">
                 {weekday.format(inMonth(month, 1 - firstColumn + i))}
               </span>
             ))}
@@ -164,7 +163,7 @@ export function ReadingCalendar({ log }: { log: ReadingLog }) {
                   ref={selected === key ? selectedButton : null}
                   type="button"
                   style={i === 0 ? { gridColumnStart: firstColumn + 1 } : undefined}
-                  className={`h-9 rounded-md tabular-nums cursor-pointer hover:ring-1 hover:ring-fg aria-pressed:ring-2 aria-pressed:ring-fg aria-pressed:ring-offset-1 aria-pressed:ring-offset-surface-raised focus-visible:outline-2 focus-visible:outline-offset-3 focus-visible:outline-fg ${heat(day)} ${day ? 'font-bold' : ''}`}
+                  className={`h-9 rounded-md tabular-nums cursor-pointer hover:ring-1 hover:ring-fg aria-pressed:ring-2 aria-pressed:ring-fg aria-pressed:ring-offset-1 aria-pressed:ring-offset-canvas focus-visible:outline-2 focus-visible:outline-offset-3 focus-visible:outline-fg ${heat(day)} ${day ? 'font-semibold' : ''}`}
                   title={label}
                   aria-label={label}
                   aria-current={key === a.today ? 'date' : undefined}
@@ -191,29 +190,49 @@ export function ReadingCalendar({ log }: { log: ReadingLog }) {
           </p>
         </div>
 
-        <div className="min-w-0 p-4 sm:p-5 space-y-4">
-          <h3 aria-live="polite" className="font-display text-lg">
+        <div className="min-w-0 space-y-3 overflow-x-auto">
+          <h3 aria-live="polite" className="text-lg font-semibold">
             {longDate.format(date)}
           </h3>
-          <table className="w-full text-right text-xs sm:text-sm [&_td]:pl-1 [&_th:not(:first-child)]:pl-1">
+          <div className="space-y-3 text-sm wrap-anywhere">
+            {!active && !finished.length && (
+              <p className="text-fg-muted">No reading recorded on this date.</p>
+            )}
+            {finished.map(({ book }) => (
+              <p key={book.id}>
+                Finished{' '}
+                <Link className="text-primary underline" to={`/books/${book.id}`}>
+                  {book.title}
+                </Link>
+              </p>
+            ))}
+            {active?.items.map((item) => (
+              <div key={`${item.book_id}:${item.device_id}`}>
+                <div className="flex flex-wrap items-baseline justify-between gap-x-3">
+                  {item.book_id ? (
+                    <Link to={`/books/${item.book_id}`} className="text-base font-semibold hover:underline">
+                      {item.title}
+                    </Link>
+                  ) : (
+                    item.title
+                  )}
+                  <span className="text-xs text-fg-muted">{item.device_id || 'Unknown device'}</span>
+                </div>
+                <p className="text-fg-muted mt-0.5">{describeReading(item)}</p>
+              </div>
+            ))}
+          </div>
+          <table className="w-full text-right text-sm [&_td]:pl-1 [&_th:not(:first-child)]:pl-1">
             <caption className="sr-only">
               Reading totals for {longDate.format(date)} and surrounding periods
             </caption>
-            <thead className="text-fg-muted text-xs">
+            <thead className="text-fg-muted text-xs align-bottom [&_th]:pb-2">
               <tr>
-                <th className="text-left pb-2 font-normal">Period</th>
-                <th className="font-normal">
-                  Session
-                  <br />
-                  time
-                </th>
+                <th className="text-left font-normal">Period</th>
+                <th className="font-normal">Session time</th>
                 <th className="font-normal">Starts</th>
                 <th className="font-normal">Pages</th>
-                <th className="font-normal">
-                  Page
-                  <br />
-                  time
-                </th>
+                <th className="font-normal">Page time</th>
               </tr>
             </thead>
             <tbody>
@@ -227,33 +246,6 @@ export function ReadingCalendar({ log }: { log: ReadingLog }) {
             Weeks start Monday. Pages count timed visits. On days without page timers for a book,
             daily session progress may add an estimate of print pages. Page time can overlap session time.
           </p>
-          <div className="space-y-3 border-t border-border pt-3 text-sm">
-            {!active && !finished.length && (
-              <p className="text-fg-muted">No reading recorded on this date.</p>
-            )}
-            {finished.map(({ book }) => (
-              <p key={book.id}>
-                Finished{' '}
-                <Link className="underline break-words" to={`/books/${book.id}`}>
-                  {book.title}
-                </Link>
-              </p>
-            ))}
-            {active?.items.map((item) => (
-              <div key={`${item.book_id}:${item.device_id}`} className="break-words">
-                {item.book_id ? (
-                  <Link to={`/books/${item.book_id}`} className="font-medium hover:underline">
-                    {item.title}
-                  </Link>
-                ) : (
-                  item.title
-                )}
-                <p className="text-xs text-fg-muted mt-1">
-                  {item.device_id || 'Unknown device'} · {describeReading(item)}
-                </p>
-              </div>
-            ))}
-          </div>
         </div>
       </div>
     </section>

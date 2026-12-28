@@ -4,12 +4,10 @@ import { useQuery } from '@tanstack/react-query'
 import {
   CheckCircle2,
   ChevronDown,
-  Download,
   Layers,
   Loader2,
   RefreshCw,
   Search,
-  Sparkles,
 } from 'lucide-react'
 import { BookCover } from '../components/BookCover'
 import { SeriesRefreshModal } from '../components/SeriesRefreshModal'
@@ -33,20 +31,13 @@ export function SeriesPage({ user }: { user: User }) {
     : allSeries
 
   return (
-    <div className="space-y-8">
-      <header className="flex flex-wrap items-end justify-between gap-4 border-b border-border pb-5">
-        <div className="space-y-1">
-          <div className="flex items-center gap-2.5">
-            <h1 className="font-display text-3xl sm:text-[34px] tracking-[-0.02em] text-fg leading-tight">
-              Series
-            </h1>
-            <span className="rounded-md bg-fill-muted px-2 py-0.5 font-mono text-xs text-fg-muted tabular-nums">
-              {allSeries.length}
-            </span>
-          </div>
-          <p className="text-sm text-fg-muted">
-            Grouped multi-volume works across your library.
-          </p>
+    <div className="space-y-4">
+      <header className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-baseline gap-3">
+          <h1 className="font-display font-semibold text-3xl sm:text-[34px] leading-tight tracking-tight">
+            Series
+          </h1>
+          <span className="text-sm sm:text-base text-fg-muted tabular-nums">{allSeries.length}</span>
         </div>
 
         <div className="flex w-full flex-wrap gap-2 sm:w-auto">
@@ -57,8 +48,9 @@ export function SeriesPage({ user }: { user: User }) {
                 type="text"
                 value={filter}
                 onChange={(e) => setFilter(e.target.value)}
+                aria-label="Filter series"
                 placeholder="Filter series..."
-                className="w-full rounded-lg border border-border bg-surface py-2 pl-8 pr-3 text-xs text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
+                className="w-full rounded-lg border border-border bg-surface py-2 pl-8 pr-3 text-sm text-fg placeholder:text-fg-subtle focus:border-border-strong"
               />
             </div>
           )}
@@ -66,7 +58,7 @@ export function SeriesPage({ user }: { user: User }) {
             <button
               type="button"
               onClick={() => setRefreshOpen(true)}
-              className="inline-flex w-full sm:w-auto items-center justify-center gap-1.5 rounded-lg border border-border bg-surface px-3 py-2 text-xs font-medium text-fg hover:bg-fill-hover cursor-pointer"
+              className="inline-flex w-full sm:w-auto items-center justify-center gap-1.5 rounded-lg border border-border bg-surface px-3 py-2 text-sm font-medium text-fg hover:bg-fill-hover cursor-pointer"
             >
               <RefreshCw className="h-3.5 w-3.5" /> Refresh series from Hardcover
             </button>
@@ -88,11 +80,9 @@ export function SeriesPage({ user }: { user: User }) {
           Could not load series: {seriesQuery.error.message}
         </div>
       ) : filtered.length === 0 ? (
-        <div className="rounded-xl border border-dashed border-border bg-surface-sunken/50 px-6 py-16 text-center space-y-3">
-          <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-full border border-border bg-surface-raised text-fg-muted">
-            <Layers className="h-5 w-5" />
-          </div>
-          <h2 className="font-display text-xl text-fg">
+        <div className="py-16 text-center space-y-3">
+          <Layers className="mx-auto h-6 w-6 text-fg-muted" />
+          <h2 className="text-lg font-semibold">
             {filter ? 'No matching series' : 'No series grouped yet'}
           </h2>
           <p className="text-sm text-fg-muted max-w-md mx-auto">
@@ -102,9 +92,9 @@ export function SeriesPage({ user }: { user: User }) {
           </p>
         </div>
       ) : (
-        <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3 items-start">
+        <div className="@container divide-y divide-border">
           {filtered.map((s) => (
-            <SeriesCard key={s.name} series={s} />
+            <SeriesRow key={s.name} series={s} />
           ))}
         </div>
       )}
@@ -112,7 +102,7 @@ export function SeriesPage({ user }: { user: User }) {
   )
 }
 
-function SeriesCard({ series: s }: { series: SeriesSummary }) {
+function SeriesRow({ series: s }: { series: SeriesSummary }) {
   const [checked, setChecked] = useState(false)
   const [trayOpen, setTrayOpen] = useState(true)
 
@@ -137,79 +127,43 @@ function SeriesCard({ series: s }: { series: SeriesSummary }) {
   }
 
   return (
-    <article className="flex flex-col overflow-hidden rounded-xl border border-border bg-surface-raised hover:border-border-strong transition-colors">
-      <div className="flex gap-4 p-4">
-        <Link
-          to={seriesUrl(s.name)}
-          className="relative shrink-0"
-        >
-          <div className="pointer-events-none absolute top-1.5 -right-1.5 bottom-1.5 w-2 rounded-r-[4px] border border-border bg-surface-sunken" />
-          <BookCover
-            src={s.cover_book_id ? coverUrl(s.cover_book_id) : null}
-            title={s.name}
-            size="sm"
-            className="relative z-10 w-16 sm:w-[70px]"
-          />
-        </Link>
-
-        <div className="min-w-0 flex-1 flex flex-col justify-between gap-3">
-          <div>
-            <Link
-              to={seriesUrl(s.name)}
-              className="font-display text-base text-fg leading-snug line-clamp-2 hover:underline"
-            >
-              {s.name}
-            </Link>
-
-            <div className="mt-2.5 space-y-1.5">
-              <div className="flex items-center justify-between text-xs text-fg-muted">
-                <span className="font-mono tabular-nums">
-                  {s.finished_count} / {s.book_count} read
-                </span>
-                <span className="font-mono tabular-nums text-fg-subtle">{pct}%</span>
-              </div>
-              <div className="h-1 w-full overflow-hidden rounded-full bg-fill-muted">
-                <div
-                  className={`h-full rounded-full transition-all ${
-                    pct === 100 ? 'bg-success-solid' : 'bg-fg'
-                  }`}
-                  style={{ width: `${pct}%` }}
-                />
-              </div>
-            </div>
+    <article className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-4 gap-y-2 py-4 @min-[44rem]:grid-cols-[auto_minmax(0,1fr)_auto] @min-[44rem]:gap-x-6">
+      <Link to={seriesUrl(s.name)} className="w-14 sm:w-16">
+        <BookCover src={s.cover_book_id ? coverUrl(s.cover_book_id) : null} title={s.name} />
+      </Link>
+      <div>
+        <h2 className="text-lg font-semibold leading-snug wrap-anywhere">
+          <Link to={seriesUrl(s.name)} className="hover:underline">{s.name}</Link>
+        </h2>
+        <div className="mt-1.5 max-w-60 space-y-1.5">
+          <div className="flex justify-between gap-2 text-sm text-fg-muted tabular-nums">
+            <span>{s.finished_count} of {s.book_count} read</span>
+            <span>{pct}%</span>
           </div>
-
-          <div className="flex items-center justify-between gap-2 pt-1">
-            <Link
-              to={seriesUrl(s.name)}
-              className="text-xs font-medium text-fg-muted hover:text-fg"
-            >
-              View volumes
-            </Link>
-            <Link
-              to={`/acquire?q=${encodeURIComponent(s.name)}`}
-              className="inline-flex items-center gap-1 rounded-lg border border-border bg-surface px-2.5 py-1 text-xs font-medium text-fg hover:bg-fill-hover transition-colors"
-            >
-              <Download className="h-3 w-3" />
-              Find next
-            </Link>
+          <div className="h-1 overflow-hidden rounded-full bg-fill-muted">
+            <div className="h-full bg-primary" style={{ width: `${pct}%` }} />
           </div>
         </div>
       </div>
 
-      {/* Missing books footer / trigger */}
-      <div className="flex items-center justify-between gap-2 border-t border-border bg-surface-sunken/40 px-4 py-2.5">
+      <div className="col-span-full flex flex-wrap items-center gap-x-4 text-sm font-medium text-primary @min-[44rem]:col-span-1 @min-[44rem]:max-w-md @min-[44rem]:justify-end @min-[44rem]:gap-x-6">
+        <Link to={seriesUrl(s.name)} className="py-1.5 hover:underline">View volumes</Link>
+        <Link
+          to={`/acquire?q=${encodeURIComponent(s.name)}`}
+          className="inline-flex items-center gap-1.5 py-1.5 hover:underline"
+        >
+          <Search className="size-3.5" /> Find next
+        </Link>
         {!checked ? (
           <button
             type="button"
             onClick={handleCheckMissing}
-            className="inline-flex items-center gap-1.5 text-xs font-medium text-fg-muted hover:text-fg transition-colors cursor-pointer"
+            className="py-1.5 text-fg-muted hover:text-fg hover:underline cursor-pointer"
           >
-            <Sparkles className="h-3.5 w-3.5 text-fg-subtle" />
             Check missing books
           </button>
         ) : missingQuery.isLoading ? (
-          <span className="inline-flex items-center gap-1.5 text-xs text-fg-muted">
+          <span className="inline-flex items-center gap-1.5 text-fg-muted">
             <Loader2 className="h-3.5 w-3.5 animate-spin" />
             Checking Hardcover...
           </span>
@@ -217,21 +171,21 @@ function SeriesCard({ series: s }: { series: SeriesSummary }) {
           <div className="flex w-full items-center justify-between gap-2">
             <span
               title={missingQuery.error.message}
-              className="truncate text-xs text-danger-fg"
+              className="wrap-anywhere text-danger-fg"
             >
               {missingQuery.error.message}
             </span>
             <button
               type="button"
               onClick={handleCheckMissing}
-              className="shrink-0 text-xs font-medium text-fg hover:underline cursor-pointer"
+              className="shrink-0 hover:underline cursor-pointer"
             >
               Retry
             </button>
           </div>
         ) : missingData && missingBooks.length === 0 ? (
           <>
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-success-border bg-success-soft px-2.5 py-0.5 text-[11px] font-medium text-success-fg">
+            <span className="inline-flex items-center gap-1.5 text-success-fg">
               <CheckCircle2 className="h-3 w-3 shrink-0" />
               Complete on Hardcover ({missingData.owned_count}/{missingData.total_in_series})
             </span>
@@ -254,12 +208,10 @@ function SeriesCard({ series: s }: { series: SeriesSummary }) {
               type="button"
               aria-expanded={trayOpen}
               onClick={() => setTrayOpen((prev) => !prev)}
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-fg hover:underline cursor-pointer"
+              className="inline-flex items-center gap-1.5 py-1.5 text-fg hover:underline cursor-pointer"
             >
-              <span className="rounded-full border border-border-strong bg-surface-raised px-2 py-0.5 font-mono text-[11px] tabular-nums">
-                {missingBooks.length} missing
-              </span>
-              <span className="font-mono text-[11px] text-fg-muted tabular-nums">
+              <span>{missingBooks.length} missing</span>
+              <span className="text-fg-muted tabular-nums">
                 ({missingData.owned_count}/{missingData.total_in_series} owned)
               </span>
               <ChevronDown
@@ -286,14 +238,14 @@ function SeriesCard({ series: s }: { series: SeriesSummary }) {
 
       {/* Inline Missing Books Tray */}
       {checked && missingData && missingBooks.length > 0 && trayOpen && (
-        <ul className="divide-y divide-border border-t border-border bg-surface-sunken/70">
+        <ul className="col-span-full divide-y divide-border @min-[44rem]:col-start-2">
           {missingBooks.map((item) => {
             const authorsText = item.authors.join(', ')
             const query = [item.title, item.authors[0]].filter(Boolean).join(' ')
             return (
               <li
                 key={item.hardcover_id}
-                className="flex items-center gap-3 px-4 py-3 hover:bg-fill-row-hover transition-colors"
+                className="flex items-center gap-3 py-3"
               >
                 <BookCover
                   src={item.cover_url || null}
@@ -305,18 +257,18 @@ function SeriesCard({ series: s }: { series: SeriesSummary }) {
                 <div className="min-w-0 flex-1 space-y-0.5">
                   <div className="flex items-baseline gap-1.5">
                     {item.position != null && (
-                      <span className="rounded bg-fill-muted px-1.5 py-0.5 font-mono text-[10px] font-medium text-fg-muted tabular-nums shrink-0">
+                      <span className="text-sm text-fg-muted tabular-nums shrink-0">
                         {formatSeriesIndex(item.position)}
                       </span>
                     )}
-                    <p className="text-xs font-medium text-fg leading-snug line-clamp-2">
+                    <p className="text-sm font-medium text-fg leading-snug wrap-anywhere">
                       {item.title}
                     </p>
                   </div>
-                  <p className="text-[11px] text-fg-muted truncate">
+                  <p className="text-xs text-fg-muted wrap-anywhere">
                     {authorsText || 'Unknown author'}
                     {item.release_year ? (
-                      <span className="font-mono text-fg-subtle tabular-nums">
+                      <span className="tabular-nums">
                         {' '}
                         · {item.release_year}
                       </span>
@@ -326,7 +278,7 @@ function SeriesCard({ series: s }: { series: SeriesSummary }) {
 
                 <Link
                   to={`/acquire?q=${encodeURIComponent(query)}&hardcover_id=${item.hardcover_id}`}
-                  className="inline-flex items-center gap-1 rounded-lg bg-primary px-2.5 py-1.5 text-[11px] font-medium text-primary-fg hover:bg-primary-hover transition-colors shrink-0"
+                  className="inline-flex items-center gap-1 rounded-lg bg-primary px-2.5 py-1.5 text-sm font-medium text-primary-fg hover:bg-primary-hover transition-colors shrink-0"
                 >
                   <Search className="h-3 w-3" />
                   Search MAM

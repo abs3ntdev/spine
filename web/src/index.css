@@ -1,12 +1,43 @@
 @import "tailwindcss";
 
+@font-face {
+  font-family: "Literata Variable";
+  src: url("@fontsource-variable/literata/files/literata-latin-standard-normal.woff2") format("woff2");
+  font-weight: 200 900;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Source Sans 3 Variable";
+  src: url("@fontsource-variable/source-sans-3/files/source-sans-3-latin-wght-normal.woff2") format("woff2");
+  font-weight: 200 900;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Source Sans 3 Variable";
+  src: url("@fontsource-variable/source-sans-3/files/source-sans-3-latin-wght-italic.woff2") format("woff2");
+  font-style: italic;
+  font-weight: 200 900;
+  font-display: swap;
+}
+
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
-  --font-display: "Young Serif", ui-serif, Georgia, serif;
-  --font-serif: "Young Serif", ui-serif, Georgia, serif;
-  --font-sans: "DM Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  --font-display: "Literata Variable", ui-serif, Georgia, serif;
+  --font-serif: var(--font-display);
+  --font-sans: "Source Sans 3 Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+  --text-xs: 0.84375rem;
+  --text-xs--line-height: 1.125rem;
+  --text-sm: 0.9375rem;
+  --text-sm--line-height: 1.3125rem;
+  --radius-md: 0.25rem;
+  --radius-lg: 0.375rem;
+  --radius-xl: 0.5rem;
+  --radius-2xl: 0.625rem;
 
   --color-canvas: var(--canvas);
   --color-sidebar: var(--sidebar);
@@ -47,27 +78,27 @@
 }
 
 :root {
-  --canvas: #ffffff;
-  --sidebar: #fafafa;
+  --canvas: #fdfdfb;
+  --sidebar: #edf2ef;
   --surface: #ffffff;
   --surface-raised: #ffffff;
-  --surface-sunken: #f5f5f5;
+  --surface-sunken: #f3f6f4;
 
-  --fill-muted: #f2f2f2;
-  --fill-hover: #eeeeee;
-  --fill-row-hover: #fafafa;
-  --fill-selected: #ebebeb;
+  --fill-muted: #eaf0ed;
+  --fill-hover: #e0eae5;
+  --fill-row-hover: #f3f7f4;
+  --fill-selected: #d4e6dd;
 
-  --border: #e8e8e8;
-  --border-strong: #8c8c8c;
+  --border: #d7e0db;
+  --border-strong: #83958c;
 
-  --fg: #0a0a0a;
-  --fg-muted: #5e5e5e;
-  --fg-subtle: #a3a3a3;
+  --fg: #1b302b;
+  --fg-muted: #586761;
+  --fg-subtle: #62726b;
 
-  --primary: #0a0a0a;
+  --primary: #236452;
   --primary-fg: #ffffff;
-  --primary-hover: #262626;
+  --primary-hover: #194e40;
 
   --success-solid: #319751;
   --success-fg: #206b38;
@@ -88,27 +119,27 @@
 }
 
 .dark {
-  --canvas: #000000;
-  --sidebar: #0a0a0a;
-  --surface: #000000;
-  --surface-raised: #121212;
-  --surface-sunken: #0e0e0e;
+  --canvas: #16201e;
+  --sidebar: #1d2c28;
+  --surface: #1b2825;
+  --surface-raised: #22332e;
+  --surface-sunken: #121c19;
 
-  --fill-muted: #171717;
-  --fill-hover: #1a1a1a;
-  --fill-row-hover: #0c0c0c;
-  --fill-selected: #1f1f1f;
+  --fill-muted: #293a34;
+  --fill-hover: #30443e;
+  --fill-row-hover: #20302b;
+  --fill-selected: #2a4b40;
 
-  --border: #1f1f1f;
-  --border-strong: #6b6b6b;
+  --border: #364a43;
+  --border-strong: #738b81;
 
-  --fg: #ededed;
-  --fg-muted: #a1a1a1;
-  --fg-subtle: #5c5c5c;
+  --fg: #eff5f1;
+  --fg-muted: #becdc6;
+  --fg-subtle: #a2b5ac;
 
-  --primary: #ededed;
-  --primary-fg: #000000;
-  --primary-hover: #d6d6d6;
+  --primary: #9ddac2;
+  --primary-fg: #112c23;
+  --primary-hover: #b9e9d7;
 
   --success-solid: #54b66e;
   --success-fg: #83d494;
@@ -128,8 +159,20 @@
   color-scheme: dark;
 }
 
+@layer base {
+  h1, h2, h3, h4, h5, h6, .font-display {
+    font-weight: 600;
+  }
+}
+
 html {
   scrollbar-gutter: stable;
+}
+
+/* Keep keyboard focus visible even on controls that reset the native outline. */
+:where(a, button, input, textarea, select, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
 }
 
 body:has(dialog[open]) {
@@ -152,14 +195,14 @@ html.theme-switching * {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 18px;
-  height: 18px;
-  padding: 0 4px;
-  border-radius: 6px;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 4px;
   background-color: var(--fill-muted);
   box-shadow: inset 0 0 0 1px var(--border);
   font-family: var(--font-sans);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
   line-height: 1;
   color: var(--fg-muted);
@@ -167,14 +210,16 @@ html.theme-switching * {
 
 .book-shadow {
   box-shadow:
-    0 1px 2px rgba(0, 0, 0, 0.06),
-    0 8px 20px -8px rgba(0, 0, 0, 0.16);
+    0 0 0 1px rgb(27 48 43 / 9%),
+    0 1px 2px rgb(27 48 43 / 14%),
+    0 6px 10px -5px rgb(27 48 43 / 22%);
 }
 
 .dark .book-shadow {
   box-shadow:
-    0 1px 2px rgba(0, 0, 0, 0.5),
-    0 10px 24px -8px rgba(0, 0, 0, 0.75);
+    0 0 0 1px rgb(255 255 255 / 12%),
+    0 2px 3px rgb(0 0 0 / 30%),
+    0 6px 10px -5px rgb(0 0 0 / 50%);
 }
 
 .tabular-nums {

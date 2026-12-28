@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { Link } from 'react-router'
 import { useQuery } from '@tanstack/react-query'
-import { Activity, ChevronLeft, ChevronRight, Clock, Loader2 } from 'lucide-react'
+import { ChevronLeft, ChevronRight, Loader2 } from 'lucide-react'
 import { BookCover } from '../components/BookCover'
 import { ReadingCalendar } from '../components/ReadingCalendar'
 import { calendarDate, ReadingInsights } from '../components/ReadingInsights'
@@ -27,39 +27,34 @@ export function ReadingLogPage() {
   const books = log?.books ?? []
 
   return (
-    <div className="space-y-8 max-w-4xl">
+    <div className="space-y-8 max-w-5xl">
       {/* Header with Year Switcher */}
-      <header className="flex flex-wrap items-end justify-between gap-4 border-b border-border pb-5">
-        <div className="space-y-1">
-          <h1 className="font-display text-3xl sm:text-[34px] tracking-[-0.02em] text-fg leading-tight">
-            Reading Log
-          </h1>
-          <p className="text-sm text-fg-muted">
-            Reading time, pages and finished books.
-          </p>
-        </div>
+      <header className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="font-display font-semibold text-3xl sm:text-[34px] leading-tight tracking-tight">
+          Reading log
+        </h1>
 
         <div className="flex items-center gap-2">
           {year !== currentYear && (
             <button
               type="button"
               onClick={() => setYear(currentYear)}
-              className="rounded-lg border border-border bg-surface-raised px-2.5 py-1.5 text-xs font-medium text-fg-muted hover:border-border-strong hover:text-fg transition-colors cursor-pointer"
+              className="px-2 py-1.5 text-sm font-medium text-primary hover:underline cursor-pointer"
             >
               {currentYear}
             </button>
           )}
-          <div className="inline-flex items-center rounded-lg border border-border bg-surface-raised p-0.5">
+          <div className="inline-flex items-center">
             <button
               type="button"
               onClick={() => setYear((y) => y - 1)}
               disabled={year <= 1900}
               aria-label="Previous year"
-              className="rounded-md p-1.5 text-fg-muted hover:bg-fill-hover hover:text-fg transition-colors cursor-pointer"
+              className="rounded-md p-2 text-fg-muted hover:bg-fill-hover hover:text-fg disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
             >
               <ChevronLeft className="h-4 w-4" />
             </button>
-            <span className="px-3 font-mono text-sm font-medium text-fg tabular-nums select-none">
+            <span aria-live="polite" className="px-2 font-semibold tabular-nums select-none">
               {year}
             </span>
             <button
@@ -67,7 +62,7 @@ export function ReadingLogPage() {
               disabled={year >= currentYear}
               onClick={() => setYear((y) => Math.min(currentYear, y + 1))}
               aria-label="Next year"
-              className="rounded-md p-1.5 text-fg-muted hover:bg-fill-hover hover:text-fg disabled:opacity-35 disabled:cursor-not-allowed transition-colors cursor-pointer"
+              className="rounded-md p-2 text-fg-muted hover:bg-fill-hover hover:text-fg disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
             >
               <ChevronRight className="h-4 w-4" />
             </button>
@@ -76,14 +71,13 @@ export function ReadingLogPage() {
       </header>
 
       {log && <ReadingCalendar key={year} log={log} />}
-      {log && <ReadingInsights log={log} />}
 
       {/* Chronological Finished Books List */}
-      <section id="finished-books" className="space-y-3 scroll-mt-16">
-        <div className="flex items-baseline justify-between">
-          <h2 className="font-display text-xl text-fg">Finished in {year}</h2>
+      <section id="finished-books" className="space-y-2 scroll-mt-16">
+        <div className="flex items-baseline gap-3">
+          <h2 className="text-lg font-semibold">Finished in {year}</h2>
           {!logQuery.isLoading && (
-            <span className="font-mono text-xs text-fg-subtle tabular-nums">
+            <span className="text-sm text-fg-muted tabular-nums">
               {books.length} {books.length === 1 ? 'volume' : 'volumes'}
             </span>
           )}
@@ -99,27 +93,19 @@ export function ReadingLogPage() {
             Could not load reading log: {logQuery.error.message}
           </div>
         ) : books.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-border bg-surface-sunken/50 px-6 py-14 text-center space-y-3">
-            <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-full border border-border bg-surface-raised text-fg-muted">
-              <Activity className="h-5 w-5" />
-            </div>
-            <div className="space-y-1 max-w-sm mx-auto">
-              <h3 className="font-display text-lg text-fg">No finished books in {year}</h3>
-              <p className="text-sm text-fg-muted">
-                Books marked finished on your readers or in Spine appear here chronologically.
-              </p>
-            </div>
-          </div>
+          <p className="text-sm text-fg-muted">
+            No finished books in {year}. Books marked finished on your readers or in Spine appear here chronologically.
+          </p>
         ) : (
-          <div className="divide-y divide-border rounded-xl border border-border bg-surface-raised overflow-hidden">
+          <div className="divide-y divide-border">
             {books.map((entry) => {
               const { book } = entry
               return (
                 <div
                   key={book.id}
-                  className="grid grid-cols-[auto_1fr] sm:grid-cols-[auto_1fr_auto] items-center gap-x-4 gap-y-2 px-4 sm:px-5 py-3.5 hover:bg-fill-row-hover transition-colors"
+                  className="grid grid-cols-[auto_minmax(0,1fr)] sm:grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-4 gap-y-1 py-3.5"
                 >
-                  <Link to={`/books/${book.id}`} className="shrink-0">
+                  <Link to={`/books/${book.id}`} className="row-span-2 sm:row-span-1">
                     <BookCover
                       src={
                         book.cover_path
@@ -128,7 +114,7 @@ export function ReadingLogPage() {
                       }
                       title={book.title}
                       author={formatAuthors(book)}
-                      size="xs"
+                      size="sm"
                     />
                   </Link>
 
@@ -136,14 +122,14 @@ export function ReadingLogPage() {
                     <div className="flex items-baseline gap-2 flex-wrap">
                       <Link
                         to={`/books/${book.id}`}
-                        className="text-sm font-medium text-fg hover:underline truncate"
+                        className="text-base font-semibold text-fg hover:underline wrap-anywhere"
                       >
                         {book.title}
                       </Link>
                       {book.series_name && (
                         <Link
                           to={`/?series=${encodeURIComponent(book.series_name)}`}
-                          className="text-xs text-fg-muted hover:text-fg hover:underline truncate"
+                          className="text-sm text-primary hover:underline wrap-anywhere"
                         >
                           {book.series_name}
                           {book.series_index != null
@@ -152,25 +138,17 @@ export function ReadingLogPage() {
                         </Link>
                       )}
                     </div>
-                    <p className="text-xs text-fg-muted truncate">{formatAuthors(book)}</p>
+                    <p className="text-sm text-fg-muted wrap-anywhere">{formatAuthors(book)}</p>
                   </div>
 
                   <div className="col-start-2 flex flex-wrap items-center gap-x-3 sm:col-start-auto sm:block sm:text-right">
-                    <p className="font-mono text-xs font-medium text-fg tabular-nums">
+                    <p className="text-sm text-fg tabular-nums">
                       {calendarDate(entry.finished_on)}
                     </p>
-                    <p className="inline-flex items-center justify-end gap-1 font-mono text-[11px] text-fg-muted tabular-nums">
-                      {entry.session_count > 0 || entry.total_seconds > 0 ? (
-                        <>
-                          <Clock className="h-3 w-3 shrink-0" />
-                          <span>
-                            {formatDuration(entry.total_seconds)} · {entry.session_count}{' '}
-                            {entry.session_count === 1 ? 'session' : 'sessions'}
-                          </span>
-                        </>
-                      ) : (
-                        <span>Finished</span>
-                      )}
+                    <p className="text-xs text-fg-muted tabular-nums">
+                      {entry.session_count > 0 || entry.total_seconds > 0
+                        ? `${formatDuration(entry.total_seconds)} across ${entry.session_count} ${entry.session_count === 1 ? 'session' : 'sessions'}`
+                        : 'Finished'}
                     </p>
                   </div>
                 </div>
@@ -179,6 +157,7 @@ export function ReadingLogPage() {
           </div>
         )}
       </section>
+      {log && <ReadingInsights log={log} />}
     </div>
   )
 }

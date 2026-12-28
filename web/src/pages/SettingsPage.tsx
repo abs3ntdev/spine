@@ -5,13 +5,11 @@ import {
   Activity,
   AlertCircle,
   AlertTriangle,
-  BookOpen,
   Check,
   CheckCircle2,
   Copy,
   Download,
   FolderInput,
-  KeyRound,
   Link2,
   Loader2,
   RefreshCw,
@@ -20,9 +18,7 @@ import {
   Shield,
   ShieldAlert,
   Sparkles,
-  Tablet,
   Trash2,
-  UserPlus,
   X,
 } from 'lucide-react'
 import { HardcoverPicker, type HardcoverSelection } from '../components/HardcoverPicker'
@@ -51,32 +47,32 @@ interface SettingsPageProps {
   user: User
 }
 
-function SettingsCard({
+function SettingsSection({
   title,
   description,
   action,
-  badge,
+  count,
   children,
 }: {
   title: string
-  description: string
+  description?: string
   action?: ReactNode
-  badge?: ReactNode
+  count?: number
   children: ReactNode
 }) {
   return (
-    <section className="overflow-hidden rounded-xl border border-border bg-surface-raised">
-      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border px-6 py-4">
-        <div className="space-y-0.5 min-w-0">
-          <div className="flex items-center gap-2 flex-wrap">
-            <h2 className="font-display text-lg text-fg">{title}</h2>
-            {badge}
-          </div>
-          <p className="text-xs text-fg-muted">{description}</p>
+    <section className="space-y-4 border-t border-border pt-7">
+      <div className="space-y-1">
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
+          <h2 className="text-lg font-semibold text-fg">
+            {title}
+            {count != null && <span className="ml-2 text-sm font-normal text-fg-muted tabular-nums">{count}</span>}
+          </h2>
+          {action}
         </div>
-        {action && <div className="shrink-0">{action}</div>}
+        {description && <p className="max-w-prose text-sm text-fg-muted">{description}</p>}
       </div>
-      <div className="divide-y divide-border">{children}</div>
+      {children}
     </section>
   )
 }
@@ -228,7 +224,7 @@ export function SettingsPage({ user }: SettingsPageProps) {
     mutationFn: ({ hash, bookId }: { hash: string; bookId: string }) =>
       api.linkUnlinkedKOSync(hash, bookId),
     onSuccess: () => {
-      setUnlinkedBanner('Linked sideloaded progress to your library volume.')
+      setUnlinkedBanner('Linked reading progress to the book in your library.')
       void qc.invalidateQueries({ queryKey: ['kosync', 'unlinked'] })
       invalidateBooks(qc)
     },
@@ -343,20 +339,18 @@ export function SettingsPage({ user }: SettingsPageProps) {
   const importErrors = bulkImportMutation.data?.errors ?? []
 
   return (
-    <div className="max-w-[960px] space-y-6">
-      <header className="border-b border-border pb-5 space-y-1">
-        <h1 className="font-display text-3xl sm:text-[34px] tracking-[-0.02em] text-fg leading-tight">
+    <div className="max-w-[960px] space-y-8">
+      <header>
+        <h1 className="font-display font-semibold text-3xl sm:text-[34px] leading-tight tracking-tight">
           Settings
         </h1>
-        <p className="text-sm text-fg-muted">
-          Configure e-ink reader sync, OPDS feeds, Hardcover integration, and household access.
-        </p>
       </header>
 
+      <DeviceActivity userId={user.id} />
+
       {/* 1. DEVICES & SYNC */}
-      <SettingsCard
+      <SettingsSection
         title="Devices & sync"
-        description="Check recent activity or set up KOReader, CrossPoint and OPDS."
         action={
           <button
             type="button"
@@ -364,86 +358,60 @@ export function SettingsPage({ user }: SettingsPageProps) {
             onClick={() => {
               if (
                 window.confirm(
-                  'Rotate your OPDS token? Existing OPDS URLs on your devices will need to be updated.',
+                  'Replace your OPDS token? You’ll need to update the OPDS URLs on all your devices.',
                 )
               ) {
                 rotateOpdsMutation.mutate()
               }
             }}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface px-3 py-1.5 text-xs font-medium text-fg-muted hover:border-border-strong hover:text-fg transition-colors cursor-pointer"
+            className="inline-flex cursor-pointer items-center gap-1.5 py-1.5 text-sm font-medium text-primary hover:underline"
           >
             <RefreshCw
               className={`h-3.5 w-3.5 ${rotateOpdsMutation.isPending ? 'animate-spin' : ''}`}
             />
-            Rotate OPDS token
+            Replace OPDS token
           </button>
         }
       >
         {rotateOpdsMutation.isError && (
-          <p role="alert" className="px-6 pt-4 text-sm text-danger-fg">{rotateOpdsMutation.error.message}</p>
+          <p role="alert" className="text-sm text-danger-fg">{rotateOpdsMutation.error.message}</p>
         )}
-        <DeviceActivity userId={user.id} />
         {/* KOReader + CrossPoint Row */}
-        <div className="grid gap-6 p-6 md:grid-cols-2">
+        <div className="grid grid-cols-1 gap-8 text-sm text-fg-muted md:grid-cols-2 md:gap-x-10 md:gap-y-5">
           {/* KOReader Column */}
-          <div className="flex flex-col justify-between space-y-5">
-            <div className="space-y-4">
-              <div className="flex items-start gap-3">
-                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-border bg-surface-sunken text-fg">
-                  <BookOpen className="h-4 w-4" />
-                </div>
-                <div className="space-y-1.5 min-w-0">
-                  <div>
-                    <h3 className="text-sm font-semibold text-fg">KOReader</h3>
-                    <p className="text-xs text-fg-muted">Kobo Libra Colour & full-color readers</p>
-                  </div>
-                  <div className="flex flex-wrap gap-1">
-                    {(['Progress', 'Highlights · Bookmarks', 'Sessions', 'Shelf Sync'] as const).map(
-                      (cap) => (
-                        <span
-                          key={cap}
-                          className="rounded-md border border-border bg-surface-sunken px-2 py-0.5 text-[10px] font-medium text-fg-muted"
-                        >
-                          {cap}
-                        </span>
-                      ),
-                    )}
-                  </div>
-                </div>
+          <div id="spine-plugin" className="grid min-w-0 grid-cols-1 scroll-mt-20 gap-5 md:row-span-2 md:grid-rows-subgrid">
+            <div className="space-y-3">
+              <div className="space-y-1">
+                <h3 className="text-base font-semibold text-fg">KOReader</h3>
+                <p>
+                  Use the Spine plugin on Kobo Libra Colour and other full-color readers to download
+                  books and sync progress both ways. It saves highlights, bookmarks and sessions and
+                  updates your Kobo shelf automatically.
+                </p>
               </div>
 
-              {/* Primary spine.koplugin Download Box */}
-              <div id="spine-plugin" className="scroll-mt-20 rounded-xl border border-border bg-surface-sunken p-4 space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono text-xs font-medium text-fg">spine.koplugin</span>
-                  <span className="rounded-md bg-fill-selected px-2 py-0.5 text-[10px] font-medium text-fg">
-                    All-in-one setup
-                  </span>
-                </div>
-                <p className="text-[11px] leading-relaxed text-fg-muted">
-                  Unzip into <code className="font-mono text-fg">koreader/plugins/</code> on your
-                  Kobo and restart KOReader. Handles 2-way progress, highlights/bookmarks, reading
-                  sessions, automatic shelf sync (<code className="font-mono text-fg">Kobo</code>{' '}
-                  shelf), and in-plugin library downloads.
-                </p>
+              <div className="space-y-2.5">
+                <label htmlFor="plugin-password" className="block text-xs font-medium text-fg">
+                  Include your sync password in the download (optional)
+                </label>
                 <input
+                  id="plugin-password"
                   type="password"
                   value={kopluginPassword}
                   onChange={(e) => setKopluginPassword(e.target.value)}
-                  placeholder="Optional sync password to pre-bake credentials"
-                  aria-label="Optional KOSync password for plugin"
-                  className="w-full rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
+                  placeholder="KOSync password"
+                  className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-fg placeholder:text-fg-subtle focus:border-primary"
                 />
                 <button
                   type="button"
                   disabled={downloadPluginMutation.isPending}
                   onClick={() => downloadPluginMutation.mutate()}
-                  className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-primary px-3 py-2 text-xs font-medium text-primary-fg hover:bg-primary-hover disabled:opacity-50 transition-colors cursor-pointer"
+                  className="inline-flex items-center gap-2 rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-fg hover:bg-primary-hover disabled:opacity-50 transition-colors cursor-pointer"
                 >
                   {downloadPluginMutation.isPending ? (
                     <>
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      Preparing plugin...
+                      Preparing plugin…
                     </>
                   ) : (
                     <>
@@ -453,63 +421,65 @@ export function SettingsPage({ user }: SettingsPageProps) {
                   )}
                 </button>
                 {downloadPluginMutation.isError && (
-                  <p className="text-[11px] text-danger-fg">
+                  <p role="alert" className="text-sm text-danger-fg">
                     {downloadPluginMutation.error.message}
                   </p>
                 )}
               </div>
+              <p>
+                Unzip the download into <code className="text-xs text-fg">koreader/plugins/</code> on
+                your reader. Restart KOReader, then open Tools → Spine Sync to test the connection.
+              </p>
             </div>
 
-            <div className="border-t border-border pt-4 space-y-3">
-              <p className="text-xs font-medium text-fg-muted">Manual reference</p>
-              <CopyField label="KOSync Server URL" value={me?.kosync_url ?? ''} />
+            <div className="space-y-3">
+              <h4 className="font-semibold text-fg">Manual setup without the plugin</h4>
+              <CopyField label="KOSync server URL" value={me?.kosync_url ?? ''} />
               <CopyField
-                label="Sync Username"
+                label="Sync username"
                 value={me?.user.kosync_username ?? user.kosync_username}
               />
-              <CopyField label="OPDS Standard Catalog URL" value={me?.opds_url ?? ''} />
+              <CopyField
+                label="Standard OPDS catalog URL"
+                value={me?.opds_url ?? ''}
+                hint="Add this catalog in KOReader to browse and download books."
+              />
             </div>
           </div>
 
           {/* CrossPoint Column */}
-          <div className="space-y-4 md:border-l md:border-border md:pl-6">
-            <div className="flex items-start gap-3">
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-border bg-surface-sunken text-fg">
-                <Tablet className="h-4 w-4" />
+          <div className="grid min-w-0 grid-cols-1 gap-5 md:row-span-2 md:grid-rows-subgrid">
+            <div className="space-y-3">
+              <div className="space-y-1">
+                <h3 className="text-base font-semibold text-fg">CrossPoint</h3>
+                <p>
+                  Sync detailed reading progress, clippings, bookmarks and sessions (v2) on BOOX
+                  Picco and other compact e-ink readers.
+                </p>
               </div>
-              <div className="space-y-1.5 min-w-0">
-                <div>
-                  <h3 className="text-sm font-semibold text-fg">CrossPoint</h3>
-                  <p className="text-xs text-fg-muted">BOOX Picco & compact e-ink readers</p>
-                </div>
-                <div className="flex flex-wrap gap-1">
-                  {(['Rich Progress', 'Clippings', 'Bookmarks', 'Sessions · v2'] as const).map(
-                    (cap) => (
-                      <span
-                        key={cap}
-                        className="rounded-md border border-border bg-surface-sunken px-2 py-0.5 text-[10px] font-medium text-fg-muted"
-                      >
-                        {cap}
-                      </span>
-                    ),
-                  )}
-                </div>
-              </div>
+              <ol className="list-decimal space-y-2 pl-5 marker:text-primary">
+                <li>Open Settings → Connectivity → CrossPoint Sync and enter the server URL below.</li>
+                <li>Choose CrossPoint or Other for the server type and Binary for document matching.</li>
+                <li>Enter your sync username and password, then select Authenticate, not Sign Up.</li>
+                <li>Enable Sync Clippings, then open a book and choose Sync Progress.</li>
+                <li>To browse books, add the Picco catalog under Settings → Connectivity → OPDS.</li>
+              </ol>
             </div>
 
             <div className="space-y-3">
+              <h4 className="font-semibold text-fg">CrossPoint settings</h4>
               <CopyField
-                label="CrossPoint Sync Server URL"
+                label="CrossPoint sync server URL"
                 value={me?.crosspoint_url || me?.kosync_url || ''}
               />
               <CopyField
-                label="Sync Username"
+                label="Sync username"
                 value={me?.user.kosync_username ?? user.kosync_username}
               />
               <CopyField
-                label="OPDS Picco-Optimized URL"
+                label="Picco OPDS catalog URL"
                 value={me?.opds_picco_url ?? ''}
-                hint="Serves lightweight Picco EPUB variants with resized covers"
+                hint="Smaller EPUBs with covers resized for Picco."
               />
             </div>
           </div>
@@ -522,22 +492,23 @@ export function SettingsPage({ user }: SettingsPageProps) {
             if (!kosyncPassword) return
             updateKosyncMutation.mutate()
           }}
-          className="p-6 space-y-3"
+          className="space-y-3 pt-3"
         >
-          <div className="flex items-center gap-2">
-            <KeyRound className="h-4 w-4 text-fg-muted" />
-            <h3 className="text-sm font-medium text-fg">Device sync password (KOSync)</h3>
+          <div className="space-y-1">
+            <h3 className="text-base font-semibold text-fg">
+              <label htmlFor="sync-password">Device sync password (KOSync)</label>
+            </h3>
+            <p className="text-sm text-fg-muted">
+              Use this password for KOReader and CrossPoint. It’s separate from your Spine login.
+            </p>
           </div>
-          <p className="text-xs text-fg-muted">
-            Separate from your web login password. Used by spine.koplugin on KOReader and CrossPoint
-            sync settings.
-          </p>
-          <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
+          <div className="flex flex-col sm:flex-row gap-2.5">
             <input
+              id="sync-password"
               type="password"
               value={kosyncPassword}
               onChange={(e) => setKosyncPassword(e.target.value)}
-              placeholder="Set or update device sync password..."
+              placeholder="New sync password"
               className="flex-1 rounded-lg border border-border bg-surface px-3 py-2 text-sm text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
             />
             <button
@@ -561,25 +532,19 @@ export function SettingsPage({ user }: SettingsPageProps) {
             <p className="text-xs text-danger-fg">{updateKosyncMutation.error.message}</p>
           )}
         </form>
-      </SettingsCard>
+      </SettingsSection>
 
       {/* 2. UNLINKED SIDELOAD PROGRESS */}
-      <SettingsCard
-        title="Unlinked sideload progress"
-        description="Reading progress synced from sideloaded EPUBs whose file hash is not matched to a Spine volume yet."
-        badge={
-          unlinkedItems.length > 0 ? (
-            <span className="rounded-full border border-warning-border bg-warning-soft px-2 py-0.5 font-mono text-[11px] font-medium text-warning-fg tabular-nums">
-              {unlinkedItems.length}
-            </span>
-          ) : undefined
-        }
+      <SettingsSection
+        title="Unlinked reading progress"
+        description={unlinkedItems.length ? 'Match each sideloaded EPUB to a book in your library to save its reading progress.' : undefined}
+        count={unlinkedItems.length || undefined}
         action={
           <button
             type="button"
             disabled={unlinkedQuery.isFetching}
             onClick={() => void unlinkedQuery.refetch()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface px-3 py-1.5 text-xs font-medium text-fg-muted hover:border-border-strong hover:text-fg transition-colors cursor-pointer"
+            className="inline-flex cursor-pointer items-center gap-1.5 py-1.5 text-sm font-medium text-primary hover:underline"
           >
             <RefreshCw
               className={`h-3.5 w-3.5 ${unlinkedQuery.isFetching ? 'animate-spin' : ''}`}
@@ -592,7 +557,7 @@ export function SettingsPage({ user }: SettingsPageProps) {
           linkUnlinkedMutation.isError ||
           deleteUnlinkedMutation.isError ||
           unlinkedQuery.isError) && (
-          <div className="px-6 py-3 space-y-2">
+          <div className="space-y-2">
             {unlinkedBanner && (
               <p className="rounded-lg border border-success-border bg-success-soft px-3.5 py-2 text-xs text-success-fg">
                 {unlinkedBanner}
@@ -611,15 +576,14 @@ export function SettingsPage({ user }: SettingsPageProps) {
         )}
 
         {unlinkedQuery.isLoading ? (
-          <div className="p-6 text-sm text-fg-muted flex items-center gap-2">
+          <div className="text-sm text-fg-muted flex items-center gap-2">
             <Loader2 className="h-4 w-4 animate-spin" />
-            Checking unlinked sideload progress...
+            Checking for unlinked progress…
           </div>
         ) : unlinkedItems.length === 0 ? (
-          <div className="px-6 py-5 text-sm text-fg-muted">
-            No unlinked progress yet. Sideloaded books synced from KOReader or CrossPoint appear
-            here automatically so you can link them to a book in your library.
-          </div>
+          <p className="text-sm text-fg-muted">
+            No books to match. Sideloaded EPUBs that Spine can’t identify appear here after a sync.
+          </p>
         ) : (
           unlinkedItems.map((item) => (
             <UnlinkedKOSyncRow
@@ -640,25 +604,19 @@ export function SettingsPage({ user }: SettingsPageProps) {
             />
           ))
         )}
-      </SettingsCard>
+      </SettingsSection>
 
       {/* 2B. RECENT DEVICE SYNCS */}
-      <SettingsCard
+      <SettingsSection
         title="Recent device syncs"
-        description="Latest reading progress updates received from KOReader, CrossPoint, and web."
-        badge={
-          syncEvents.length > 0 ? (
-            <span className="rounded-md bg-fill-muted px-2 py-0.5 font-mono text-[11px] text-fg-muted tabular-nums">
-              {syncEvents.length}
-            </span>
-          ) : undefined
-        }
+        description="Reading progress from KOReader, CrossPoint and the web."
+        count={syncEvents.length || undefined}
         action={
           <button
             type="button"
             disabled={syncEventsQuery.isFetching}
             onClick={() => void syncEventsQuery.refetch()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface px-3 py-1.5 text-xs font-medium text-fg-muted hover:border-border-strong hover:text-fg transition-colors cursor-pointer"
+            className="inline-flex cursor-pointer items-center gap-1.5 py-1.5 text-sm font-medium text-primary hover:underline"
           >
             <RefreshCw
               className={`h-3.5 w-3.5 ${syncEventsQuery.isFetching ? 'animate-spin' : ''}`}
@@ -668,26 +626,26 @@ export function SettingsPage({ user }: SettingsPageProps) {
         }
       >
         {syncEventsQuery.isLoading ? (
-          <div className="p-6 text-sm text-fg-muted flex items-center gap-2">
+          <div className="text-sm text-fg-muted flex items-center gap-2">
             <Loader2 className="h-4 w-4 animate-spin" />
             Loading recent device syncs...
           </div>
         ) : syncEventsQuery.isError ? (
-          <div className="p-6">
+          <div>
             <p className="rounded-lg border border-danger-border bg-danger-soft px-3.5 py-2.5 text-sm text-danger-fg">
               Could not load recent device syncs: {syncEventsQuery.error.message}
             </p>
           </div>
         ) : syncEvents.length === 0 ? (
-          <div className="px-6 py-6 text-sm text-fg-muted flex items-center gap-2">
+          <div className="text-sm text-fg-muted flex items-center gap-2">
             <Activity className="h-4 w-4 text-fg-subtle shrink-0" />
             <span>No device sync events recorded yet.</span>
           </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
+            <table className="w-full text-left text-xs [&_tr>:first-child]:pl-0 [&_tr>:last-child]:pr-0">
               <thead>
-                <tr className="border-b border-border bg-surface-sunken font-medium text-fg-muted">
+                <tr className="border-b border-border font-medium text-fg-muted">
                   <th className="px-4 py-2.5">Status</th>
                   <th className="px-4 py-2.5">Book</th>
                   <th className="px-4 py-2.5">Device</th>
@@ -703,26 +661,26 @@ export function SettingsPage({ user }: SettingsPageProps) {
             </table>
           </div>
         )}
-      </SettingsCard>
+      </SettingsSection>
 
       {/* 3. HARDCOVER INTEGRATION */}
-      <SettingsCard
-        title="Hardcover integration"
-        description="Connect your personal Hardcover API token for edition matching, cover search, and Want to Read sync."
+      <SettingsSection
+        title="Hardcover"
+        description="Connect Hardcover to match editions, find covers and sync your Want to Read shelf."
         action={
           <div className="flex items-center gap-2">
             {hcStatusQuery.isFetching ? (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface-sunken px-2.5 py-1 text-xs text-fg-muted">
+              <span className="inline-flex items-center gap-1.5 text-sm text-fg-muted">
                 <Loader2 className="h-3 w-3 animate-spin" />
                 Checking...
               </span>
             ) : hcStatusQuery.data?.connected ? (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-success-border bg-success-soft px-2.5 py-1 text-xs font-medium text-success-fg">
+              <span className="inline-flex items-center gap-1.5 text-sm text-success-fg wrap-anywhere">
                 <span className="h-1.5 w-1.5 rounded-full bg-success-solid" />
                 Connected{hcStatusQuery.data.username ? ` · @${hcStatusQuery.data.username}` : ''}
               </span>
             ) : (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface-sunken px-2.5 py-1 text-xs text-fg-muted">
+              <span className="inline-flex items-center gap-1.5 text-sm text-fg-muted">
                 <AlertCircle className="h-3 w-3 text-fg-subtle" />
                 Not connected
               </span>
@@ -732,7 +690,7 @@ export function SettingsPage({ user }: SettingsPageProps) {
               onClick={() => void hcStatusQuery.refetch()}
               className="rounded-lg border border-border bg-surface px-2.5 py-1 text-xs font-medium text-fg-muted hover:text-fg hover:border-border-strong transition-colors cursor-pointer"
             >
-              Test
+              Test connection
             </button>
           </div>
         }
@@ -743,16 +701,14 @@ export function SettingsPage({ user }: SettingsPageProps) {
             if (!hcToken.trim()) return
             updateHardcoverMutation.mutate()
           }}
-          className="p-6 space-y-3"
+          className="space-y-3"
         >
-          <label className="flex items-center gap-2 text-sm font-medium text-fg" htmlFor="hc-token">
-            <Sparkles className="h-4 w-4 text-fg-muted" />
-            Personal Hardcover API token
-          </label>
-          <p className="text-xs text-fg-muted">
-            Stored encrypted at rest (AES-256-GCM). Copy the Bearer token from your Hardcover
-            account API settings.
-          </p>
+          <div className="space-y-1">
+            <label className="font-semibold text-fg" htmlFor="hc-token">Personal API token</label>
+            <p className="text-sm text-fg-muted">
+              Copy the Bearer token from your Hardcover API settings. Spine encrypts it at rest (AES-256-GCM).
+            </p>
+          </div>
           <div className="flex flex-col sm:flex-row gap-2.5">
             <input
               id="hc-token"
@@ -791,13 +747,12 @@ export function SettingsPage({ user }: SettingsPageProps) {
           )}
         </form>
 
-        <div className="p-6 space-y-3">
+        <div className="space-y-3 pt-2">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h3 className="text-sm font-medium text-fg">Import reading status</h3>
-              <p className="text-xs text-fg-muted">
-                Pull Currently Reading and Finished statuses from Hardcover for matched books
-                without overwriting active device progress.
+            <div className="max-w-prose space-y-1">
+              <h3 className="font-semibold text-fg">Reading status</h3>
+              <p className="text-sm text-fg-muted">
+                Import Currently Reading and Finished for matched books without replacing progress from your devices.
               </p>
             </div>
             <button
@@ -825,7 +780,7 @@ export function SettingsPage({ user }: SettingsPageProps) {
               <CheckCircle2 className="h-4 w-4 shrink-0" />
               <span>
                 {hcImportResult.matched === 0
-                  ? 'Matched 0 books: no Hardcover reading statuses matched volumes in your library.'
+                  ? 'No Hardcover reading statuses matched books in your library.'
                   : `Matched ${hcImportResult.matched} ${hcImportResult.matched === 1 ? 'book' : 'books'}: updated ${hcImportResult.updated}, skipped ${hcImportResult.skipped} already in progress`}
               </span>
             </div>
@@ -837,14 +792,14 @@ export function SettingsPage({ user }: SettingsPageProps) {
             </p>
           )}
         </div>
-      </SettingsCard>
+      </SettingsSection>
 
       {/* 4. IMPORT EXISTING LIBRARY */}
-      <SettingsCard
+      <SettingsSection
         title="Import existing library"
-        description="Migrate EPUBs from an existing BookOrbit or Calibre folder on the server. Duplicates are detected by hash."
+        description="Scan a BookOrbit or Calibre folder on the server for EPUBs. Spine checks file hashes for duplicates."
       >
-        <div className="p-6 space-y-4">
+        <div className="space-y-4">
           <form onSubmit={handleScan} className="flex flex-col sm:flex-row gap-2.5">
             <div className="relative flex-1">
               <FolderInput className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-fg-subtle" />
@@ -852,6 +807,7 @@ export function SettingsPage({ user }: SettingsPageProps) {
                 type="text"
                 value={scanDir}
                 onChange={(e) => setScanDir(e.target.value)}
+                aria-label="Library folder on the server"
                 placeholder="/data/bookorbit/books"
                 className="w-full rounded-lg border border-border bg-surface py-2 pl-9 pr-3 font-mono text-xs text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
               />
@@ -929,7 +885,7 @@ export function SettingsPage({ user }: SettingsPageProps) {
                       aria-label="Target shelf for import"
                       value={importShelfId}
                       onChange={(e) => setImportShelfId(e.target.value)}
-                      className="rounded-lg border border-border bg-surface px-2.5 py-1 text-xs text-fg focus:border-border-strong focus:outline-none"
+                      className="max-w-full rounded-lg border border-border bg-surface px-2.5 py-1 text-xs text-fg focus:border-border-strong focus:outline-none"
                     >
                       <option value="">No shelf</option>
                       {shelves.map((s) => (
@@ -959,21 +915,21 @@ export function SettingsPage({ user }: SettingsPageProps) {
                   No .epub files were found in that directory.
                 </p>
               ) : (
-                <div className="max-h-96 overflow-y-auto rounded-lg border border-border divide-y divide-border">
+                <div className="max-h-96 overflow-y-auto divide-y divide-border">
                   {candidates.map((c) => {
                     const checked = !c.already_imported && Boolean(selectedPaths[c.path])
                     const hcMatch = matchedHardcover[c.path]
                     return (
                       <div
                         key={c.path}
-                        className={`flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 text-sm ${
+                        className={`flex flex-wrap items-center justify-between gap-3 py-3 text-sm ${
                           c.already_imported
                             ? 'opacity-55 bg-surface-sunken/50'
                             : 'hover:bg-fill-row-hover'
                         }`}
                       >
                         <label
-                          className={`flex items-center gap-3 min-w-0 flex-1 ${
+                          className={`flex items-center gap-3 min-w-0 flex-1 basis-56 ${
                             c.already_imported ? '' : 'cursor-pointer'
                           }`}
                         >
@@ -995,11 +951,11 @@ export function SettingsPage({ user }: SettingsPageProps) {
                                 {c.title || c.file_name}
                               </p>
                               {hcMatch && !c.already_imported && (
-                                <span className="inline-flex items-center gap-1 rounded-full border border-border-strong bg-fill-selected px-2 py-0.5 text-[11px] font-medium text-fg max-w-[260px]">
+                                <span className="inline-flex max-w-full items-center gap-1 text-xs font-medium text-primary">
                                   <Sparkles className="h-3 w-3 shrink-0" />
                                   <span className="truncate">{hcMatch.book.title}</span>
                                   {hcMatch.edition && (
-                                    <span className="font-mono text-[10px] text-fg-muted shrink-0">
+                                    <span className="text-xs text-fg-muted shrink-0">
                                       #{hcMatch.edition.id}
                                     </span>
                                   )}
@@ -1034,7 +990,7 @@ export function SettingsPage({ user }: SettingsPageProps) {
                             {formatBytes(c.size_bytes)}
                           </span>
                           {c.already_imported ? (
-                            <span className="rounded-full border border-border bg-surface-sunken px-2 py-0.5 text-[11px] text-fg-muted">
+                            <span className="text-xs text-fg-muted">
                               Imported
                             </span>
                           ) : (
@@ -1060,19 +1016,16 @@ export function SettingsPage({ user }: SettingsPageProps) {
             </div>
           )}
         </div>
-      </SettingsCard>
+      </SettingsSection>
 
       {/* 5. ACCOUNT PROFILE */}
-      <SettingsCard
-        title="Account"
-        description="Update your display name or web login password."
-      >
+      <SettingsSection title="Account">
         <form
           onSubmit={(e) => {
             e.preventDefault()
             updateProfileMutation.mutate()
           }}
-          className="p-6 space-y-4"
+          className="space-y-4"
         >
           <div className="grid gap-4 sm:grid-cols-2">
             <div>
@@ -1132,19 +1085,18 @@ export function SettingsPage({ user }: SettingsPageProps) {
             </button>
           </div>
         </form>
-      </SettingsCard>
+      </SettingsSection>
 
       {/* 6. SYSTEM HEALTH (ADMIN ONLY) */}
       {isAdmin && (
-        <SettingsCard
+        <SettingsSection
           title="System health"
-          description="Live connectivity checks for PostgreSQL, Prowlarr, qBittorrent, and Hardcover."
           action={
             <button
               type="button"
               disabled={adminHealthQuery.isFetching}
               onClick={() => void adminHealthQuery.refetch()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface px-3 py-1.5 text-xs font-medium text-fg-muted hover:border-border-strong hover:text-fg transition-colors cursor-pointer"
+              className="inline-flex cursor-pointer items-center gap-1.5 py-1.5 text-sm font-medium text-primary hover:underline"
             >
               <RefreshCw
                 className={`h-3.5 w-3.5 ${adminHealthQuery.isFetching ? 'animate-spin' : ''}`}
@@ -1153,7 +1105,7 @@ export function SettingsPage({ user }: SettingsPageProps) {
             </button>
           }
         >
-          <div className="p-6">
+          <div>
             {adminHealthQuery.isError ? (
               <p className="rounded-lg border border-danger-border bg-danger-soft px-3.5 py-2.5 text-sm text-danger-fg">
                 Failed to check system health: {adminHealthQuery.error.message}
@@ -1164,7 +1116,7 @@ export function SettingsPage({ user }: SettingsPageProps) {
                 Checking service health...
               </div>
             ) : (
-              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              <div className="grid gap-6 sm:grid-cols-2 xl:grid-cols-4">
                 <HealthTile
                   name="PostgreSQL"
                   tone={adminHealthQuery.data.database.ok ? 'green' : 'red'}
@@ -1252,25 +1204,20 @@ export function SettingsPage({ user }: SettingsPageProps) {
               </div>
             )}
           </div>
-        </SettingsCard>
+        </SettingsSection>
       )}
 
       {/* 7. BACKGROUND JOBS (RIVER) - ADMIN ONLY */}
       {isAdmin && (
-        <SettingsCard
+        <SettingsSection
           title="Background jobs (River)"
-          description="Recent queued, running, completed, and failed background tasks."
-          badge={
-            <span className="rounded-md bg-fill-muted px-2 py-0.5 font-mono text-[11px] text-fg-muted tabular-nums">
-              {adminJobs.length}
-            </span>
-          }
+          count={adminJobs.length}
           action={
             <button
               type="button"
               disabled={adminJobsQuery.isFetching}
               onClick={() => void adminJobsQuery.refetch()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface px-3 py-1.5 text-xs font-medium text-fg-muted hover:border-border-strong hover:text-fg transition-colors cursor-pointer"
+              className="inline-flex cursor-pointer items-center gap-1.5 py-1.5 text-sm font-medium text-primary hover:underline"
             >
               <RefreshCw
                 className={`h-3.5 w-3.5 ${adminJobsQuery.isFetching ? 'animate-spin' : ''}`}
@@ -1280,7 +1227,7 @@ export function SettingsPage({ user }: SettingsPageProps) {
           }
         >
           {retryJobMutation.isError && (
-            <div className="px-6 py-3">
+            <div>
               <p className="rounded-lg border border-danger-border bg-danger-soft px-3.5 py-2 text-xs text-danger-fg">
                 Failed to retry job: {retryJobMutation.error.message}
               </p>
@@ -1288,25 +1235,25 @@ export function SettingsPage({ user }: SettingsPageProps) {
           )}
 
           {adminJobsQuery.isLoading ? (
-            <div className="p-6 text-sm text-fg-muted flex items-center gap-2">
+            <div className="text-sm text-fg-muted flex items-center gap-2">
               <Loader2 className="h-4 w-4 animate-spin" />
               Loading background jobs...
             </div>
           ) : adminJobsQuery.isError ? (
-            <div className="p-6">
+            <div>
               <p className="rounded-lg border border-danger-border bg-danger-soft px-3.5 py-2.5 text-sm text-danger-fg">
                 Could not load background jobs: {adminJobsQuery.error.message}
               </p>
             </div>
           ) : adminJobs.length === 0 ? (
-            <div className="px-6 py-6 text-center text-sm text-fg-muted">
+            <div className="text-sm text-fg-muted">
               No recent background jobs recorded.
             </div>
           ) : (
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
+              <table className="w-full text-left text-xs [&_tr>:first-child]:pl-0 [&_tr>:last-child]:pr-0">
                 <thead>
-                  <tr className="border-b border-border bg-surface-sunken font-medium text-fg-muted">
+                  <tr className="border-b border-border font-medium text-fg-muted">
                     <th className="px-4 py-2.5">Kind</th>
                     <th className="px-4 py-2.5">State</th>
                     <th className="px-4 py-2.5">Attempts</th>
@@ -1335,7 +1282,7 @@ export function SettingsPage({ user }: SettingsPageProps) {
                           </span>
                         </td>
                         <td className="px-4 py-2.5 whitespace-nowrap">
-                          <JobStateBadge state={job.state} />
+                          <JobState state={job.state} />
                         </td>
                         <td className="px-4 py-2.5 font-mono text-fg-muted tabular-nums whitespace-nowrap">
                           {job.attempt}/{job.max_attempts}
@@ -1384,20 +1331,20 @@ export function SettingsPage({ user }: SettingsPageProps) {
               </table>
             </div>
           )}
-        </SettingsCard>
+        </SettingsSection>
       )}
 
       {/* 8. HOUSEHOLD USERS (ADMIN ONLY) */}
       {isAdmin && (
-        <SettingsCard
-          title="Household users"
-          description="Each person gets their own reading progress, KOSync credentials, OPDS feed, and personal shelves while sharing the book catalog."
+        <SettingsSection
+          title="Household members"
+          description="Everyone shares the catalog. Each member has their own reading progress, shelves, KOSync login and OPDS feed."
         >
           {deleteUserMutation.isError && (
-            <p role="alert" className="px-6 pt-4 text-sm text-danger-fg">{deleteUserMutation.error.message}</p>
+            <p role="alert" className="text-sm text-danger-fg">{deleteUserMutation.error.message}</p>
           )}
           {usersQuery.isLoading ? (
-            <div className="p-6 text-sm text-fg-muted flex items-center gap-2">
+            <div className="text-sm text-fg-muted flex items-center gap-2">
               <Loader2 className="h-4 w-4 animate-spin" />
               Loading users...
             </div>
@@ -1405,26 +1352,26 @@ export function SettingsPage({ user }: SettingsPageProps) {
             (usersQuery.data ?? []).map((u) => (
               <div
                 key={u.id}
-                className="flex flex-wrap items-center justify-between gap-3 px-6 py-3.5"
+                className="flex flex-wrap items-center justify-between gap-3 wrap-anywhere"
               >
                 <div className="flex items-center gap-3 min-w-0">
                   <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-border bg-fill-muted text-xs font-semibold text-fg">
                     {(u.display_name || u.username).slice(0, 1).toUpperCase()}
                   </div>
                   <div className="min-w-0">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-x-2">
                       <p className="text-sm font-medium text-fg truncate">
                         {u.display_name || u.username}
                       </p>
                       <span className="text-xs text-fg-subtle">@{u.username}</span>
                       {u.role === 'admin' && (
-                        <span className="inline-flex items-center gap-1 rounded-full border border-border bg-surface-sunken px-2 py-0.5 text-[11px] font-medium text-fg">
+                        <span className="inline-flex items-center gap-1 text-xs font-medium text-primary">
                           <Shield className="h-3 w-3" />
                           Admin
                         </span>
                       )}
                     </div>
-                    <p className="font-mono text-[11px] text-fg-subtle">
+                    <p className="text-xs text-fg-subtle">
                       KOSync: {u.kosync_username}
                       {u.hardcover_connected ? ' · Hardcover linked' : ''}
                     </p>
@@ -1461,12 +1408,9 @@ export function SettingsPage({ user }: SettingsPageProps) {
               if (!newUserUsername.trim() || !newUserPassword) return
               createUserMutation.mutate()
             }}
-            className="p-6 space-y-4 bg-surface-sunken/40"
+            className="space-y-4 pt-3"
           >
-            <div className="flex items-center gap-2">
-              <UserPlus className="h-4 w-4 text-fg-muted" />
-              <h3 className="text-sm font-medium text-fg">Add household member</h3>
-            </div>
+            <h3 className="font-semibold text-fg">Add a household member</h3>
 
             <div className="grid gap-3.5 sm:grid-cols-2">
               <div>
@@ -1549,7 +1493,7 @@ export function SettingsPage({ user }: SettingsPageProps) {
               </button>
             </div>
           </form>
-        </SettingsCard>
+        </SettingsSection>
       )}
 
       {/* Hardcover Picker Modal for BookOrbit Scan Candidates */}
@@ -1624,10 +1568,8 @@ function SyncEventTableRow({ ev }: { ev: SyncEvent }) {
         ) : (
           <span
             title={ev.reject_reason || 'Blocked'}
-            className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium ${
-              isWarningReject
-                ? 'border-warning-border bg-warning-soft text-warning-fg'
-                : 'border-danger-border bg-danger-soft text-danger-fg'
+            className={`inline-flex items-center gap-1 text-xs font-medium ${
+              isWarningReject ? 'text-warning-fg' : 'text-danger-fg'
             }`}
           >
             {isWarningReject ? (
@@ -1664,7 +1606,7 @@ function SyncEventTableRow({ ev }: { ev: SyncEvent }) {
       </td>
 
       <td className="px-4 py-2.5 whitespace-nowrap">
-        <span className="inline-flex items-center rounded-md border border-border bg-surface-sunken px-2 py-0.5 text-[11px] font-medium text-fg-muted">
+        <span className="text-xs text-fg-muted">
           {ev.device || ev.device_id || (ev.document_hash === 'manual' ? 'Web' : 'Unknown device')}
         </span>
       </td>
@@ -1747,7 +1689,7 @@ function UnlinkedKOSyncRow({
     Boolean(item.suggested_book_id) && selectedBook?.id === item.suggested_book_id
 
   return (
-    <div className="px-6 py-4 space-y-3">
+    <div className="space-y-3 wrap-anywhere [&+div]:border-t [&+div]:border-border [&+div]:pt-4">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="space-y-1.5 min-w-0">
           {(item.title_hint || item.authors_hint) && (
@@ -1762,7 +1704,7 @@ function UnlinkedKOSyncRow({
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0">
             <code
               title={item.document_hash}
-              className="rounded-md border border-border bg-surface-sunken px-2 py-0.5 font-mono text-xs text-fg"
+              className="font-mono text-xs text-fg-muted"
             >
               {item.document_hash.slice(0, 12)}
             </code>
@@ -1785,7 +1727,7 @@ function UnlinkedKOSyncRow({
                     ? `Suggested match: ${item.suggested_book_title}`
                     : 'Suggested library match'
                 }
-                className="inline-flex items-center gap-1 rounded-full border border-success-border bg-success-soft px-2 py-0.5 text-[11px] font-medium text-success-fg"
+                className="inline-flex items-center gap-1 text-xs font-medium text-success-fg"
               >
                 <Sparkles className="h-3 w-3 shrink-0" />
                 Suggested match
@@ -1971,31 +1913,31 @@ function HealthTile({
         : 'text-danger-fg'
 
   return (
-    <div className="rounded-xl border border-border bg-surface p-3.5 space-y-1.5">
+    <div className="min-w-0 space-y-1.5">
       <div className="flex items-center justify-between gap-2">
         <span className="text-sm font-medium text-fg">{name}</span>
-        <span className={`inline-flex items-center gap-1.5 text-[11px] font-medium ${labelClass}`}>
+        <span className={`inline-flex items-center gap-1.5 text-xs font-medium ${labelClass}`}>
           <span className={`h-2 w-2 rounded-full ${dotClass}`} />
           {statusLabel}
         </span>
       </div>
-      <p title={detail} className="break-words font-mono text-xs leading-relaxed text-fg-muted">
+      <p title={detail} className="wrap-anywhere text-xs leading-relaxed text-fg-muted">
         {detail}
       </p>
     </div>
   )
 }
 
-function JobStateBadge({ state }: { state: RiverJob['state'] }) {
+function JobState({ state }: { state: RiverJob['state'] }) {
   const cls =
     state === 'completed'
-      ? 'border-success-border bg-success-soft text-success-fg'
+      ? 'text-success-fg'
       : state === 'discarded' || state === 'cancelled'
-        ? 'border-danger-border bg-danger-soft text-danger-fg'
-        : 'border-warning-border bg-warning-soft text-warning-fg'
+        ? 'text-danger-fg'
+        : 'text-warning-fg'
 
   return (
-    <span className={`inline-flex rounded-full border px-2 py-0.5 text-[11px] font-medium ${cls}`}>
+    <span className={`text-xs font-medium capitalize ${cls}`}>
       {state}
     </span>
   )
@@ -2027,9 +1969,9 @@ function CopyField({
     <div className="space-y-1">
       <div className="flex items-center justify-between">
         <span className="text-xs font-medium text-fg-muted">{label}</span>
-        {copied && <span className="text-[11px] font-medium text-success-fg">Copied</span>}
+        {copied && <span role="status" className="text-xs font-medium text-success-fg">Copied</span>}
       </div>
-      <div className="flex items-center gap-1.5 rounded-lg border border-border bg-surface px-2.5 py-1.5">
+      <div className="flex items-center gap-1.5 rounded-md bg-surface-sunken pl-3 pr-1 py-1">
         <code className="flex-1 truncate font-mono text-xs text-fg select-all">
           {value || '—'}
         </code>
@@ -2038,7 +1980,7 @@ function CopyField({
           onClick={handleCopy}
           disabled={!value}
           aria-label={`Copy ${label}`}
-          className="rounded-md p-1 text-fg-subtle hover:bg-fill-hover hover:text-fg disabled:opacity-40 transition-colors cursor-pointer"
+          className="rounded-md p-2 text-primary hover:bg-fill-hover hover:text-fg disabled:opacity-40 transition-colors cursor-pointer"
         >
           {copied ? (
             <Check className="h-3.5 w-3.5 text-success-fg" />
@@ -2047,7 +1989,7 @@ function CopyField({
           )}
         </button>
       </div>
-      {hint && <p className="text-[11px] text-fg-subtle">{hint}</p>}
+      {hint && <p className="text-xs text-fg-subtle">{hint}</p>}
     </div>
   )
 }

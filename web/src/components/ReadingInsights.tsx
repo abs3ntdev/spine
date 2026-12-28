@@ -14,14 +14,20 @@ function streak(n: number) {
 
 export function describeReading(totals?: ReadingTotals) {
   if (!totals) return 'No timed reading'
-  const parts = []
-  if (totals.sessions || totals.seconds) {
-    const starts = totals.sessions === 1 ? '1 session started' : `${totals.sessions} sessions started`
-    parts.push(`${formatDuration(totals.seconds)} in sessions (${starts})`)
+  const { sessions, seconds, pages, page_seconds: pageTime } = totals
+  const counts = []
+  if (pages) counts.push(pages === 1 ? '1 page' : `${pages.toLocaleString()} pages`)
+  if (sessions || seconds) {
+    counts.push(sessions === 1 ? '1 session started' : `${sessions.toLocaleString()} sessions started`)
   }
-  if (totals.pages) parts.push(totals.pages === 1 ? '1 page' : `${totals.pages.toLocaleString()} pages`)
-  if (totals.page_seconds) parts.push(`${formatDuration(totals.page_seconds)} on page timers`)
-  return parts.join(' · ')
+  const summary = counts.length ? [counts.join(', ')] : []
+  if (seconds && seconds === pageTime) {
+    summary.push(`Session and page time: ${formatDuration(seconds)} each`)
+  } else {
+    if (sessions || seconds) summary.push(`Session time: ${formatDuration(seconds)}`)
+    if (pageTime) summary.push(`Page time: ${formatDuration(pageTime)}`)
+  }
+  return summary.length ? `${summary.join('. ')}.` : 'No timed reading'
 }
 
 export function ReadingInsights({ log }: { log: ReadingLog }) {
@@ -32,7 +38,7 @@ export function ReadingInsights({ log }: { log: ReadingLog }) {
     <>
       <div className="grid gap-8 md:grid-cols-2">
         <section>
-          <h2 className="font-display text-xl">Personal records</h2>
+          <h2 className="text-lg font-semibold">Personal records</h2>
           <p className="mt-1 text-xs text-fg-muted">All years, including days with only page timers.</p>
           <dl className="mt-3 divide-y divide-border text-sm tabular-nums">
             <div className="flex justify-between gap-3 py-2">
@@ -47,7 +53,7 @@ export function ReadingInsights({ log }: { log: ReadingLog }) {
               <dt>Most session time</dt>
               <dd className="text-right">
                 {records.best_day
-                  ? `${formatDuration(records.best_seconds)} · ${calendarDate(records.best_day)}`
+                  ? `${formatDuration(records.best_seconds)} on ${calendarDate(records.best_day)}`
                   : '—'}
               </dd>
             </div>
@@ -55,22 +61,22 @@ export function ReadingInsights({ log }: { log: ReadingLog }) {
               <dt>Most pages in a day</dt>
               <dd className="text-right">
                 {records.most_pages_day
-                  ? `${records.most_pages} · ${calendarDate(records.most_pages_day)}`
+                  ? `${records.most_pages.toLocaleString()} on ${calendarDate(records.most_pages_day)}`
                   : '—'}
               </dd>
             </div>
           </dl>
         </section>
         <section className="min-w-0">
-          <h2 className="font-display text-xl">Devices in {log.year}</h2>
+          <h2 className="text-lg font-semibold">Devices in {log.year}</h2>
           {ranked.length === 0 ? (
             <p className="mt-2 text-sm text-fg-muted">No device activity recorded this year.</p>
           ) : (
             <ul className="mt-2 divide-y divide-border text-sm">
               {ranked.map(([id, totals]) => (
                 <li key={id} className="py-2 space-y-1">
-                  <p className="break-all font-medium">{id || 'Unknown device'}</p>
-                  <p className="text-xs tabular-nums text-fg-muted">{describeReading(totals)}</p>
+                  <p className="wrap-anywhere font-semibold">{id || 'Unknown device'}</p>
+                  <p className="text-fg-muted">{describeReading(totals)}</p>
                 </li>
               ))}
             </ul>
@@ -79,7 +85,7 @@ export function ReadingInsights({ log }: { log: ReadingLog }) {
       </div>
 
       <section>
-        <h2 className="font-display text-xl">Currently reading</h2>
+        <h2 className="text-lg font-semibold">Currently reading</h2>
         {estimates.length === 0 ? (
           <p className="mt-2 text-sm text-fg-muted">No books in progress.</p>
         ) : (
@@ -95,12 +101,12 @@ export function ReadingInsights({ log }: { log: ReadingLog }) {
                   className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 py-3 text-sm"
                 >
                   <div className="min-w-0">
-                    <Link to={`/books/${book.book_id}`} className="font-medium hover:underline break-words">
+                    <Link to={`/books/${book.book_id}`} className="text-base font-semibold hover:underline wrap-anywhere">
                       {book.title}
                     </Link>
-                    <p className="mt-1 text-xs text-fg-muted">
+                    <p className="mt-1 text-sm text-fg-muted">
                       {formatPercent(book.percentage)} read
-                      {book.seconds > 0 && ` · ${formatDuration(book.seconds)} from ${book.source}`}
+                      {book.seconds > 0 && ` in ${formatDuration(book.seconds)} (${book.source})`}
                     </p>
                   </div>
                   {book.remaining_seconds == null ? (

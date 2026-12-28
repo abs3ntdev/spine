@@ -5,12 +5,10 @@ import {
   AlertTriangle,
   ArrowLeft,
   Bookmark as BookmarkIcon,
-  BookMarked,
   BookOpen,
   Check,
   CheckCircle2,
   ChevronDown,
-  ChevronRight,
   Clock,
   Download,
   FileDown,
@@ -24,7 +22,6 @@ import {
   Pencil,
   RotateCcw,
   ShieldAlert,
-  Sparkles,
   Tablet,
   Trash2,
   X,
@@ -433,29 +430,19 @@ function BookDetailView({ id }: { id: string }) {
   return (
     <div className="max-w-[1120px] space-y-8">
       {/* Breadcrumb & Top Actions */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <nav aria-label="Breadcrumb" className="flex items-center gap-1.5 text-sm min-w-0">
-          <Link to="/" className="text-fg-muted hover:text-fg transition-colors shrink-0">
-            Library
+          <Link to="/" className="inline-flex items-center gap-1.5 text-fg-muted hover:text-fg">
+            <ArrowLeft className="size-4" /> Library
           </Link>
-          <ChevronRight className="h-3.5 w-3.5 text-fg-subtle shrink-0" />
-          <span className="truncate font-medium text-fg">{book.title}</span>
+          <span aria-current="page" className="sr-only">{book.title}</span>
         </nav>
 
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => setCoverPickerOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface-raised px-3 py-1.5 text-xs font-medium text-fg hover:bg-fill-hover transition-colors cursor-pointer"
-          >
-            <ImageIcon className="h-3.5 w-3.5" />
-            Find cover
-          </button>
-
-          <button
-            type="button"
             onClick={() => setEditOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface-raised px-3 py-1.5 text-xs font-medium text-fg hover:bg-fill-hover transition-colors cursor-pointer"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface px-3 py-1.5 text-sm font-medium text-fg hover:bg-fill-hover cursor-pointer"
           >
             <Pencil className="h-3.5 w-3.5" />
             Edit metadata
@@ -470,14 +457,14 @@ function BookDetailView({ id }: { id: string }) {
                   onSuccess: () => navigate('/', { replace: true }),
                 })}
                 disabled={deleteMutation.isPending}
-                className="rounded-md bg-danger-solid px-2 py-0.5 text-xs font-medium text-white cursor-pointer"
+                className="rounded-md bg-danger-fg px-2 py-1 text-sm font-medium text-canvas cursor-pointer"
               >
                 Confirm
               </button>
               <button
                 type="button"
                 onClick={() => setConfirmDelete(false)}
-                className="rounded px-1.5 py-0.5 text-xs text-fg-muted hover:text-fg cursor-pointer"
+                className="rounded px-1.5 py-1 text-sm text-fg-muted hover:text-fg cursor-pointer"
               >
                 Cancel
               </button>
@@ -486,7 +473,7 @@ function BookDetailView({ id }: { id: string }) {
             <button
               type="button"
               onClick={() => setConfirmDelete(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface-raised px-3 py-1.5 text-xs font-medium text-fg-muted hover:border-danger-border hover:bg-danger-soft hover:text-danger-fg transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-sm font-medium text-fg-muted hover:bg-danger-soft hover:text-danger-fg cursor-pointer"
             >
               <Trash2 className="h-3.5 w-3.5" />
               Delete
@@ -531,42 +518,33 @@ function BookDetailView({ id }: { id: string }) {
       )}
 
       {/* Main Two-Column Layout */}
-      <div className="grid gap-8 lg:grid-cols-[260px_minmax(0,1fr)] items-start">
+      <div className="grid grid-cols-1 gap-6 md:grid-cols-[14rem_minmax(0,1fr)] md:gap-8 xl:grid-cols-[16rem_minmax(0,1fr)] xl:gap-10 items-start">
         {/* Left Column: Cover + Cover Actions + Downloads + Replace EPUB */}
-        <div className="space-y-4 flex flex-col items-center lg:items-stretch">
-          <div className="group relative w-fit">
+        <div className="mx-auto w-full max-w-64 space-y-2">
+          <div className="relative mx-auto max-w-44 md:max-w-none">
             <BookCover
               src={book.cover_path ? coverUrl(book.id, book.metadata_rev, book.updated_at) : null}
               title={book.title}
               author={formatAuthors(book)}
-              size="xl"
             />
             {lockedSet.has('cover') && (
               <span
                 title="Cover locked against Hardcover refreshes"
-                className="absolute top-2.5 right-2.5 inline-flex items-center gap-1 rounded-full border border-warning-border bg-warning-soft/95 px-2 py-0.5 text-[10px] font-medium text-warning-fg shadow-xs"
+                className="absolute top-2.5 right-2.5 inline-flex items-center gap-1 rounded-md bg-warning-soft px-2 py-0.5 text-xs font-medium text-warning-fg"
               >
                 <Lock className="h-2.5 w-2.5" />
                 Locked
               </span>
             )}
-            <button
-              type="button"
-              onClick={() => setCoverPickerOpen(true)}
-              className="absolute inset-x-2.5 bottom-2.5 flex items-center justify-center gap-1.5 rounded-lg bg-black/75 px-3 py-1.5 text-xs font-medium text-white opacity-0 group-hover:opacity-100 focus:opacity-100 backdrop-blur-xs transition-opacity cursor-pointer"
-            >
-              <ImageIcon className="h-3.5 w-3.5" />
-              Change cover
-            </button>
           </div>
 
-          <div className="w-full max-w-[260px] space-y-2">
+          <div className="space-y-2">
             {/* Cover Actions Row */}
             <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
                 onClick={() => setCoverPickerOpen(true)}
-                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-border bg-surface-raised px-2.5 py-2 text-xs font-medium text-fg hover:bg-fill-hover transition-colors cursor-pointer"
+                className="inline-flex items-center justify-center gap-1.5 py-2 text-sm text-fg-muted hover:text-fg hover:underline cursor-pointer"
               >
                 <ImageIcon className="h-3.5 w-3.5" />
                 Find cover
@@ -583,7 +561,8 @@ function BookDetailView({ id }: { id: string }) {
                 type="button"
                 disabled={uploadCoverMutation.isPending}
                 onClick={() => coverUploadInputRef.current?.click()}
-                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-border bg-surface-raised px-2.5 py-2 text-xs font-medium text-fg hover:bg-fill-hover disabled:opacity-50 transition-colors cursor-pointer"
+                aria-label="Upload cover"
+                className="inline-flex items-center justify-center gap-1.5 py-2 text-sm text-fg-muted hover:text-fg hover:underline disabled:opacity-50 cursor-pointer"
               >
                 {uploadCoverMutation.isPending ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -594,7 +573,7 @@ function BookDetailView({ id }: { id: string }) {
               </button>
             </div>
 
-            <div className="border-t border-border pt-2 space-y-2">
+            <div className="space-y-2">
               <a
                 href={downloadBookUrl(book.id, 'standard')}
                 className="flex w-full items-center justify-between gap-2 rounded-lg bg-primary px-3.5 py-2.5 text-sm font-medium text-primary-fg hover:bg-primary-hover transition-colors"
@@ -604,7 +583,7 @@ function BookDetailView({ id }: { id: string }) {
                   Download EPUB
                 </span>
                 {standardFile && (
-                  <span className="font-mono text-[11px] opacity-75 tabular-nums">
+                  <span className="text-xs tabular-nums">
                     {formatBytes(standardFile.size_bytes)}
                   </span>
                 )}
@@ -619,7 +598,7 @@ function BookDetailView({ id }: { id: string }) {
                   Picco optimized
                 </span>
                 {piccoFile && (
-                  <span className="font-mono text-[11px] text-fg-muted tabular-nums">
+                  <span className="text-xs text-fg-muted tabular-nums">
                     {formatBytes(piccoFile.size_bytes)}
                   </span>
                 )}
@@ -636,7 +615,7 @@ function BookDetailView({ id }: { id: string }) {
                 type="button"
                 disabled={replaceFileMutation.isPending}
                 onClick={() => replaceInputRef.current?.click()}
-                className="flex w-full items-center justify-center gap-2 rounded-lg border border-border bg-surface px-3.5 py-2 text-xs font-medium text-fg-muted hover:border-border-strong hover:text-fg disabled:opacity-50 transition-colors cursor-pointer"
+                className="flex w-full items-center justify-center gap-2 py-2 text-sm text-fg-muted hover:underline hover:text-fg disabled:opacity-50 cursor-pointer"
               >
                 {replaceFileMutation.isPending ? (
                   <>
@@ -655,15 +634,25 @@ function BookDetailView({ id }: { id: string }) {
         </div>
 
         {/* Right Column: Metadata + Progress + Shelves + Synopsis */}
-        <div className="space-y-6 min-w-0">
-          <div className="space-y-3">
+        <div className="contents md:block md:space-y-7 min-w-0">
+          <header className="order-first space-y-2 wrap-anywhere">
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <h1 className="font-display font-semibold text-3xl sm:text-[34px] leading-tight tracking-tight">
+                {book.title}
+              </h1>
+              {lockedSet.has('title') && <LockedFieldBadge field="title" />}
+            </div>
+            <div className="flex items-center gap-2 flex-wrap">
+              <p className="text-lg text-fg-muted">{formatAuthors(book)}</p>
+              {lockedSet.has('authors') && <LockedFieldBadge field="authors" />}
+            </div>
             {series.length > 0 && (
-              <div className="flex items-center gap-2 flex-wrap">
+              <div className="flex items-center gap-x-4 gap-y-1 flex-wrap">
                 {series.map(({ name, position }) => (
                   <Link
                     key={name}
                     to={seriesUrl(name)}
-                    className="rounded-full border border-border bg-surface-sunken px-3 py-1 text-xs font-medium text-fg-muted wrap-anywhere hover:text-fg hover:border-border-strong transition-colors"
+                    className="text-sm font-medium text-primary hover:underline"
                   >
                     {position != null ? `Book ${formatSeriesIndex(position)} of ${name}` : name}
                   </Link>
@@ -672,47 +661,30 @@ function BookDetailView({ id }: { id: string }) {
               </div>
             )}
 
-            <div className="flex items-start gap-2.5 flex-wrap">
-              <h1 className="font-display text-3xl sm:text-4xl tracking-[-0.02em] text-fg leading-[1.15]">
-                {book.title}
-              </h1>
-              {lockedSet.has('title') && (
-                <span className="mt-2">
-                  <LockedFieldBadge field="title" />
-                </span>
-              )}
-            </div>
-
-            <div className="flex items-center gap-2 flex-wrap">
-              <p className="text-base text-fg-muted">{formatAuthors(book)}</p>
-              {lockedSet.has('authors') && <LockedFieldBadge field="authors" />}
-            </div>
-
-            {/* Metadata Details Strip */}
-            <dl className="flex flex-wrap gap-x-6 gap-y-2 pt-3 border-t border-border text-xs">
+            <dl className="flex flex-wrap gap-x-5 gap-y-1 pt-1 text-sm text-fg-muted tabular-nums empty:hidden [&>div]:flex [&>div]:gap-1 [&_dd]:text-fg">
               {book.published_year && (
                 <div>
-                  <dt className="text-fg-subtle">Published</dt>
-                  <dd className="font-mono text-fg tabular-nums">{book.published_year}</dd>
+                  <dt>Published</dt>
+                  <dd>{book.published_year}</dd>
                 </div>
               )}
               {book.page_count && (
                 <div>
-                  <dt className="text-fg-subtle">Pages</dt>
-                  <dd className="font-mono text-fg tabular-nums">{book.page_count}</dd>
+                  <dt>Pages</dt>
+                  <dd>{book.page_count.toLocaleString()}</dd>
                 </div>
               )}
               {book.isbn13 && (
                 <div>
-                  <dt className="text-fg-subtle">ISBN-13</dt>
-                  <dd className="font-mono text-fg tabular-nums">{book.isbn13}</dd>
+                  <dt>ISBN-13</dt>
+                  <dd>{book.isbn13}</dd>
                 </div>
               )}
               {book.hardcover_id && (
                 <div>
-                  <dt className="text-fg-subtle">Hardcover</dt>
-                  <dd className="inline-flex items-center gap-1 font-mono text-fg">
-                    <Sparkles className="h-3 w-3 text-fg-muted" />#{book.hardcover_id}
+                  <dt>Hardcover</dt>
+                  <dd>
+                    #{book.hardcover_id}
                     {book.hardcover_edition_id ? ` / ed.${book.hardcover_edition_id}` : ''}
                   </dd>
                 </div>
@@ -735,35 +707,28 @@ function BookDetailView({ id }: { id: string }) {
             </dl>
 
             {(book.tags ?? []).length > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                {(book.tags ?? []).map((tag) => (
-                  <span
-                    key={tag}
-                    className="rounded-md border border-border bg-surface-sunken px-2.5 py-0.5 text-xs text-fg-muted"
-                  >
-                    {tag}
-                  </span>
-                ))}
+              <div className="flex flex-wrap items-center gap-1.5 text-sm text-fg-muted">
+                <span><span className="sr-only">Tags: </span>{book.tags?.join(', ')}</span>
                 {lockedSet.has('tags') && <LockedFieldBadge field="tags" />}
               </div>
             )}
-          </div>
+          </header>
 
-          {/* Reading Progress & Device Sync Card */}
-          <section className="rounded-xl border border-border bg-surface-raised p-5 space-y-4">
-            <div className="flex flex-wrap items-start justify-between gap-3">
+          {/* Reading progress and device sync */}
+          <section className="space-y-3 min-w-0">
+            <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-3">
               <div className="space-y-1.5 min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
-                  <h2 className="font-display text-lg text-fg">Reading progress</h2>
+                  <h2 className="text-lg font-semibold">Reading progress</h2>
                   {progress?.chapter_title && (
-                    <span className="inline-flex items-center gap-1 rounded-full border border-border bg-surface-sunken px-2.5 py-0.5 text-xs font-medium text-fg-muted max-w-xs truncate">
+                    <span className="inline-flex items-center gap-1.5 text-sm text-fg-muted min-w-0">
                       <BookOpen className="h-3 w-3 shrink-0" />
                       <span className="truncate">{progress.chapter_title}</span>
                     </span>
                   )}
                 </div>
                 {progress?.device && (
-                  <p className="text-xs text-fg-muted">
+                  <p className="text-xs text-fg-muted wrap-anywhere">
                     Last synced from <span className="font-medium text-fg">{progress.device}</span>{' '}
                     on {formatDateTime(progress.updated_at)}
                   </p>
@@ -771,18 +736,18 @@ function BookDetailView({ id }: { id: string }) {
                 {progress?.progress_locator && (
                   <code
                     title={progress.progress_locator}
-                    className="block max-w-md truncate font-mono text-[11px] text-fg-subtle"
+                    className="block max-w-md truncate text-xs text-fg-muted"
                   >
                     {progress.progress_locator}
                   </code>
                 )}
               </div>
               <div className="text-right shrink-0">
-                <span className="block font-mono text-2xl font-medium text-fg tabular-nums">
+                <span className="block text-lg font-semibold text-primary tabular-nums">
                   {formatPercent(progress?.percentage)}
                 </span>
                 {progress?.true_percentage != null && (
-                  <span className="block font-mono text-[11px] text-fg-subtle tabular-nums">
+                  <span className="block text-xs text-fg-muted tabular-nums">
                     Canonical {formatPercent(progress.true_percentage)}
                   </span>
                 )}
@@ -790,26 +755,24 @@ function BookDetailView({ id }: { id: string }) {
             </div>
 
             {progress?.context_snippet && (
-              <blockquote className="border-l-2 border-border-strong bg-surface-sunken rounded-r-lg px-3.5 py-2.5 text-sm italic text-fg-muted leading-relaxed">
+              <blockquote className="border-l-2 border-border-strong pl-3.5 text-sm italic text-fg-muted leading-relaxed wrap-anywhere">
                 “{progress.context_snippet.trim()}”
               </blockquote>
             )}
 
             <div className="h-1.5 w-full overflow-hidden rounded-full bg-fill-muted">
               <div
-                className={`h-full rounded-full transition-all ${
-                  currentStatus === 'finished' ? 'bg-success-solid' : 'bg-fg'
-                }`}
+                className="h-full rounded-full bg-primary transition-all"
                 style={{ width: `${currentStatus === 'finished' ? 100 : pct}%` }}
               />
             </div>
 
             {progressMutation.isError && (
-              <p className="text-xs text-danger-fg">{progressMutation.error.message}</p>
+              <p role="alert" className="text-sm text-danger-fg">{progressMutation.error.message}</p>
             )}
 
             <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-              <div className="inline-flex flex-wrap rounded-lg border border-border bg-surface-sunken p-0.5">
+              <div role="group" aria-label="Reading status" className="inline-flex flex-wrap gap-0.5">
                 {STATUS_OPTIONS.map(({ value: st, label }) => (
                   <button
                     key={st}
@@ -817,10 +780,10 @@ function BookDetailView({ id }: { id: string }) {
                     aria-pressed={currentStatus === st}
                     disabled={progressMutation.isPending}
                     onClick={() => handleStatusChange(st)}
-                    className={`rounded-md px-3 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                    className={`rounded-md px-2 py-1.5 text-sm transition-colors cursor-pointer ${
                       currentStatus === st
-                        ? 'bg-surface-raised text-fg shadow-xs ring-1 ring-border'
-                        : 'text-fg-muted hover:text-fg'
+                        ? 'bg-fill-selected text-fg font-semibold'
+                        : 'font-medium text-fg-muted hover:bg-fill-hover hover:text-fg'
                     }`}
                   >
                     {label}
@@ -830,7 +793,7 @@ function BookDetailView({ id }: { id: string }) {
 
               <div className="flex flex-wrap items-center gap-2">
                 {currentStatus === 'on_hold' ? (
-                  <span className="text-xs text-fg-muted">Select Reading to resume at your saved position.</span>
+                  <span className="text-sm text-fg-muted">Select Reading to resume at your saved position.</span>
                 ) : (
                   <div className="flex items-center gap-1">
                     <input
@@ -842,13 +805,13 @@ function BookDetailView({ id }: { id: string }) {
                       onChange={(e) => setCustomPct(e.target.value)}
                       placeholder={`${Math.round(pct)}%`}
                       aria-label="Set percentage"
-                      className="w-16 rounded-lg border border-border bg-surface px-2 py-1.5 font-mono text-xs text-fg focus:border-border-strong focus:outline-none"
+                      className="w-18 rounded-lg border border-border bg-surface px-2 py-1.5 text-sm text-fg placeholder:text-fg-muted focus:border-border-strong"
                     />
                     <button
                       type="button"
                       disabled={!customPct || progressMutation.isPending}
                       onClick={handleCustomPctSubmit}
-                      className="rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs font-medium text-fg hover:bg-fill-hover disabled:opacity-40 cursor-pointer"
+                      className="rounded-lg px-2 py-1.5 text-sm font-medium text-primary hover:bg-fill-hover disabled:text-fg-muted disabled:cursor-default cursor-pointer"
                     >
                       Set %
                     </button>
@@ -861,7 +824,7 @@ function BookDetailView({ id }: { id: string }) {
                   onClick={() =>
                     progressMutation.mutate({ percentage: 1, status: 'finished', force: true })
                   }
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3 py-1.5 text-xs font-medium text-primary-fg hover:bg-primary-hover disabled:opacity-50 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3 py-1.5 text-sm font-medium text-primary-fg hover:bg-primary-hover disabled:opacity-50 cursor-pointer"
                 >
                   <Check className="h-3.5 w-3.5" />
                   Mark read
@@ -873,7 +836,7 @@ function BookDetailView({ id }: { id: string }) {
                   onClick={() =>
                     progressMutation.mutate({ percentage: 0, status: 'unread', force: true })
                   }
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface px-3 py-1.5 text-xs font-medium text-fg-muted hover:text-fg hover:bg-fill-hover disabled:opacity-50 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-sm font-medium text-fg-muted hover:text-fg hover:bg-fill-hover disabled:opacity-50 cursor-pointer"
                 >
                   <RotateCcw className="h-3.5 w-3.5" />
                   Reset
@@ -882,18 +845,18 @@ function BookDetailView({ id }: { id: string }) {
             </div>
 
             {/* Collapsible lazy-loaded Sync history */}
-            <div className="border-t border-border pt-3">
+            <div>
               <button
                 type="button"
                 aria-expanded={syncHistoryOpen}
                 onClick={() => setSyncHistoryOpen((prev) => !prev)}
-                className="flex w-full items-center justify-between gap-2 rounded-lg px-1 py-1 text-left text-xs font-medium text-fg-muted hover:text-fg transition-colors cursor-pointer"
+                className="flex items-center gap-2 py-1 text-sm font-medium text-fg-muted hover:text-fg cursor-pointer"
               >
                 <span className="inline-flex items-center gap-1.5">
                   <History className="h-3.5 w-3.5 text-fg-subtle" />
                   <span>Sync history</span>
                   {syncHistoryQuery.isSuccess && (
-                    <span className="rounded-md bg-fill-muted px-1.5 py-0.5 font-mono text-[10px] text-fg-muted tabular-nums">
+                    <span className="tabular-nums">
                       {recentSyncEvents.length}
                     </span>
                   )}
@@ -917,11 +880,11 @@ function BookDetailView({ id }: { id: string }) {
                       Could not load sync history: {syncHistoryQuery.error.message}
                     </p>
                   ) : recentSyncEvents.length === 0 ? (
-                    <p className="rounded-lg border border-border bg-surface-sunken px-3 py-2.5 text-xs text-fg-muted">
+                    <p className="text-sm text-fg-muted">
                       No recent sync events recorded for this book yet.
                     </p>
                   ) : (
-                    <ul className="divide-y divide-border rounded-lg border border-border bg-surface-sunken/60 overflow-hidden">
+                    <ul className="divide-y divide-border">
                       {recentSyncEvents.map((ev) => {
                         const isWarningReject =
                           !ev.accepted &&
@@ -933,9 +896,9 @@ function BookDetailView({ id }: { id: string }) {
                         return (
                           <li
                             key={ev.id}
-                            className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
+                            className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm"
                           >
-                            <div className="flex items-center gap-2 min-w-0">
+                            <div className="flex flex-wrap items-center gap-2 min-w-0 wrap-anywhere">
                               {ev.accepted ? (
                                 <span
                                   title="Accepted"
@@ -944,22 +907,18 @@ function BookDetailView({ id }: { id: string }) {
                               ) : (
                                 <span
                                   title={ev.reject_reason || 'Blocked'}
-                                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium shrink-0 ${
-                                    isWarningReject
-                                      ? 'border-warning-border bg-warning-soft text-warning-fg'
-                                      : 'border-danger-border bg-danger-soft text-danger-fg'
-                                  }`}
+                                  className={isWarningReject ? 'text-warning-fg' : 'text-danger-fg'}
                                 >
                                   {ev.reject_reason || 'Blocked'}
                                 </span>
                               )}
-                              <span className="inline-flex items-center rounded-md border border-border bg-surface px-1.5 py-0.5 text-[11px] font-medium text-fg-muted shrink-0">
+                              <span className="font-medium">
                                 {ev.device || ev.device_id || 'Web'}
                               </span>
                               {ev.progress_locator && (
                                 <code
                                   title={ev.progress_locator}
-                                  className="hidden sm:block max-w-[180px] truncate font-mono text-[10px] text-fg-subtle"
+                                  className="hidden sm:block max-w-[180px] truncate text-xs text-fg-muted"
                                 >
                                   {ev.progress_locator}
                                 </code>
@@ -969,13 +928,13 @@ function BookDetailView({ id }: { id: string }) {
                             <div className="flex items-center gap-3 shrink-0">
                               <span
                                 title={ev.progress_locator || undefined}
-                                className="font-mono font-medium text-fg tabular-nums"
+                                className="font-medium text-fg tabular-nums"
                               >
                                 {formatPercent(ev.percentage)}
                               </span>
                               <span
                                 title={formatDateTime(ev.created_at)}
-                                className="font-mono text-[11px] text-fg-subtle tabular-nums"
+                                className="text-xs text-fg-muted tabular-nums"
                               >
                                 {formatRelativeTime(ev.created_at) || '—'}
                               </span>
@@ -991,8 +950,8 @@ function BookDetailView({ id }: { id: string }) {
           </section>
 
           {/* Shelves Section */}
-          <section className="rounded-xl border border-border bg-surface-raised p-5 space-y-3">
-            <h2 className="font-display text-lg text-fg">Shelves</h2>
+          <section className="space-y-1.5">
+            <h2 className="text-lg font-semibold">Shelves</h2>
             {toggleShelfMutation.isError && (
               <p role="alert" className="text-sm text-danger-fg">{toggleShelfMutation.error.message}</p>
             )}
@@ -1001,31 +960,26 @@ function BookDetailView({ id }: { id: string }) {
                 Create a shelf in the sidebar to organize this book.
               </p>
             ) : (
-              <div className="flex flex-wrap gap-2">
+              <div className="flex flex-wrap gap-x-5 gap-y-1">
                 {shelves.map((shelf) => {
                   const inShelf = shelfIds.has(shelf.id)
                   return (
-                    <button
+                    <label
                       key={shelf.id}
-                      type="button"
-                      disabled={toggleShelfMutation.isPending}
-                      onClick={() => toggleShelfMutation.mutate({ shelfId: shelf.id, inShelf })}
-                      className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors cursor-pointer ${
-                        inShelf
-                          ? 'border-fg bg-primary text-primary-fg'
-                          : 'border-border bg-surface text-fg-muted hover:border-border-strong hover:text-fg'
-                      }`}
+                      className="inline-flex items-center gap-2 py-1.5 text-sm wrap-anywhere cursor-pointer hover:text-primary"
                     >
-                      {inShelf ? (
-                        <Check className="h-3 w-3" />
-                      ) : (
-                        <BookMarked className="h-3 w-3 opacity-60" />
-                      )}
+                      <input
+                        type="checkbox"
+                        checked={inShelf}
+                        disabled={toggleShelfMutation.isPending}
+                        onChange={() => toggleShelfMutation.mutate({ shelfId: shelf.id, inShelf })}
+                        className="size-4 shrink-0 accent-primary cursor-pointer"
+                      />
                       {shelf.name}
                       {shelf.is_shared && (
-                        <span className="text-[10px] opacity-75">(Shared)</span>
+                        <span className="text-xs text-fg-muted">(Shared)</span>
                       )}
-                    </button>
+                    </label>
                   )
                 })}
               </div>
@@ -1034,12 +988,12 @@ function BookDetailView({ id }: { id: string }) {
 
           {/* Description */}
           {book.description && (
-            <section className="space-y-2 pt-1">
+            <section className="space-y-2">
               <div className="flex items-center gap-2">
-                <h2 className="font-display text-lg text-fg">Synopsis</h2>
+                <h2 className="text-lg font-semibold">Synopsis</h2>
                 {lockedSet.has('description') && <LockedFieldBadge field="description" />}
               </div>
-              <div className="max-w-[70ch] whitespace-pre-line text-sm leading-relaxed text-fg-muted">
+              <div className="max-w-[70ch] whitespace-pre-line text-base leading-relaxed wrap-anywhere">
                 {book.description}
               </div>
             </section>
@@ -1048,7 +1002,7 @@ function BookDetailView({ id }: { id: string }) {
       </div>
 
       {/* Tabbed Sync Panel: Highlights, Bookmarks, Sessions, Sync History */}
-      <section className="space-y-4 border-t border-border pt-7">
+      <section className="space-y-4 pt-2">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border">
           <div className="flex items-center gap-1 sm:gap-5 overflow-x-auto -mb-px">
             <SyncTabButton
@@ -1073,7 +1027,7 @@ function BookDetailView({ id }: { id: string }) {
               active={activeTab === 'history'}
               onClick={() => setActiveTab('history')}
               icon={<History className="h-3.5 w-3.5" />}
-              label={`Sync History (${events.length})`}
+              label={`Sync history (${events.length})`}
             />
           </div>
 
@@ -1082,7 +1036,7 @@ function BookDetailView({ id }: { id: string }) {
               type="button"
               disabled={annotations.length === 0 && bookmarks.length === 0}
               onClick={handleExportMarkdown}
-              className="mb-2 inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface-raised px-3 py-1.5 text-xs font-medium text-fg hover:bg-fill-hover disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+              className="mb-2 inline-flex items-center gap-1.5 py-1.5 text-sm font-medium text-primary hover:underline disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
             >
               <FileDown className="h-3.5 w-3.5" />
               Export Markdown
@@ -1109,11 +1063,11 @@ function BookDetailView({ id }: { id: string }) {
                 Could not load highlights: {annotationsQuery.error.message}
               </div>
             ) : visibleAnnotations.length === 0 ? (
-              <div className="rounded-xl border border-border bg-surface-raised px-5 py-8 text-center text-sm text-fg-muted">
+              <div className="py-5 text-sm text-fg-muted">
                 No highlights or notes synced for this volume yet.
               </div>
             ) : (
-              <div className="space-y-3">
+              <div className="divide-y divide-border">
                 {visibleAnnotations.map((ann) => {
                   const cm = colorMeta(ann.color)
                   const isEditing = editingAnn?.id === ann.id
@@ -1123,7 +1077,7 @@ function BookDetailView({ id }: { id: string }) {
                   return (
                     <article
                       key={ann.id}
-                      className="rounded-xl border border-border bg-surface-raised p-4 space-y-3"
+                      className="py-4 first:pt-0 space-y-2 wrap-anywhere"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex flex-wrap items-center gap-2 min-w-0">
@@ -1132,20 +1086,20 @@ function BookDetailView({ id }: { id: string }) {
                             className={`h-2.5 w-2.5 rounded-full shrink-0 ${cm.dot}`}
                           />
                           {ann.chapter && (
-                            <span className="rounded-full border border-border bg-surface-sunken px-2.5 py-0.5 text-[11px] font-medium text-fg-muted truncate max-w-xs">
+                            <span className="text-sm font-medium text-fg">
                               {ann.chapter}
                             </span>
                           )}
                           {ann.unanchored && (
                             <span
                               title="Could not be automatically re-anchored after replacing the EPUB"
-                              className="inline-flex items-center gap-1 rounded-full border border-warning-border bg-warning-soft px-2 py-0.5 text-[11px] font-medium text-warning-fg"
+                              className="inline-flex items-center gap-1 text-xs font-medium text-warning-fg"
                             >
                               <AlertTriangle className="h-3 w-3" />
                               Unanchored
                             </span>
                           )}
-                          <span className="font-mono text-[11px] text-fg-subtle tabular-nums">
+                          <span className="text-xs text-fg-muted tabular-nums">
                             {formatDateTime(ann.created_at)}
                           </span>
                         </div>
@@ -1178,7 +1132,7 @@ function BookDetailView({ id }: { id: string }) {
                       </div>
 
                       <blockquote
-                        className={`border-l-2 ${cm.border} pl-3.5 text-sm leading-relaxed text-fg whitespace-pre-line`}
+                        className={`border-l-2 ${cm.border} pl-3.5 max-w-[70ch] text-base leading-relaxed text-fg whitespace-pre-line`}
                       >
                         {ann.text}
                       </blockquote>
@@ -1271,7 +1225,7 @@ function BookDetailView({ id }: { id: string }) {
                               readOnly={updateAnnotationMutation.isPending}
                               onChange={(e) => setEditAnnNote(e.target.value)}
                               placeholder="Add a personal margin note..."
-                              className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-xs text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
+                              className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-fg placeholder:text-fg-subtle focus:border-border-strong"
                             />
                           </div>
 
@@ -1280,14 +1234,14 @@ function BookDetailView({ id }: { id: string }) {
                               type="button"
                               disabled={updateAnnotationMutation.isPending}
                               onClick={() => setEditingAnn(null)}
-                              className="rounded-md px-2.5 py-1 text-xs text-fg-muted hover:text-fg cursor-pointer"
+                              className="rounded-md px-2.5 py-1 text-sm text-fg-muted hover:text-fg cursor-pointer"
                             >
                               {conflict || missingEdit ? 'Discard draft' : 'Cancel'}
                             </button>
                             <button
                               type="submit"
                               disabled={!canSave}
-                              className="inline-flex items-center gap-1 rounded-md bg-primary px-3 py-1 text-xs font-medium text-primary-fg hover:bg-primary-hover disabled:opacity-50 cursor-pointer"
+                              className="inline-flex items-center gap-1 rounded-md bg-primary px-3 py-1 text-sm font-medium text-primary-fg hover:bg-primary-hover disabled:opacity-50 cursor-pointer"
                             >
                               {updateAnnotationMutation.isPending ? (
                                 <Loader2 className="h-3 w-3 animate-spin" />
@@ -1301,7 +1255,7 @@ function BookDetailView({ id }: { id: string }) {
                       ) : (
                         ann.note &&
                         ann.note.trim() && (
-                          <p className="rounded-lg bg-surface-sunken px-3 py-2 text-xs text-fg-muted leading-relaxed whitespace-pre-line break-words">
+                          <p className="pl-4 text-sm text-fg-muted leading-relaxed whitespace-pre-line break-words">
                             {ann.note}
                           </p>
                         )
@@ -1333,38 +1287,38 @@ function BookDetailView({ id }: { id: string }) {
                 Could not load bookmarks: {bookmarksQuery.error.message}
               </div>
             ) : bookmarks.length === 0 ? (
-              <div className="rounded-xl border border-border bg-surface-raised px-5 py-8 text-center text-sm text-fg-muted">
+              <div className="py-5 text-sm text-fg-muted">
                 No bookmarks synced for this volume yet.
               </div>
             ) : (
-              <div className="divide-y divide-border rounded-xl border border-border bg-surface-raised overflow-hidden">
+              <div className="divide-y divide-border wrap-anywhere">
                 {bookmarks.map((bm) => {
                   const deleting =
                     deleteBookmarkMutation.isPending && deleteBookmarkMutation.variables === bm.id
                   return (
                     <div
                       key={bm.id}
-                      className="flex items-start justify-between gap-4 px-4 py-3.5 hover:bg-fill-row-hover transition-colors"
+                      className="flex items-start justify-between gap-4 py-3.5"
                     >
                       <div className="min-w-0 flex-1 space-y-1">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="text-sm font-medium text-fg">
                             {bm.title || bm.name || 'Bookmark'}
                           </span>
-                          <span className="rounded-md bg-fill-muted px-2 py-0.5 font-mono text-[11px] font-medium text-fg tabular-nums">
+                          <span className="text-sm font-medium text-primary tabular-nums">
                             {formatPercent(bm.percentage)}
                           </span>
-                          <span className="font-mono text-[11px] text-fg-subtle tabular-nums">
+                          <span className="text-xs text-fg-muted tabular-nums">
                             {formatDateTime(bm.created_at)}
                           </span>
                         </div>
                         {bm.summary && (
-                          <p className="text-xs text-fg-muted leading-relaxed">{bm.summary}</p>
+                          <p className="text-sm text-fg-muted leading-relaxed">{bm.summary}</p>
                         )}
                         {bm.xpath && (
                           <code
                             title={bm.xpath}
-                            className="block truncate font-mono text-[11px] text-fg-subtle max-w-xl"
+                            className="block truncate text-xs text-fg-muted max-w-xl"
                           >
                             {bm.xpath}
                           </code>
@@ -1395,30 +1349,18 @@ function BookDetailView({ id }: { id: string }) {
         {/* SESSIONS TAB */}
         {activeTab === 'sessions' && (
           <div className="space-y-4">
-            <div className="grid grid-cols-2 sm:grid-cols-3 rounded-xl border border-border bg-surface-raised overflow-hidden">
-              <div className="px-4 py-3 space-y-0.5">
-                <p className="text-[11px] font-medium text-fg-muted">Total session time</p>
-                <p className="font-display text-xl text-fg tabular-nums">
-                  {formatDuration(sessionsSummary.total_seconds)}
+            {sessionsQuery.isSuccess && (
+              <>
+                <p className="text-sm">
+                  {formatDuration(sessionsSummary.total_seconds)} across {sessionsSummary.session_count}{' '}
+                  {sessionsSummary.session_count === 1 ? 'session' : 'sessions'}.
+                  {sessionsSummary.last_session_at && (
+                    <span className="text-fg-muted"> Last read {formatDateTime(sessionsSummary.last_session_at)}.</span>
+                  )}
                 </p>
-              </div>
-              <div className="border-l border-border px-4 py-3 space-y-0.5">
-                <p className="text-[11px] font-medium text-fg-muted">Sessions</p>
-                <p className="font-display text-xl text-fg tabular-nums">
-                  {sessionsSummary.session_count}
-                </p>
-              </div>
-              <div className="col-span-2 border-t border-border px-4 py-3 space-y-0.5 sm:col-span-1 sm:border-t-0 sm:border-l">
-                <p className="text-[11px] font-medium text-fg-muted">Last read</p>
-                <p className="font-mono text-xs sm:text-sm font-medium text-fg tabular-nums pt-1">
-                  {sessionsSummary.last_session_at
-                    ? formatDateTime(sessionsSummary.last_session_at)
-                    : '—'}
-                </p>
-              </div>
-            </div>
-
-            {sessionsQuery.isSuccess && <BookPageStats summary={sessionsSummary} />}
+                <BookPageStats summary={sessionsSummary} />
+              </>
+            )}
 
             {sessionsQuery.isLoading ? (
               <div className="py-8 text-sm text-fg-muted flex items-center gap-2">
@@ -1430,14 +1372,14 @@ function BookDetailView({ id }: { id: string }) {
                 Could not load sessions: {sessionsQuery.error.message}
               </div>
             ) : sessions.length === 0 ? (
-              <div className="rounded-xl border border-border bg-surface-raised px-5 py-8 text-center text-sm text-fg-muted">
+              <div className="py-5 text-sm text-fg-muted">
                 No reading sessions recorded for this volume yet.
               </div>
             ) : (
-              <div className="overflow-x-auto rounded-xl border border-border bg-surface-raised">
+              <div className="overflow-x-auto">
                 <table className="w-full text-left text-sm">
                   <thead>
-                    <tr className="border-b border-border bg-surface-sunken text-xs font-medium text-fg-muted">
+                    <tr className="border-b border-border text-sm text-fg-muted">
                       <th className="px-4 py-2.5">Started</th>
                       <th className="px-4 py-2.5">Ended</th>
                       <th className="px-4 py-2.5">Duration</th>
@@ -1447,16 +1389,16 @@ function BookDetailView({ id }: { id: string }) {
                   <tbody className="divide-y divide-border">
                     {sessions.slice(0, sessionLimit).map((s) => (
                       <tr key={s.id} className="hover:bg-fill-row-hover">
-                        <td className="px-4 py-2.5 font-mono text-xs text-fg whitespace-nowrap tabular-nums">
+                        <td className="px-4 py-2.5 text-fg whitespace-nowrap tabular-nums">
                           {formatDateTime(s.started_at)}
                         </td>
-                        <td className="px-4 py-2.5 font-mono text-xs text-fg-muted whitespace-nowrap tabular-nums">
+                        <td className="px-4 py-2.5 text-fg-muted whitespace-nowrap tabular-nums">
                           {formatDateTime(s.ended_at)}
                         </td>
-                        <td className="px-4 py-2.5 font-mono text-xs font-medium text-fg whitespace-nowrap tabular-nums">
+                        <td className="px-4 py-2.5 font-medium text-fg whitespace-nowrap tabular-nums">
                           {formatDuration(s.seconds)}
                         </td>
-                        <td className="px-4 py-2.5 text-right text-xs text-fg-muted whitespace-nowrap">
+                        <td className="px-4 py-2.5 text-right text-fg-muted whitespace-nowrap">
                           {s.device_id || '—'}
                         </td>
                       </tr>
@@ -1469,7 +1411,7 @@ function BookDetailView({ id }: { id: string }) {
               <button
                 type="button"
                 onClick={() => setSessionLimit(limit => limit + SESSION_BATCH_SIZE)}
-                className="cursor-pointer rounded-lg border border-border bg-surface-raised px-3 py-2 text-xs font-medium text-fg hover:bg-fill-hover"
+                className="cursor-pointer rounded-lg border border-border bg-surface-raised px-3 py-2 text-sm font-medium text-fg hover:bg-fill-hover"
               >
                 Show more sessions ({sessionLimit} of {sessions.length} shown)
               </button>
@@ -1486,14 +1428,14 @@ function BookDetailView({ id }: { id: string }) {
                 Loading sync events...
               </div>
             ) : events.length === 0 ? (
-              <div className="rounded-xl border border-border bg-surface-raised px-5 py-8 text-center text-sm text-fg-muted">
+              <div className="py-5 text-sm text-fg-muted">
                 No sync events recorded for this volume yet.
               </div>
             ) : (
-              <div className="overflow-x-auto rounded-xl border border-border bg-surface-raised">
+              <div className="overflow-x-auto">
                 <table className="w-full text-left text-sm">
                   <thead>
-                    <tr className="border-b border-border bg-surface-sunken text-xs font-medium text-fg-muted">
+                    <tr className="border-b border-border text-sm text-fg-muted">
                       <th className="px-4 py-2.5">Device</th>
                       <th className="px-4 py-2.5">Timestamp</th>
                       <th className="px-4 py-2.5">Progress</th>
@@ -1513,30 +1455,30 @@ function BookDetailView({ id }: { id: string }) {
                           <td className="px-4 py-2.5 font-medium text-fg whitespace-nowrap">
                             {ev.device || ev.device_id || 'Manual / Web'}
                           </td>
-                          <td className="px-4 py-2.5 font-mono text-xs text-fg-muted whitespace-nowrap tabular-nums">
+                          <td className="px-4 py-2.5 text-fg-muted whitespace-nowrap tabular-nums">
                             {formatDateTime(ev.created_at)}
                           </td>
-                          <td className="px-4 py-2.5 font-mono text-xs font-medium text-fg whitespace-nowrap tabular-nums">
+                          <td className="px-4 py-2.5 font-medium text-fg whitespace-nowrap tabular-nums">
                             {formatPercent(ev.percentage)}
                           </td>
                           <td className="px-4 py-2.5 max-w-xs">
                             <code
                               title={ev.progress_locator}
-                              className="block truncate font-mono text-[11px] text-fg-muted"
+                              className="block truncate text-xs text-fg-muted"
                             >
                               {ev.progress_locator || '—'}
                             </code>
                           </td>
                           <td className="px-4 py-2.5 text-right whitespace-nowrap">
                             {ev.accepted ? (
-                              <span className="inline-flex items-center gap-1 rounded-full border border-success-border bg-success-soft px-2.5 py-0.5 text-xs font-medium text-success-fg">
+                              <span className="inline-flex items-center gap-1 font-medium text-success-fg">
                                 <CheckCircle2 className="h-3 w-3" />
                                 Accepted
                               </span>
                             ) : (
                               <span
                                 title={ev.reject_reason}
-                                className="inline-flex items-center gap-1 rounded-full border border-danger-border bg-danger-soft px-2.5 py-0.5 text-xs font-medium text-danger-fg"
+                                className="inline-flex items-center gap-1 font-medium text-danger-fg"
                               >
                                 {isZeroGuard ? (
                                   <ShieldAlert className="h-3 w-3" />
@@ -1581,7 +1523,7 @@ function LockedFieldBadge({ field }: { field: string }) {
   return (
     <span
       title={`${field} is locked against Hardcover refreshes`}
-      className="inline-flex items-center gap-1 rounded-full border border-warning-border bg-warning-soft px-2 py-0.5 text-[10px] font-medium text-warning-fg shrink-0"
+      className="inline-flex items-center gap-1 text-xs font-medium text-warning-fg shrink-0"
     >
       <Lock className="h-2.5 w-2.5" />
       Locked
@@ -1604,8 +1546,9 @@ function SyncTabButton({
     <button
       type="button"
       onClick={onClick}
-      className={`inline-flex items-center gap-1.5 whitespace-nowrap border-b-2 px-2 pb-2.5 text-xs sm:text-sm font-medium transition-colors cursor-pointer ${
-        active ? 'border-fg text-fg' : 'border-transparent text-fg-muted hover:text-fg'
+      aria-pressed={active}
+      className={`inline-flex items-center gap-1.5 whitespace-nowrap border-b-2 px-2 py-2.5 text-sm font-medium transition-colors cursor-pointer focus-visible:-outline-offset-2 ${
+        active ? 'border-primary text-primary' : 'border-transparent text-fg-muted hover:text-fg'
       }`}
     >
       <span className={active ? 'text-fg' : 'text-fg-subtle'}>{icon}</span>

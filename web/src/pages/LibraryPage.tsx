@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
+  ArrowDownWideNarrow,
   BookMarked,
   BookOpen,
   Check,
@@ -49,6 +50,10 @@ interface LibraryPageProps {
 type SegmentTab = 'all' | ProgressStatus | 'unmatched'
 
 const PAGE_SIZE = 48
+
+function readingPercent(value: number | null | undefined) {
+  return formatPercent(value).replace(/\.0%$/, '%')
+}
 
 const SEGMENT_TABS: { value: SegmentTab; label: string }[] = [
   { value: 'all', label: 'All' },
@@ -424,46 +429,34 @@ export function LibraryPage({ user }: LibraryPageProps) {
     books.length > 0 && books.every((item) => selectedIds.has(item.book.id))
 
   return (
-    <div className={`space-y-8 ${selectedIds.size > 0 ? 'pb-24' : ''}`}>
-      {/* Pocket ID PageHeader */}
-      <header className="flex flex-wrap items-end justify-between gap-4 border-b border-border pb-5">
-        <div className="space-y-1">
-          <div className="flex items-center gap-2.5 flex-wrap">
-            <h1 className="font-display text-3xl sm:text-[34px] tracking-[-0.02em] text-fg leading-tight">
-              {headingTitle}
-            </h1>
-            <span className="rounded-md bg-fill-muted px-2 py-0.5 font-mono text-xs text-fg-muted tabular-nums">
-              {total}
+    <div className={`@container space-y-5 sm:space-y-7 ${selectedIds.size > 0 ? 'pb-44 sm:pb-28' : ''}`}>
+      <header className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
+          <h1 className="font-display text-3xl font-semibold leading-tight tracking-tight text-fg [overflow-wrap:anywhere] sm:text-[34px]">
+            {headingTitle}
+          </h1>
+          <span className="text-sm text-fg-muted tabular-nums sm:text-base">
+            {total} {total === 1 ? 'book' : 'books'}
+          </span>
+          {activeShelf?.is_shared && (
+            <span className="inline-flex items-center gap-1 text-sm text-fg-muted">
+              <Users className="size-3.5" />
+              Shared shelf
             </span>
-            {activeShelf?.is_shared && (
-              <span className="inline-flex items-center gap-1 rounded-full border border-border bg-surface-sunken px-2.5 py-0.5 text-xs font-medium text-fg-muted">
-                <Users className="h-3 w-3" />
-                Shared shelf
-              </span>
-            )}
-            {seriesFilter && (
-              <button
-                type="button"
-                onClick={() => updateParam('series', '')}
-                className="inline-flex items-center gap-1 rounded-full border border-border bg-surface-raised px-2.5 py-0.5 text-xs text-fg-muted hover:text-fg cursor-pointer"
-              >
-                Series filter
-                <X className="h-3 w-3" />
-              </button>
-            )}
-          </div>
-          <p className="text-sm text-fg-muted">
-            {activeShelf
-              ? `${total} ${total === 1 ? 'volume' : 'volumes'} on this shelf`
-              : seriesFilter
-                ? `${total} ${total === 1 ? 'volume' : 'volumes'} in this series`
-                : unmatchedFilter
-                  ? `${total} ${total === 1 ? 'volume' : 'volumes'} without a Hardcover match`
-                  : `${total} ${total === 1 ? 'volume' : 'volumes'} in your catalog`}
-          </p>
+          )}
+          {seriesFilter && (
+            <button
+              type="button"
+              onClick={() => updateParam('series', '')}
+              className="inline-flex min-w-0 cursor-pointer items-center gap-1 text-sm text-primary hover:underline"
+            >
+              <span className="truncate">Clear series filter{activeShelf && `: ${seriesFilter}`}</span>
+              <X className="size-3.5 shrink-0" />
+            </button>
+          )}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="contents items-center gap-2 lg:flex">
           {activeShelf && activeShelf.owner_user_id === user.id && (
             <button
               type="button"
@@ -485,7 +478,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
           <button
             type="button"
             onClick={() => setUploadOpen(true)}
-            className="inline-flex items-center gap-2 rounded-lg bg-primary px-3.5 py-2 text-sm font-medium text-primary-fg hover:bg-primary-hover transition-colors cursor-pointer"
+            className="hidden cursor-pointer items-center gap-2 rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-primary-fg transition-colors hover:bg-primary-hover lg:inline-flex"
           >
             <Upload className="h-4 w-4" />
             Upload EPUB
@@ -495,26 +488,30 @@ export function LibraryPage({ user }: LibraryPageProps) {
 
       {/* Continue Reading Strip */}
       {showContinueReading && (
-        <section className="space-y-3">
-          <div className="flex items-baseline justify-between">
-            <h2 className="font-display text-lg text-fg">Continue reading</h2>
+        <section aria-labelledby="continue-reading">
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <h2 id="continue-reading" className="font-display text-lg font-semibold text-fg sm:text-xl">
+              Continue reading
+            </h2>
             <button
               type="button"
               onClick={() => selectSegment('reading')}
-              className="text-xs font-medium text-fg-muted hover:text-fg transition-colors cursor-pointer"
+              aria-label="View all books in progress"
+              className="inline-flex shrink-0 cursor-pointer items-center gap-1 py-1 text-sm font-semibold text-primary hover:underline"
             >
-              View all in progress
+              View all
+              <ChevronRight className="size-4" />
             </button>
           </div>
 
-          <div className="shelf-scroll flex gap-3.5 overflow-x-auto pb-2 -mx-1 px-1">
+          <div className="shelf-scroll -mx-1.5 flex snap-x scroll-px-1.5 gap-5 overflow-x-auto overscroll-x-contain px-1.5 pt-1.5 pb-2 @min-[36rem]:gap-6">
             {continueBooks.map((item) => {
               const pct = normalizePercent(item.reading_progress?.percentage)
               return (
                 <Link
                   key={item.book.id}
                   to={`/books/${item.book.id}`}
-                  className="group flex w-72 sm:w-80 shrink-0 items-center gap-3.5 rounded-xl border border-border bg-surface-raised p-3 hover:border-border-strong transition-colors"
+                  className="group flex w-[min(85%,20rem)] shrink-0 snap-start items-center gap-3.5 rounded-sm @min-[36rem]:w-[calc((100%-1.5rem)/2)] @min-[65rem]:w-[calc((100%-3rem)/3)]"
                 >
                   <BookCover
                     src={
@@ -524,34 +521,26 @@ export function LibraryPage({ user }: LibraryPageProps) {
                     }
                     title={item.book.title}
                     author={formatAuthors(item.book)}
-                    size="sm"
+                    className="max-w-16 sm:max-w-[4.5rem]"
                   />
-                  <div className="min-w-0 flex-1 space-y-2">
-                    <div>
-                      <p className="text-sm font-semibold text-fg leading-snug line-clamp-1 group-hover:underline">
-                        {item.book.title}
+                  <div className="min-w-0 flex-1">
+                    <p className="line-clamp-2 text-base font-semibold leading-tight text-fg group-hover:text-primary sm:text-[17px]">
+                      {item.book.title}
+                    </p>
+                    <p className="truncate text-sm text-fg-muted">{formatAuthors(item.book)}</p>
+                    {item.reading_progress?.device && (
+                      <p className="mt-1 flex items-center gap-1 text-xs text-fg-subtle">
+                        <Tablet className="size-3.5 shrink-0" />
+                        <span className="truncate">{item.reading_progress.device}</span>
                       </p>
-                      <p className="text-xs text-fg-muted truncate">{formatAuthors(item.book)}</p>
-                    </div>
-
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between text-[11px]">
-                        <span className="font-mono font-medium text-fg tabular-nums">
-                          {formatPercent(item.reading_progress?.percentage)}
-                        </span>
-                        {item.reading_progress?.device && (
-                          <span className="inline-flex items-center gap-1 text-fg-subtle truncate max-w-[135px]">
-                            <Tablet className="h-3 w-3 shrink-0" />
-                            <span className="truncate">{item.reading_progress.device}</span>
-                          </span>
-                        )}
+                    )}
+                    <div className="mt-1 flex items-center gap-2.5">
+                      <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-fill-muted">
+                        <div className="h-full rounded-full bg-primary" style={{ width: `${pct}%` }} />
                       </div>
-                      <div className="h-1 w-full overflow-hidden rounded-full bg-fill-muted">
-                        <div
-                          className="h-full rounded-full bg-fg transition-all"
-                          style={{ width: `${Math.max(pct, 2)}%` }}
-                        />
-                      </div>
+                      <span className="text-xs font-semibold text-primary tabular-nums">
+                        {readingPercent(item.reading_progress?.percentage)}
+                      </span>
                     </div>
                   </div>
                 </Link>
@@ -561,10 +550,13 @@ export function LibraryPage({ user }: LibraryPageProps) {
         </section>
       )}
 
-      {/* Compact Filter Bar */}
-      <section className="space-y-5">
-        <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-          <div className="inline-flex flex-wrap rounded-lg border border-border bg-surface-sunken p-0.5 self-start">
+      <section className="space-y-4 sm:space-y-5">
+        <div className="flex flex-col gap-3 @min-[58rem]:flex-row @min-[58rem]:items-center @min-[58rem]:justify-between @min-[58rem]:border-b @min-[58rem]:border-border">
+          <div
+            role="group"
+            aria-label="Filter books by status"
+            className="flex shrink-0 flex-wrap justify-between gap-x-1 border-b border-border text-xs @max-[19rem]:text-[12px] @min-[26rem]:justify-start @min-[26rem]:gap-x-5 @min-[26rem]:text-sm @min-[58rem]:border-0"
+          >
             {SEGMENT_TABS.map((opt) => {
               const active = activeSegment === opt.value
               return (
@@ -572,10 +564,12 @@ export function LibraryPage({ user }: LibraryPageProps) {
                   key={opt.value}
                   type="button"
                   onClick={() => selectSegment(opt.value)}
-                  className={`rounded-md px-3 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                  aria-pressed={active}
+                  title={opt.value === 'unmatched' ? 'Books without a Hardcover match' : undefined}
+                  className={`-mb-px cursor-pointer whitespace-nowrap border-b-2 py-2 font-semibold transition-colors @min-[58rem]:py-3.5 ${
                     active
-                      ? 'bg-surface-raised text-fg shadow-xs ring-1 ring-border'
-                      : 'text-fg-muted hover:text-fg'
+                      ? 'border-primary text-primary'
+                      : 'border-transparent text-fg-muted hover:border-border-strong hover:text-fg'
                   }`}
                 >
                   {opt.label}
@@ -584,15 +578,16 @@ export function LibraryPage({ user }: LibraryPageProps) {
             })}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="relative flex-1 min-w-[200px] sm:w-64 sm:flex-none">
-              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-fg-subtle" />
+          <div className="flex min-w-0 items-center gap-1 @min-[32rem]:gap-2 @min-[58rem]:pb-1.5">
+            <div className="relative min-w-0 flex-1 @min-[58rem]:w-52 @min-[58rem]:flex-auto">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-fg-subtle" />
               <input
                 type="text"
                 value={searchInput}
                 onChange={(e) => setSearchInput(e.target.value)}
-                placeholder="Filter titles, authors, series..."
-                className="w-full rounded-lg border border-border bg-surface py-1.5 pl-8 pr-8 text-xs text-fg placeholder:text-fg-subtle focus:border-border-strong focus:outline-none"
+                aria-label="Search titles, authors and series"
+                placeholder="Search"
+                className="h-9 w-full rounded-lg border border-border bg-surface pl-8 pr-2 text-base text-fg placeholder:text-fg-subtle not-placeholder-shown:pr-8 focus:border-primary sm:text-sm"
               />
               {searchInput && (
                 <button
@@ -609,57 +604,55 @@ export function LibraryPage({ user }: LibraryPageProps) {
               )}
             </div>
 
-            <select
-              aria-label="Sort books"
-              value={sort}
-              onChange={(e) => updateParam('sort', e.target.value)}
-              className="rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs font-medium text-fg focus:border-border-strong focus:outline-none"
-            >
-              {SORT_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
+            <div className="relative shrink-0 rounded-md hover:bg-fill-hover @max-[32rem]:focus-within:outline-2 @max-[32rem]:focus-within:outline-primary">
+              <ArrowDownWideNarrow className="pointer-events-none absolute left-2.5 top-2.5 size-4 text-fg-muted @min-[32rem]:hidden" />
+              <select
+                aria-label="Sort books"
+                title={SORT_OPTIONS.find((opt) => opt.value === sort)?.label}
+                value={sort}
+                onChange={(e) => updateParam('sort', e.target.value)}
+                className="block size-9 cursor-pointer appearance-none rounded-md bg-transparent text-sm font-medium text-fg *:bg-surface @max-[32rem]:opacity-0 @min-[32rem]:w-auto @min-[32rem]:pl-2 @min-[32rem]:pr-7"
+              >
+                {SORT_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+              <ChevronDown className="pointer-events-none absolute right-2 top-2.5 hidden size-4 text-fg-muted @min-[32rem]:block" />
+            </div>
 
             <button
               type="button"
               onClick={toggleSelectMode}
               aria-pressed={selectMode}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
-                selectMode
-                  ? 'border-fg bg-primary text-primary-fg hover:bg-primary-hover'
-                  : 'border-border bg-surface text-fg-muted hover:border-border-strong hover:text-fg'
+              title="Select books"
+              className={`inline-flex size-9 shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-md text-sm font-medium @min-[32rem]:w-auto @min-[32rem]:px-2 ${
+                selectMode ? 'bg-fill-selected text-primary' : 'text-fg-muted hover:bg-fill-hover hover:text-fg'
               }`}
             >
-              <CheckSquare className="h-3.5 w-3.5" />
-              Select
+              <CheckSquare className="size-4" />
+              <span className="sr-only @min-[32rem]:not-sr-only">Select</span>
             </button>
 
-            <div className="inline-flex rounded-lg border border-border bg-surface-sunken p-0.5">
+            <div className="flex shrink-0 items-center before:mr-1 before:h-5 before:border-l before:border-border @min-[32rem]:before:mr-2">
               <button
                 type="button"
                 onClick={() => toggleView('grid')}
                 aria-label="Grid view"
-                className={`rounded-md p-1.5 transition-colors cursor-pointer ${
-                  viewMode === 'grid'
-                    ? 'bg-surface-raised text-fg shadow-xs ring-1 ring-border'
-                    : 'text-fg-subtle hover:text-fg'
-                }`}
+                aria-pressed={viewMode === 'grid'}
+                className="grid size-9 cursor-pointer place-items-center rounded-md text-fg-muted hover:bg-fill-hover aria-pressed:bg-fill-selected aria-pressed:text-primary"
               >
-                <LayoutGrid className="h-3.5 w-3.5" />
+                <LayoutGrid className="size-[17px]" />
               </button>
               <button
                 type="button"
                 onClick={() => toggleView('list')}
                 aria-label="List view"
-                className={`rounded-md p-1.5 transition-colors cursor-pointer ${
-                  viewMode === 'list'
-                    ? 'bg-surface-raised text-fg shadow-xs ring-1 ring-border'
-                    : 'text-fg-subtle hover:text-fg'
-                }`}
+                aria-pressed={viewMode === 'list'}
+                className="grid size-9 cursor-pointer place-items-center rounded-md text-fg-muted hover:bg-fill-hover aria-pressed:bg-fill-selected aria-pressed:text-primary"
               >
-                <List className="h-3.5 w-3.5" />
+                <List className="size-5" />
               </button>
             </div>
           </div>
@@ -783,7 +776,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
           </div>
         ) : viewMode === 'grid' ? (
           <div
-            className={`grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-x-5 gap-y-8 transition-opacity ${
+            className={`grid grid-cols-2 gap-x-4 gap-y-6 transition-opacity @min-[30rem]:grid-cols-3 @min-[30rem]:gap-x-6 @min-[30rem]:gap-y-8 @min-[41rem]:grid-cols-4 @min-[53rem]:grid-cols-5 @min-[65rem]:grid-cols-6 ${
               booksQuery.isPlaceholderData ? 'opacity-65' : ''
             }`}
           >
@@ -897,9 +890,9 @@ export function LibraryPage({ user }: LibraryPageProps) {
           data-bulk-menu
           role="toolbar"
           aria-label="Bulk actions for selected books"
-          className="fixed bottom-5 left-1/2 z-40 -translate-x-1/2 max-w-[calc(100vw-1.5rem)]"
+          className="fixed bottom-5 left-1/2 z-40 w-max max-w-[calc(100vw-1.5rem)] -translate-x-1/2"
         >
-          <div className="flex flex-wrap items-center gap-1.5 rounded-2xl border border-border-strong bg-surface-raised/95 px-2.5 py-2 shadow-2xl backdrop-blur-md">
+          <div className="relative flex flex-wrap items-center justify-center gap-1.5 rounded-2xl border border-border-strong bg-surface-raised/95 px-2.5 py-2 shadow-2xl backdrop-blur-md max-md:[&>div]:static">
             <span className="rounded-lg bg-primary px-2.5 py-1 font-mono text-xs font-medium text-primary-fg tabular-nums">
               {selectedIds.size} selected
             </span>
@@ -917,7 +910,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
                 <ChevronDown className="h-3 w-3 text-fg-subtle" />
               </button>
               {openBulkMenu === 'add' && (
-                <div className="absolute bottom-full left-0 mb-2 w-52 rounded-xl border border-border bg-surface-raised py-1 shadow-xl">
+                <div className="absolute bottom-full left-1/2 mb-2 max-h-[50dvh] w-52 -translate-x-1/2 overflow-y-auto rounded-xl border border-border bg-surface-raised py-1 shadow-xl">
                   {shelves.length === 0 ? (
                     <p className="px-3 py-2 text-xs text-fg-muted">No shelves created yet.</p>
                   ) : (
@@ -968,7 +961,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
                   <ChevronDown className="h-3 w-3 text-fg-subtle" />
                 </button>
                 {openBulkMenu === 'remove' && (
-                  <div className="absolute bottom-full left-0 mb-2 w-52 rounded-xl border border-border bg-surface-raised py-1 shadow-xl">
+                  <div className="absolute bottom-full left-1/2 mb-2 max-h-[50dvh] w-52 -translate-x-1/2 overflow-y-auto rounded-xl border border-border bg-surface-raised py-1 shadow-xl">
                     {shelves.length === 0 ? (
                       <p className="px-3 py-2 text-xs text-fg-muted">No shelves created yet.</p>
                     ) : (
@@ -1006,7 +999,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
                 <ChevronDown className="h-3 w-3 text-fg-subtle" />
               </button>
               {openBulkMenu === 'status' && (
-                <div className="absolute bottom-full left-0 mb-2 w-40 rounded-xl border border-border bg-surface-raised py-1 shadow-xl">
+                <div className="absolute bottom-full left-1/2 mb-2 w-40 -translate-x-1/2 rounded-xl border border-border bg-surface-raised py-1 shadow-xl">
                   {STATUS_OPTIONS.map((opt) => (
                     <button
                       key={opt.value}
@@ -1108,7 +1101,7 @@ interface BookQuickMenuProps {
   onSetStatus: (status: ProgressStatus) => void
   onToggleShelf: (shelfId: string, inShelf: boolean) => void
   onEnterSelect: () => void
-  align?: 'right' | 'left'
+  onMarkRead?: () => void
 }
 
 function BookQuickMenu({
@@ -1117,17 +1110,69 @@ function BookQuickMenu({
   onSetStatus,
   onToggleShelf,
   onEnterSelect,
-  align = 'right',
+  onMarkRead,
 }: BookQuickMenuProps) {
   const currentStatus = detail.reading_progress?.status || 'unread'
   const bookShelfIds = new Set(detail.shelf_ids ?? [])
+  const menuRef = useRef<HTMLDivElement>(null)
+
+  useLayoutEffect(() => {
+    const menu = menuRef.current
+    const trigger = menu?.previousElementSibling
+    if (!menu || !(trigger instanceof HTMLButtonElement)) return
+
+    const header = document.querySelector('header.sticky')
+    const position = () => {
+      const rect = trigger.getBoundingClientRect()
+      const gap = 6
+      const margin = 8
+      const above = rect.top - (header?.getBoundingClientRect().bottom ?? 0) - gap - margin
+      const below = window.innerHeight - rect.bottom - gap - margin
+      const openAbove = below < menu.scrollHeight + 2 && above > below
+
+      // The trigger and menu share an offset parent in both layouts.
+      menu.style.top = `${trigger.offsetTop + (openAbove ? -gap : rect.height + gap)}px`
+      menu.style.translate = openAbove ? '0 -100%' : ''
+      menu.style.maxHeight = `${Math.floor(openAbove ? above : below)}px`
+    }
+    position()
+    window.addEventListener('resize', position)
+    window.addEventListener('scroll', position)
+    return () => {
+      window.removeEventListener('resize', position)
+      window.removeEventListener('scroll', position)
+    }
+  }, [])
 
   return (
     <div
-      className={`absolute top-full mt-1.5 z-30 w-48 rounded-xl border border-border bg-surface-raised py-1.5 shadow-xl ${
-        align === 'right' ? 'right-0' : 'left-0'
+      ref={menuRef}
+      className={`absolute z-20 overflow-y-auto overscroll-contain rounded-lg border border-border bg-surface-raised py-1.5 shadow-xl ${
+        onMarkRead ? '-right-3 w-[calc(100%+1.5rem)] max-w-52' : 'right-0 w-48'
       }`}
     >
+      {onMarkRead && (
+        <>
+          <a
+            href={downloadBookUrl(detail.book.id, 'standard')}
+            className="flex items-center gap-2 px-2.5 py-2 text-xs text-fg hover:bg-fill-hover"
+          >
+            <Download className="size-3.5" />
+            Download EPUB
+          </a>
+          {currentStatus !== 'finished' && (
+            <button
+              type="button"
+              onClick={onMarkRead}
+              className="flex w-full cursor-pointer items-center gap-2 px-2.5 py-2 text-xs text-fg hover:bg-fill-hover"
+            >
+              <Check className="size-3.5" />
+              Mark as read
+            </button>
+          )}
+          <div className="my-1.5 border-t border-border" />
+        </>
+      )}
       <div className="px-2.5 pb-1 text-[10px] font-medium uppercase tracking-wider text-fg-subtle">
         Set status
       </div>
@@ -1187,19 +1232,16 @@ function BookQuickMenu({
   )
 }
 
-function SeriesLabel({ book, filter, selectMode, grid = false }: {
+function SeriesLabel({ book, filter, selectMode }: {
   book: BookDetail['book']
   filter: string
   selectMode: boolean
-  grid?: boolean
 }) {
   const series = displaySeries(book, filter)
   if (!series) return null
   const { name, position } = series
   const title = position == null ? name : `${name} ${formatSeriesIndex(position)}`
-  const style = grid
-    ? `absolute top-2 z-20 ${selectMode ? 'left-9 max-w-[68%]' : 'left-2 max-w-[74%]'} rounded-md border border-border bg-surface-raised/92 px-2 py-0.5 text-[11px] font-medium text-fg backdrop-blur-xs hover:border-border-strong`
-    : 'max-w-full text-xs text-fg-muted hover:text-fg hover:underline'
+  const style = 'block max-w-full text-xs text-primary hover:underline'
   const label = (
     <span className="flex gap-1">
       <span className="truncate">{name}</span>
@@ -1246,89 +1288,61 @@ function BookGridCard({
   const isReading = progress?.status === 'reading'
   const isHeld = progress?.status === 'on_hold'
 
+  const cover = (
+    <BookCover
+      src={book.cover_path ? coverUrl(book.id, book.metadata_rev, book.updated_at) : null}
+      title={book.title}
+      author={formatAuthors(book)}
+      className={selected ? 'outline-2 outline-offset-2 outline-primary' : ''}
+    />
+  )
+
   return (
     <article
-      className={`group flex flex-col rounded-lg transition-all ${
-        selectMode ? 'cursor-pointer' : ''
-      } ${selected ? 'ring-2 ring-fg ring-offset-4 ring-offset-canvas' : ''}`}
+      className={`min-w-0 ${selectMode ? 'cursor-pointer' : ''}`}
       onClick={selectMode ? onToggleSelect : undefined}
     >
-      <div className="relative">
+      {selectMode ? (
+        cover
+      ) : (
+        <Link to={`/books/${book.id}`} className="block rounded-sm">
+          {cover}
+        </Link>
+      )}
+
+      <div className="relative mt-2.5">
+        <p className="line-clamp-2 pr-6 text-base font-semibold leading-tight text-fg [overflow-wrap:anywhere]">
+          {selectMode ? (
+            book.title
+          ) : (
+            <Link to={`/books/${book.id}`} className="hover:underline">
+              {book.title}
+            </Link>
+          )}
+        </p>
         {selectMode ? (
-          <div className="block rounded-[6px]">
-            <BookCover
-              src={
-                book.cover_path ? coverUrl(book.id, book.metadata_rev, book.updated_at) : null
-              }
-              title={book.title}
-              author={formatAuthors(book)}
-              size="md"
-              className="transition-transform duration-200 group-hover:-translate-y-0.5"
-            />
-          </div>
+          <button
+            type="button"
+            aria-label={`Select ${book.title}`}
+            aria-pressed={selected}
+            className="absolute -top-1.5 -right-1.5 grid size-8 cursor-pointer place-items-center"
+          >
+            <span className={`grid size-5 place-items-center rounded-md border ${
+              selected ? 'border-primary bg-primary text-primary-fg' : 'border-border-strong text-transparent'
+            }`}>
+              <Check className="size-4" />
+            </span>
+          </button>
         ) : (
-          <Link
-            to={`/books/${book.id}`}
-            className="block rounded-[6px] focus:outline-none focus:ring-2 focus:ring-primary/30"
-          >
-            <BookCover
-              src={
-                book.cover_path ? coverUrl(book.id, book.metadata_rev, book.updated_at) : null
-              }
-              title={book.title}
-              author={formatAuthors(book)}
-              size="md"
-              className="transition-transform duration-200 group-hover:-translate-y-0.5"
-            />
-          </Link>
-        )}
-
-        {/* Top-left monochrome selection badge in Select mode */}
-        {selectMode && (
-          <span
-            aria-hidden="true"
-            className={`absolute top-2 left-2 z-20 flex h-5 w-5 items-center justify-center rounded-md border transition-colors shadow-xs ${
-              selected
-                ? 'border-fg bg-primary text-primary-fg'
-                : 'border-border-strong bg-surface-raised/90 text-transparent backdrop-blur-xs'
-            }`}
-          >
-            <Check className="h-3.5 w-3.5" />
-          </span>
-        )}
-
-        <SeriesLabel book={book} filter={seriesFilter} selectMode={selectMode} grid />
-
-        {/* Finished indicator */}
-        {isFinished && !menuOpen && (
-          <span
-            title="Finished"
-            className={`absolute top-2 right-2 flex h-5 w-5 items-center justify-center rounded-full bg-success-solid text-white shadow-xs transition-opacity ${
-              selectMode ? '' : 'group-hover:opacity-0 group-focus-within:opacity-0 [@media(hover:none)]:hidden'
-            }`}
-          >
-            <Check className="h-3 w-3" />
-          </span>
-        )}
-
-        {/* Top-right ... quick action menu when NOT in Select mode */}
-        {!selectMode && (
-          <div
-            data-card-menu
-            className={`absolute top-2 right-2 z-20 transition-opacity ${
-              menuOpen
-                ? 'opacity-100'
-                : 'pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100'
-            }`}
-          >
+          <div data-card-menu>
             <button
               type="button"
               aria-label={`Quick actions for ${book.title}`}
               aria-expanded={menuOpen}
               onClick={onToggleMenu}
-              className="flex h-7 w-7 items-center justify-center rounded-md border border-border bg-surface-raised/95 text-fg shadow-xs backdrop-blur-xs hover:border-border-strong hover:bg-fill-hover cursor-pointer"
+              className="absolute -top-1.5 -right-1.5 grid size-8 cursor-pointer place-items-center rounded-md text-fg-muted hover:bg-fill-hover hover:text-fg aria-expanded:bg-fill-selected"
             >
-              <MoreHorizontal className="h-4 w-4" />
+              <MoreHorizontal className="size-[18px]" />
             </button>
             {menuOpen && (
               <BookQuickMenu
@@ -1337,62 +1351,38 @@ function BookGridCard({
                 onSetStatus={onSetStatus}
                 onToggleShelf={onToggleShelf}
                 onEnterSelect={onEnterSelect}
+                onMarkRead={() => {
+                  onToggleMenu()
+                  onMarkRead()
+                }}
               />
             )}
           </div>
         )}
-
-        {/* Hover quick-actions (hidden in Select mode) */}
-        {!selectMode && (
-          <div className="pointer-events-none absolute inset-x-2 bottom-2.5 flex items-center justify-between gap-1.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
-            <a
-              href={downloadBookUrl(book.id, 'standard')}
-              title="Download EPUB"
-              className="group-hover:pointer-events-auto focus:pointer-events-auto inline-flex items-center gap-1 rounded-md border border-border bg-surface-raised/95 px-2 py-1 text-[11px] font-medium text-fg backdrop-blur-xs hover:bg-fill-hover"
-            >
-              <Download className="h-3 w-3" />
-              EPUB
-            </a>
-            {!isFinished && (
-              <button
-                type="button"
-                onClick={onMarkRead}
-                title="Mark as read"
-                className="group-hover:pointer-events-auto focus:pointer-events-auto inline-flex items-center gap-1 rounded-md bg-primary px-2 py-1 text-[11px] font-medium text-primary-fg hover:bg-primary-hover cursor-pointer"
-              >
-                <Check className="h-3 w-3" />
-                Mark read
-              </button>
+        <p className="truncate text-sm text-fg-muted">{formatAuthors(book)}</p>
+        <SeriesLabel book={book} filter={seriesFilter} selectMode={selectMode} />
+        {(isReading || isHeld || isFinished || pct > 0) && (
+          <div className="mt-1 flex items-center gap-1.5 text-xs text-fg-muted tabular-nums">
+            {isFinished ? (
+              <span className="inline-flex shrink-0 items-center gap-1 text-primary">
+                <CheckCircle2 className="size-3.5" /> Finished
+              </span>
+            ) : (
+              <>
+                {isHeld ? (
+                  <span className="shrink-0">On hold</span>
+                ) : (
+                  <div className="h-1 min-w-6 max-w-14 flex-1 overflow-hidden rounded-full bg-fill-muted">
+                    <div className="h-full rounded-full bg-primary" style={{ width: `${pct}%` }} />
+                  </div>
+                )}
+                <span className="font-semibold text-primary">{readingPercent(progress?.percentage)}</span>
+              </>
+            )}
+            {progress?.device && (
+              <span className="truncate text-fg-subtle" title={progress.device}>{progress.device}</span>
             )}
           </div>
-        )}
-
-        {/* Discreet reading progress bar along bottom edge */}
-        {(isReading || (pct > 0 && !isFinished)) && (
-          <div className="absolute inset-x-0 bottom-0 h-1 bg-black/30 rounded-b-[6px] overflow-hidden">
-            <div className="h-full bg-white" style={{ width: `${Math.max(pct, 3)}%` }} />
-          </div>
-        )}
-      </div>
-
-      <div className="mt-2.5 space-y-0.5">
-        {selectMode ? (
-          <p className="text-sm font-medium leading-snug text-fg line-clamp-2">{book.title}</p>
-        ) : (
-          <Link
-            to={`/books/${book.id}`}
-            className="text-sm font-medium leading-snug text-fg line-clamp-2 hover:underline"
-          >
-            {book.title}
-          </Link>
-        )}
-        <p className="text-xs text-fg-muted truncate">{formatAuthors(book)}</p>
-        {(isReading || isHeld || isFinished) && (
-          <p className="pt-0.5 font-mono text-[11px] text-fg-subtle tabular-nums">
-            {isHeld && 'On hold · '}
-            {isFinished ? 'Finished' : formatPercent(progress?.percentage)}
-            {progress?.device ? ` · ${progress.device}` : ''}
-          </p>
         )}
       </div>
     </article>
@@ -1433,7 +1423,7 @@ function BookListRow({
   return (
     <div
       onClick={selectMode ? onToggleSelect : undefined}
-      className={`flex items-center gap-4 px-4 py-3 transition-colors first:rounded-t-xl last:rounded-b-xl ${
+      className={`flex items-center gap-2 px-2 py-3 transition-colors first:rounded-t-xl last:rounded-b-xl sm:gap-4 sm:px-4 ${
         selectMode ? 'cursor-pointer' : ''
       } ${
         selected
@@ -1442,16 +1432,18 @@ function BookListRow({
       }`}
     >
       {selectMode && (
-        <span
-          aria-hidden="true"
-          className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-md border transition-colors ${
+        <button
+          type="button"
+          aria-label={`Select ${book.title}`}
+          aria-pressed={selected}
+          className={`flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md border transition-colors ${
             selected
-              ? 'border-fg bg-primary text-primary-fg'
+              ? 'border-primary bg-primary text-primary-fg'
               : 'border-border-strong bg-surface text-transparent'
           }`}
         >
           <Check className="h-3.5 w-3.5" />
-        </span>
+        </button>
       )}
 
       {selectMode ? (
@@ -1499,12 +1491,12 @@ function BookListRow({
       <div className="hidden sm:flex items-center gap-3 w-36 shrink-0">
         <div className="flex-1 h-1 rounded-full bg-fill-muted overflow-hidden">
           <div
-            className={`h-full rounded-full ${isFinished ? 'bg-success-solid' : 'bg-fg'}`}
+            className={`h-full rounded-full ${isFinished ? 'bg-success-solid' : 'bg-primary'}`}
             style={{ width: `${isFinished ? 100 : pct}%` }}
           />
         </div>
-        <span className="font-mono text-xs text-fg-muted w-11 text-right tabular-nums">
-          {formatPercent(progress?.percentage)}
+        <span className="text-xs text-fg-muted w-11 text-right tabular-nums">
+          {readingPercent(progress?.percentage)}
         </span>
       </div>
 

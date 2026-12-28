@@ -11,7 +11,7 @@ function When({ at }: { at: string }) {
 
 function Book({ item }: { item: SyncPosition | EpubTransfer }) {
   if (!item.book_id) return item.book_title || ('percentage' in item ? 'Unlinked book' : 'Book unavailable')
-  return <Link to={`/books/${item.book_id}`} className="hover:underline">{item.book_title || 'Untitled book'}</Link>
+  return <Link to={`/books/${item.book_id}`} className="text-primary underline-offset-2 hover:underline">{item.book_title || 'Untitled book'}</Link>
 }
 
 function deviceName(device: SyncDevice) {
@@ -22,12 +22,12 @@ function deviceName(device: SyncDevice) {
 function Reader({ device, bundled }: { device: SyncDevice; bundled: string }) {
   const { position, rejections } = device
   return (
-    <li className="space-y-2 py-3">
-      <div className="grid items-start gap-3 lg:grid-cols-[1fr_1.25fr_13rem] lg:gap-6">
+    <li className="space-y-3 py-4">
+      <div className="grid items-start gap-3 lg:grid-cols-[1fr_1.25fr_13rem] lg:gap-8">
         <div className="flex items-start gap-2">
           <Tablet aria-hidden className="mt-0.5 size-4 shrink-0 text-fg-muted" />
           <div>
-            <h4 className="text-sm font-semibold text-fg">{deviceName(device)}</h4>
+            <h3 className="text-sm font-semibold text-fg">{deviceName(device)}</h3>
             {device.version && (
               <p>{device.unidentified ? 'Last reported' : device.client} {device.client === 'CrossPoint' && 'firmware '}{device.version}</p>
             )}
@@ -40,19 +40,19 @@ function Reader({ device, bundled }: { device: SyncDevice; bundled: string }) {
         </div>
         {position ? (
           <div>
-            <div className="flex items-baseline justify-between gap-2 font-medium text-fg">
+            <div className="flex items-baseline justify-between gap-2 text-sm font-medium text-fg">
               <span><Book item={position} /></span>
               <span className="tabular-nums">{formatPercent(position.percentage)}</span>
             </div>
             <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-fill-selected">
-              <div className="h-full bg-fg-muted" style={{ width: `${position.percentage * 100}%` }} />
+              <div className="h-full bg-primary" style={{ width: `${position.percentage * 100}%` }} />
             </div>
-            <p className="mt-1">Position accepted <When at={position.at} /></p>
+            <p className="mt-1">Progress saved <When at={position.at} /></p>
           </div>
-        ) : <p>No recent position</p>}
+        ) : <p>No recent reading progress</p>}
         <dl className="space-y-1">
           <div className="flex justify-between gap-2"><dt>Last contact</dt><dd className="text-fg"><When at={device.last_contact} /></dd></div>
-          <div className="flex justify-between gap-2"><dt>Successful sync</dt><dd className="text-fg">{device.last_sync ? <When at={device.last_sync} /> : 'Not recorded'}</dd></div>
+          <div className="flex justify-between gap-2"><dt>Last successful sync</dt><dd className="text-fg">{device.last_sync ? <When at={device.last_sync} /> : 'Not recorded'}</dd></div>
         </dl>
       </div>
       {rejections.length > 0 && (
@@ -105,11 +105,11 @@ export function DeviceActivity({ userId }: { userId: string }) {
   const query = useQuery({ queryKey: ['sync', 'activity', userId], queryFn: api.syncActivity })
   const { data } = query
   return (
-    <section aria-label="Device activity" className="px-4 py-4 text-xs leading-relaxed text-fg-muted [overflow-wrap:anywhere] sm:px-6">
-      <div className="flex items-center justify-between gap-2">
-        <h3 className="text-sm font-semibold text-fg">Your readers</h3>
+    <section aria-label="Device activity" className="text-xs leading-relaxed text-fg-muted [overflow-wrap:anywhere]">
+      <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-lg font-semibold text-fg">Your readers</h2>
         <button type="button" disabled={query.isFetching} onClick={() => void query.refetch()}
-          className="inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2 py-2 hover:bg-fill-hover hover:text-fg">
+          className="inline-flex cursor-pointer items-center gap-1.5 py-1.5 text-sm font-medium text-primary hover:underline">
           <RefreshCw aria-hidden className={`size-3.5 ${query.isFetching ? 'motion-safe:animate-spin' : ''}`} /> Refresh activity
         </button>
       </div>
@@ -124,8 +124,10 @@ export function DeviceActivity({ userId }: { userId: string }) {
         {data.devices.some(device => device.unidentified) && (
           <p>Requests without a device ID are grouped by client and may come from different readers.</p>
         )}
-        <details className="mt-3 border-t border-border">
-          <summary className="cursor-pointer pt-3 text-sm font-medium text-fg">Recent EPUB downloads ({data.downloads.length})</summary>
+        <details className="mt-2">
+          <summary className="w-fit cursor-pointer py-1 text-sm font-medium text-primary hover:underline">
+            Recent EPUB downloads <span className="ml-1 text-fg-muted tabular-nums">{data.downloads.length}</span>
+          </summary>
           {data.downloads.length === 0 ? <p className="mt-2">No OPDS or KOReader downloads recorded yet.</p> : <>
             <p className="mt-2 max-w-prose">Preparation runs from authentication to response headers. Speeds measure server writes, possibly to a proxy, not delivery to your reader. Writes under 1 ms have no speed estimate.</p>
             <ul className="mt-1 max-h-96 divide-y divide-border overflow-y-auto">

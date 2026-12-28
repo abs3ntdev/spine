@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { SpineMark } from './SpineMark'
 
 interface BookCoverProps {
   src?: string | null
@@ -8,13 +9,9 @@ interface BookCoverProps {
   className?: string
 }
 
-const MONO_BINDINGS = [
-  { bg: '#141414', border: '#2e2e2e', text: '#f5f5f5', sub: '#a3a3a3' },
-  { bg: '#1e1e22', border: '#383840', text: '#f5f5f7', sub: '#a1a1aa' },
-  { bg: '#1b1d1b', border: '#343834', text: '#f4f6f4', sub: '#9ea69e' },
-  { bg: '#201c1a', border: '#3c3531', text: '#f7f4f2', sub: '#aba39d' },
-  { bg: '#1a1e24', border: '#313945', text: '#f2f5f8', sub: '#9aa5b4' },
-  { bg: '#221c22', border: '#3d333d', text: '#f6f2f6', sub: '#ab9eab' },
+const CLOTH_BINDINGS = [
+  '#285849', '#784238', '#34496a', '#62425a',
+  '#415732', '#2d5865', '#805124', '#743545',
 ]
 
 function hashTitle(str: string): number {
@@ -27,11 +24,11 @@ function hashTitle(str: string): number {
 }
 
 const SIZE_CLASSES: Record<NonNullable<BookCoverProps['size']>, string> = {
-  xs: 'w-9 rounded-[4px]',
-  sm: 'w-14 rounded-[5px]',
-  md: 'w-full rounded-[6px]',
-  lg: 'w-44 sm:w-52 rounded-[7px]',
-  xl: 'w-52 sm:w-64 rounded-[8px]',
+  xs: 'w-9',
+  sm: 'w-14',
+  md: 'w-full',
+  lg: 'w-44 sm:w-52',
+  xl: 'w-52 sm:w-64',
 }
 
 export function BookCover({
@@ -48,12 +45,12 @@ export function BookCover({
   }, [src])
 
   const showImage = Boolean(src) && !imgFailed
-  const palette = MONO_BINDINGS[hashTitle(title || 'Spine') % MONO_BINDINGS.length]
-  const isCompact = size === 'xs' || size === 'sm'
+  const coverTitle = title || 'Untitled'
+  const cloth = CLOTH_BINDINGS[hashTitle(coverTitle) % CLOTH_BINDINGS.length]
 
   return (
     <div
-      className={`relative aspect-[2/3] overflow-hidden select-none border border-border book-shadow bg-fill-muted shrink-0 ${SIZE_CLASSES[size]} ${className}`}
+      className={`relative aspect-[2/3] overflow-hidden select-none rounded-[2px] book-shadow bg-fill-muted shrink-0 ${SIZE_CLASSES[size]} ${className}`}
     >
       {showImage ? (
         <img
@@ -65,41 +62,24 @@ export function BookCover({
         />
       ) : (
         <div
-          className="relative flex h-full w-full flex-col justify-between overflow-hidden"
-          style={{ backgroundColor: palette.bg, color: palette.text }}
+          role="img"
+          aria-label={coverTitle}
+          className="@container absolute inset-0 text-center text-[#fff7e3]"
+          style={{ backgroundColor: cloth }}
         >
-          {isCompact ? (
-            <div className="relative z-10 flex h-full items-center justify-center px-1.5 text-center">
-              <span className="font-display text-[9px] leading-tight line-clamp-3">
-                {title || 'Untitled'}
+          <div className="absolute inset-y-0 left-0 w-[6%] border-r border-white/15 bg-black/15" />
+          <div className="absolute inset-y-[13%] left-[14%] right-[9%] flex flex-col items-center justify-center border-y border-[#ebd19a]/65">
+            <span className="font-display text-[42cqw] @min-[48px]:hidden">{Array.from(coverTitle)[0]}</span>
+            <span className="hidden font-display text-[clamp(9px,11cqw,30px)] leading-tight text-balance [overflow-wrap:anywhere] @min-[48px]:line-clamp-4">
+              {coverTitle}
+            </span>
+            {author && (
+              <span className="mt-[7cqw] hidden text-[clamp(11px,7.5cqw,20px)] leading-tight text-balance [overflow-wrap:anywhere] @min-[104px]:line-clamp-2">
+                {author}
               </span>
-            </div>
-          ) : (
-            <div className="relative z-10 flex h-full flex-col justify-between p-3.5">
-              <div
-                className="flex h-full flex-col justify-between rounded-[3px] border p-2.5"
-                style={{ borderColor: palette.border }}
-              >
-                <div className="space-y-1.5">
-                  <div
-                    className="h-[1px] w-5 opacity-70"
-                    style={{ backgroundColor: palette.sub }}
-                  />
-                  <p className="font-display text-sm sm:text-[15px] leading-snug line-clamp-4 tracking-[-0.01em]">
-                    {title || 'Untitled volume'}
-                  </p>
-                </div>
-                {author && (
-                  <p
-                    className="font-sans text-[11px] leading-tight line-clamp-2"
-                    style={{ color: palette.sub }}
-                  >
-                    {author}
-                  </p>
-                )}
-              </div>
-            </div>
-          )}
+            )}
+          </div>
+          <SpineMark className="absolute bottom-[3%] left-[47%] hidden size-[11cqw] text-[#ebd19a] @min-[104px]:block" />
         </div>
       )}
     </div>
