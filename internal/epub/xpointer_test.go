@@ -537,7 +537,7 @@ func TestSynthesizeXPointerFromCrossPoint(t *testing.T) {
 		if pos == nil {
 			t.Fatal("expected CanonicalPosition, got nil")
 		}
-		wantChar := int(0.5 * float64(book.SpineLengths[0]))
+		wantChar := (book.SpineLengths[0] + 1) / 2 // first character of the second half
 		if pos.CharOffset != wantChar {
 			t.Errorf("CharOffset = %d, want %d", pos.CharOffset, wantChar)
 		}
