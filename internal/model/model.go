@@ -162,6 +162,7 @@ type Annotation struct {
 	EndWord           int        `json:"end_word"`
 	Words             int        `json:"words"`
 	Para              *int       `json:"para,omitempty"`
+	SourceOrder       *int       `json:"source_order,omitempty"`
 	Chapter           string     `json:"chapter"`
 	Text              string     `json:"text"`
 	CreatedAtUnix     int64      `json:"created_at_unix"`

@@ -154,6 +154,7 @@ func (h *Handler) handleCompanionProgress(w http.ResponseWriter, r *http.Request
 const companionClippingsSQL = companionDocuments + `, clips AS (
     SELECT coalesce(c.hashes[1],u.document_hash,lower(a.document_hash)) AS document,
            a.clipping_id, a.revision, a.deleted, a.spine, a.para, a.start_offset, a.chapter,
+           a.source_order, a.start_page, a.start_word,
            a.text, nullif(a.note,'') AS note, a.created_at_unix AS created_at
     FROM annotations a LEFT JOIN catalog c USING (book_id)
     LEFT JOIN sideload_positions u ON a.book_id IS NULL AND lower(u.document_hash)=lower(a.document_hash)
@@ -162,7 +163,8 @@ const companionClippingsSQL = companionDocuments + `, clips AS (
     SELECT DISTINCT ON (document,clipping_id) * FROM clips
     ORDER BY document, clipping_id, deleted DESC, revision DESC
 )
-SELECT document, clipping_id AS id, revision, spine, para, start_offset, chapter, text, note, created_at
+SELECT document, clipping_id AS id, revision, spine, para, start_offset, chapter,
+       source_order, start_page, start_word, text, note, created_at
 FROM latest WHERE NOT deleted ORDER BY created_at DESC, clipping_id, document LIMIT 5000`
 
 func (h *Handler) handleCompanionClippings(w http.ResponseWriter, r *http.Request) {

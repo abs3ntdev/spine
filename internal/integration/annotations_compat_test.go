@@ -427,6 +427,43 @@ func TestAnnotationCompatibility(t *testing.T) {
 		require.Equal(t, []item{{"id": koClipping, "deleted": float64(1), "revision": float64(delta.Cursor)}}, delta.Items)
 	})
 
+	t.Run("clipping source order", func(t *testing.T) {
+		const path = "clippings/ordered"
+		const id = "c0ffee0011223355"
+		first := item{"id": "ko-first", "spine": 0, "text": "First passage", "source_order": 1}
+		second := item{"id": "ko-second", "spine": 0, "text": "Second passage", "source_order": 2}
+		firmware := item{"id": id, "spine": 7, "text": "Firmware", "start_page": 12, "start_word": 5}
+		put(t, path, first, second, firmware)
+
+		byID := func(page response) map[string]item {
+			clips := make(map[string]item, len(page.Items))
+			for _, clip := range page.Items {
+				clips[clip["id"].(string)] = clip
+			}
+			return clips
+		}
+		hub := byID(request(t, "GET", "clippings", nil))
+		doc := get(t, path, 0)
+		for _, clips := range []map[string]item{hub, byID(doc)} {
+			require.Equal(t, 1.0, clips["ko-first"]["source_order"])
+			require.Equal(t, 2.0, clips["ko-second"]["source_order"])
+			require.Contains(t, clips[id], "source_order")
+			require.Nil(t, clips[id]["source_order"])
+		}
+		require.Subset(t, hub[id], item{"start_page": 12.0, "start_word": 5.0})
+
+		delete(first, "source_order")
+		first["note"] = "Edited"
+		firmware["source_order"] = 0
+		put(t, path, first, firmware)
+		edits := byID(get(t, path, doc.Cursor))
+		require.Subset(t, edits["ko-first"], item{"note": "Edited", "source_order": 1.0})
+		require.Equal(t, 0.0, edits[id]["source_order"])
+		reader := byID(request(t, "GET", path+"?format=reader", nil))
+		require.Contains(t, reader, id)
+		require.NotContains(t, reader[id], "source_order")
+	})
+
 	t.Run("reader skips unlocated shortcuts before pagination", func(t *testing.T) {
 		const path = "clippings/3456789abcdef0123456789abcdef012"
 		put(t, path, item{"id": koClipping, "spine": 0, "text": "The river flowed.", "note": "", "color": ""})

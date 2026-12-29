@@ -24,7 +24,7 @@ const annotationSelectCols = `
 	spine, start_page, end_page, pages, start_word, end_word, words, para,
 	chapter, text, created_at_unix, layout_signature, start_offset, end_offset,
 	ko_key, ko_datetime, ko_datetime_updated, pos0, pos1, drawer, color, note,
-	pageno, unanchored, created_at, updated_at`
+	source_order, pageno, unanchored, created_at, updated_at`
 
 func scanAnnotation(row pgx.Row, extra ...any) (model.Annotation, error) {
 	var a model.Annotation
@@ -33,7 +33,7 @@ func scanAnnotation(row pgx.Row, extra ...any) (model.Annotation, error) {
 		&a.Spine, &a.StartPage, &a.EndPage, &a.Pages, &a.StartWord, &a.EndWord, &a.Words, &a.Para,
 		&a.Chapter, &a.Text, &a.CreatedAtUnix, &a.LayoutSignature, &a.StartOffset, &a.EndOffset,
 		&a.KOKey, &a.KODatetime, &a.KODatetimeUpdated, &a.Pos0, &a.Pos1, &a.Drawer, &a.Color, &a.Note,
-		&a.PageNo, &a.Unanchored, &a.CreatedAt, &a.UpdatedAt,
+		&a.SourceOrder, &a.PageNo, &a.Unanchored, &a.CreatedAt, &a.UpdatedAt,
 	}
 	err := row.Scan(append(fields, extra...)...)
 	return a, err
@@ -192,6 +192,7 @@ func (h *Handler) handleGetClippings(w http.ResponseWriter, r *http.Request) {
 		item := EncodeClipping(a)
 		if !reader && !a.Deleted {
 			item["note"], item["color"] = TruncateUTF8(a.Note, TextMaxBytes), a.Color
+			item["source_order"] = a.SourceOrder
 		}
 		items = append(items, item)
 	}
@@ -412,6 +413,7 @@ func (h *Handler) handlePutClippings(w http.ResponseWriter, r *http.Request) {
 
 		// Metadata edits change the revision without forcing a new anchor.
 		if existing != nil && !contentChanged && existing.Note == note && existing.Color == color &&
+			(item.SourceOrder == nil || intPtrEq(existing.SourceOrder, item.SourceOrder)) &&
 			existing.Pos0 == pos0 && existing.Pos1 == pos1 && existing.Unanchored == unanchored {
 			continue
 		}
@@ -424,6 +426,7 @@ func (h *Handler) handlePutClippings(w http.ResponseWriter, r *http.Request) {
 				     start_word = ?, end_word = ?, words = ?, para = ?,
 				     chapter = ?, text = ?, created_at_unix = ?, layout_signature = ?,
 				     start_offset = ?, end_offset = ?, note = ?, color = ?,
+				     source_order = COALESCE(?, source_order),
 				     pos0 = ?, pos1 = ?, ko_key = ?, ko_datetime = ?, unanchored = ?,
 				     version = version + 1,
 				     revision = nextval('sync_revision_seq'),
@@ -433,7 +436,7 @@ func (h *Handler) handlePutClippings(w http.ResponseWriter, r *http.Request) {
 				item.Spine, item.StartPage, item.EndPage, item.Pages,
 				item.StartWord, item.EndWord, item.Words, item.Para,
 				item.Chapter, item.Text, createdAtUnix, item.LayoutSignature,
-				item.StartOffset, item.EndOffset, note, color,
+				item.StartOffset, item.EndOffset, note, color, item.SourceOrder,
 				pos0, pos1, koKey, koDT, unanchored,
 				existing.ID,
 			).ToPgsql()
@@ -452,12 +455,12 @@ func (h *Handler) handlePutClippings(w http.ResponseWriter, r *http.Request) {
 					user_id, book_id, document_hash, clipping_id, revision, version, deleted,
 					spine, start_page, end_page, pages, start_word, end_word, words, para,
 					chapter, text, created_at_unix, layout_signature, start_offset, end_offset,
-					ko_key, ko_datetime, pos0, pos1, unanchored, note, color
+					ko_key, ko_datetime, pos0, pos1, unanchored, note, color, source_order
 				 ) VALUES (
 					?, ?, ?, ?, nextval('sync_revision_seq'), 1, FALSE,
 					?, ?, ?, ?, ?, ?, ?, ?,
 					?, ?, ?, ?, ?, ?,
-					?, ?, ?, ?, ?, ?, ?
+					?, ?, ?, ?, ?, ?, ?, ?
 				 )
 				 ON CONFLICT (user_id, document_hash, clipping_id) DO UPDATE SET
 					book_id = COALESCE(annotations.book_id, EXCLUDED.book_id),
@@ -482,6 +485,7 @@ func (h *Handler) handlePutClippings(w http.ResponseWriter, r *http.Request) {
 					unanchored = EXCLUDED.unanchored,
 					note = CASE WHEN annotations.web_note_override THEN annotations.note ELSE EXCLUDED.note END,
 					color = CASE WHEN annotations.web_color_override THEN annotations.color ELSE EXCLUDED.color END,
+					source_order = COALESCE(EXCLUDED.source_order, annotations.source_order),
 					version = annotations.version + 1,
 					revision = nextval('sync_revision_seq'),
 					updated_at = NOW()
@@ -491,7 +495,7 @@ func (h *Handler) handlePutClippings(w http.ResponseWriter, r *http.Request) {
 				item.StartWord, item.EndWord, item.Words, item.Para,
 				item.Chapter, item.Text, createdAtUnix, item.LayoutSignature,
 				item.StartOffset, item.EndOffset,
-				koKey, koDT, pos0, pos1, unanchored, note, color,
+				koKey, koDT, pos0, pos1, unanchored, note, color, item.SourceOrder,
 			).ToPgsql()
 			if err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
