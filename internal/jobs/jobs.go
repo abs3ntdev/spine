@@ -140,7 +140,7 @@ func NewClient(_ context.Context, pool *pgxpool.Pool, deps Deps) (*river.Client[
 		Workers: workers,
 		PeriodicJobs: []*river.PeriodicJob{
 			river.NewPeriodicJob(
-				river.PeriodicInterval(time.Minute),
+				river.PeriodicInterval(5*time.Minute),
 				func() (river.JobArgs, *river.InsertOpts) { return recoverDownloadsArgs{}, nil },
 				&river.PeriodicJobOpts{RunOnStart: true},
 			),
