@@ -341,6 +341,7 @@ type IncomingClipping struct {
 	EndWord         int
 	Words           int
 	Para            *int
+	SourceOrder     *int
 	Chapter         string
 	Text            string
 	Note            *string
@@ -437,14 +438,13 @@ func DecodeClippingItem(raw any) (IncomingClipping, error) {
 	if err != nil {
 		return IncomingClipping{}, err
 	}
-	para64, err := parseOptionalUintPtr(m, "para", U16Max-1)
+	para, err := parseOptionalNonNegativeInt(m, "para", U16Max-1)
 	if err != nil {
 		return IncomingClipping{}, err
 	}
-	var para *int
-	if para64 != nil {
-		p := int(*para64)
-		para = &p
+	sourceOrder, err := parseOptionalNonNegativeInt(m, "source_order", math.MaxInt32)
+	if err != nil {
+		return IncomingClipping{}, err
 	}
 	createdAt, err := parseOptionalUintDefault(m, "created_at", U32Max, 0)
 	if err != nil {
@@ -466,6 +466,7 @@ func DecodeClippingItem(raw any) (IncomingClipping, error) {
 		EndWord:         int(endWord),
 		Words:           int(words),
 		Para:            para,
+		SourceOrder:     sourceOrder,
 		Chapter:         chapterVal,
 		Text:            textVal,
 		Note:            note,
@@ -944,6 +945,14 @@ func parseOptionalUintDefault(m map[string]any, key string, maxVal, fallback int
 		return 0, &ProtocolError{Message: "Invalid " + key}
 	}
 	return iv, nil
+}
+
+func parseOptionalNonNegativeInt(m map[string]any, key string, maxVal int64) (*int, error) {
+	v, err := parseOptionalUintPtr(m, key, maxVal)
+	if err != nil || v == nil {
+		return nil, err
+	}
+	return new(int(*v)), nil
 }
 
 func parseOptionalUintPtr(m map[string]any, key string, maxVal int64) (*int64, error) {
