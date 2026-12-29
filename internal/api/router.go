@@ -219,6 +219,24 @@ func (s *Server) Router() chi.Router {
 	return r
 }
 
+const slowDeviceRequest = 2 * time.Second
+
+// requestLogLevel surfaces requests worth investigating at the default log level.
+// Web requests can wait on Hardcover or Prowlarr, and downloads on the reader's
+// Wi-Fi, so only other device requests count as slow.
+func requestLogLevel(r *http.Request, route string, status int, took time.Duration) slog.Level {
+	sync := r.Header.Get("X-Auth-User") != ""
+	device := sync || strings.HasPrefix(route, "/opds")
+	write := r.Method != http.MethodGet && r.Method != http.MethodHead
+	switch {
+	case status >= http.StatusInternalServerError && r.Context().Err() == nil, // not a client disconnect
+		sync && write && status >= http.StatusBadRequest && status < http.StatusInternalServerError,
+		device && took >= slowDeviceRequest && !strings.HasSuffix(route, "/download"):
+		return slog.LevelWarn
+	}
+	return slog.LevelDebug
+}
+
 func (s *Server) requestLogger(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -232,11 +250,13 @@ func (s *Server) requestLogger(next http.Handler) http.Handler {
 		if status == 0 {
 			status = http.StatusOK
 		}
-		s.log.Debug("http request",
+		// Log the route pattern: raw OPDS paths contain access tokens.
+		route, took := chi.RouteContext(r.Context()).RoutePattern(), time.Since(start)
+		s.log.Log(r.Context(), requestLogLevel(r, route, status, took), "http request",
 			"method", r.Method,
-			"path", chi.RouteContext(r.Context()).RoutePattern(),
+			"path", route,
 			"status", status,
-			"duration_ms", time.Since(start).Milliseconds(),
+			"duration_ms", took.Milliseconds(),
 		)
 	})
 }
