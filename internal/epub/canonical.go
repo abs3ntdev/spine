@@ -115,7 +115,7 @@ func ResolveXPointerPosition(book *BookDOM, xpath string) *CanonicalPosition {
 // CanonicalPosition from CrossPoint's rich position fields in priority order:
 //  1. anchor != "" -> element with id == anchor -> first visible text node inside (or following) it.
 //  2. para -> one-based <p> in body order (legacy zero selects the first block).
-//  3. pages > 0 -> interpolate charOffset = int(float64(page)/float64(pages) * float64(vmap.Length)) -> vmap.PointAt(charOffset, false).
+//  3. pages > 0 -> first character of the page, assuming equal pages -> vmap.PointAt(charOffset, false).
 //  4. Fallback -> start of chapter (charOffset = 0).
 func SynthesizeXPointerFromCrossPoint(book *BookDOM, spine int, anchor string, para *int, page, pages int) *CanonicalPosition {
 	if book == nil || spine < 0 || spine >= len(book.Spine) {
@@ -155,7 +155,8 @@ func SynthesizeXPointerFromCrossPoint(book *BookDOM, spine int, anchor string, p
 
 	// 3. Page/pages ratio interpolation.
 	if pt == nil && pages > 0 && vmap.Length > 0 {
-		charOffset := int(float64(page) / float64(pages) * float64(vmap.Length))
+		// Round up: one character early is the previous page.
+		charOffset := (page*vmap.Length + pages - 1) / pages
 		if charOffset < 0 {
 			charOffset = 0
 		}
