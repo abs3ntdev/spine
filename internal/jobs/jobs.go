@@ -623,7 +623,9 @@ func (w *pushHardcoverProgressWorker) Work(ctx context.Context, job *river.Job[P
 	if err != nil {
 		return fmt.Errorf("load hardcover progress: %w", err)
 	}
-	if finishedOn == nil && finishedAt != nil {
+	// Without a page count only a backfill touches the reads: progress pushes
+	// never opened one for a reread, so this would overwrite the previous read.
+	if finishedOn == nil && finishedAt != nil && book.PageCount != nil && *book.PageCount > 0 {
 		day := finishDay(*finishedAt, time.Local)
 		finishedOn = &day
 	}
