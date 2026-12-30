@@ -198,6 +198,19 @@ func TestSyncPageBoundary(t *testing.T) {
 	}
 }
 
+// An image-heavy chapter can have more pages than characters. Its last page must
+// not resolve to the end of the text, which would mark the book finished.
+func TestSyncPageSparseChapter(t *testing.T) {
+	const pages = 3
+	book, _ := syncBooks(t, []syncChapter{{name: "sparse", body: `<p>A</p><img src="art.png"/><p>B</p>`}})
+	for page, want := range []int{0, 1, 1} {
+		pos := SynthesizeXPointerFromCrossPoint(book, 0, "", nil, page, pages)
+		if pos == nil || pos.CharOffset != want || pos.TruePercentage >= 1 {
+			t.Errorf("page %d of %d: got %+v, want offset %d", page, pages, pos, want)
+		}
+	}
+}
+
 func (c syncChapter) runAt(offset int) syncRun {
 	for i := len(c.runs) - 1; i > 0; i-- {
 		if offset >= c.runs[i].start {

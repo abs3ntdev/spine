@@ -157,6 +157,10 @@ func SynthesizeXPointerFromCrossPoint(book *BookDOM, spine int, anchor string, p
 	if pt == nil && pages > 0 && vmap.Length > 0 {
 		// Round up: one character early is the previous page.
 		charOffset := (page*vmap.Length + pages - 1) / pages
+		if page < pages {
+			// Sparse chapters can have more pages than characters.
+			charOffset = min(charOffset, vmap.Length-1)
+		}
 		if charOffset < 0 {
 			charOffset = 0
 		}
