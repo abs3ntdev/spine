@@ -421,6 +421,11 @@ func TestProgressPushSerializesAndFailsClosed(t *testing.T) {
 	_, err = deps.Library.SetManualProgress(ctx, user.ID, bookID, 1, "finished")
 	check(t, err)
 	checkPush(hardcover.StatusRead, readInput{Pages: 300, StartedAt: today, FinishedAt: today})
+	// A late retry, or reopening the book, must keep the day it was finished.
+	_, err = deps.Pool.Exec(ctx, `UPDATE reading_progress SET finished_at=$1`,
+		time.Date(2025, 3, 4, 23, 50, 0, 0, time.Local))
+	check(t, err)
+	checkPush(hardcover.StatusRead, readInput{Pages: 300, FinishedAt: "2025-03-04"})
 	_, err = deps.Pool.Exec(ctx, `DELETE FROM reading_progress`)
 	check(t, err)
 	check(t, worker.Work(ctx, job))

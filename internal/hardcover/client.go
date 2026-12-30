@@ -711,8 +711,8 @@ mutation UpdateUserBookRead($id: Int!, $object: DatesReadInput!) {
 			"book_id", bookID, "user_book_id", userBookID, "read_id", existingReadID)
 	}
 
-	// A backfill gives us no start day, and today can be after the finish.
-	if !explicitFinish {
+	// The start day is unknown, and today can be after the finish.
+	if !explicitFinish || readObj["finished_at"] == today {
 		readObj["started_at"] = today
 	}
 	const insertReadMutation = `

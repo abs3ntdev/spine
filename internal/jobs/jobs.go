@@ -607,20 +607,25 @@ func (w *pushHardcoverProgressWorker) Work(ctx context.Context, job *river.Job[P
 	// A finished book can still have a real device position short of 100%.
 	var pct float64
 	// A restart and subsequent finish must not inherit an earlier backfill.
-	var finishedOn *time.Time
+	var finishedAt, finishedOn *time.Time
 	err = tx.QueryRow(
 		ctx,
 		`SELECT CASE WHEN status='finished' THEN 1 ELSE percentage END,
+		        CASE WHEN status='finished' THEN finished_at END,
 		        CASE WHEN status='finished' AND finished_at=koreader_finished_at THEN koreader_finished_on END
 		 FROM reading_progress WHERE user_id=$1 AND book_id=$2`,
 		user.ID,
 		book.ID,
-	).Scan(&pct, &finishedOn)
+	).Scan(&pct, &finishedAt, &finishedOn)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("load hardcover progress: %w", err)
+	}
+	if finishedOn == nil && finishedAt != nil {
+		day := finishDay(*finishedAt, time.Local)
+		finishedOn = &day
 	}
 
 	if err := w.deps.Hardcover.PushProgress(
@@ -635,6 +640,15 @@ func (w *pushHardcoverProgressWorker) Work(ctx context.Context, job *river.Job[P
 		return fmt.Errorf("push hardcover progress: %w", err)
 	}
 	return nil
+}
+
+// finishDay returns the calendar day of a finish in zone. Hardcover imports store
+// a plain date as midnight UTC, which must not move to the day before.
+func finishDay(at time.Time, zone *time.Location) time.Time {
+	if utc := at.UTC(); utc.Equal(utc.Truncate(24 * time.Hour)) {
+		return utc
+	}
+	return at.In(zone)
 }
 
 type cleanupWorker struct {
