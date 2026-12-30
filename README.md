@@ -1,3 +1,5 @@
+<img src="web/public/logo.svg" alt="" width="96">
+
 # Spine
 
 Streamlined self-hosted EPUB library, Hardcover metadata manager, manual MAM acquisition pipeline, and KOSync/OPDS sync hub built with Go 1.27, PostgreSQL 18, River, and React.
