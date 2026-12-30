@@ -90,7 +90,8 @@ func (PushHardcoverProgressArgs) InsertOpts() river.InsertOpts {
 	// its own next window, rather than colliding with a completed job.
 	const window = 2 * time.Minute
 	return river.InsertOpts{
-		MaxAttempts: 5,
+		// River's default backoff gives about four hours to ride out Hardcover or DNS outages.
+		MaxAttempts: 10,
 		ScheduledAt: time.Now().Truncate(window).Add(window),
 		UniqueOpts: river.UniqueOpts{
 			ByArgs:   true,
